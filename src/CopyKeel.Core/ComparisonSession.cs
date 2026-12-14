@@ -1,0 +1,343 @@
+using System.Runtime.InteropServices;
+
+namespace CopyKeel.Core;
+
+public readonly record struct ComparisonEntry(
+    int Id, int Parent, string Name, int Depth, FileStamp? Original, FileStamp? Backup,
+    ComparisonResult Result, ScanState Scan, bool Selected, bool Approved, int SelectedCount,
+    int CandidateCount, string? Detail)
+{
+    public bool IsDirectory => Original?.IsDirectory == true || Backup?.IsDirectory == true;
+    public bool Eligible => Result.Action is ProposedAction.Copy or ProposedAction.Update or ProposedAction.Prepare ||
+        (Result.Action == ProposedAction.Review && Approved);
+}
+
+public sealed record ComparisonSummary(long[] Counts, bool Complete)
+{
+    public long this[ComparisonStatus status] => Counts[(int)status];
+    public long Unchanged => this[ComparisonStatus.ProbablyIdentical] + this[ComparisonStatus.ContentIdentical];
+}
+
+public sealed class ComparisonSession
+{
+    private struct Node
+    {
+        public string? Name;
+        public string? Detail;
+        public FileStamp Original;
+        public FileStamp Backup;
+        public int Parent;
+        public int First;
+        public int Next;
+        public int Depth;
+        public int SelectedCount;
+        public int CandidateCount;
+        public ComparisonResult Result;
+        public ScanState Scan;
+        public byte Flags;
+    }
+
+    private const byte HasOriginal = 1;
+    private const byte HasBackup = 2;
+    private const byte Selected = 4;
+    private const byte Approved = 8;
+    private const byte HasSelection = 16;
+    private readonly List<Node> nodes = [];
+    private readonly Stack<int> free = new();
+
+    public ComparisonSession(Endpoint original, Endpoint backup, ComparisonOptions options)
+    {
+        Original = original;
+        Backup = backup;
+        Options = options with { Exclusions = [.. options.Exclusions] };
+        var directory = new FileStamp(0, 0, FileAttributes.Directory);
+        Upsert(-1, -1, "", directory, directory,
+            new(ComparisonStatus.MatchedDirectory, ProposedAction.Skip), ScanState.Unscanned);
+    }
+
+    public Endpoint Original { get; }
+    public Endpoint Backup { get; }
+    public ComparisonOptions Options { get; }
+    public Guid Identity { get; } = Guid.NewGuid();
+    public long Revision { get; private set; }
+
+    private ref Node At(int id) => ref CollectionsMarshal.AsSpan(nodes)[id];
+
+    public ComparisonEntry Get(int id)
+    {
+        ref var n = ref At(id);
+        return new(id, n.Parent, n.Name ?? throw new ArgumentException("The result is no longer available."),
+            n.Depth, (n.Flags & HasOriginal) == 0 ? null : n.Original, (n.Flags & HasBackup) == 0 ? null : n.Backup,
+            n.Result, n.Scan, (n.Flags & Selected) != 0, (n.Flags & Approved) != 0,
+            n.SelectedCount, n.CandidateCount, n.Detail);
+    }
+
+    public bool Contains(int id) => (uint)id < (uint)nodes.Count && nodes[id].Name is not null;
+
+    public IEnumerable<int> Children(int id)
+    {
+        for (var child = nodes[id].First; child >= 0; child = nodes[child].Next)
+            yield return child;
+    }
+
+    public IEnumerable<int> Traverse(int root = 0, bool includeRoot = false)
+    {
+        var id = root;
+        if (includeRoot)
+            yield return id;
+        while (true)
+        {
+            if (nodes[id].First is >= 0 and var first)
+                id = first;
+            else
+            {
+                while (id != root && nodes[id].Next < 0)
+                    id = nodes[id].Parent;
+                if (id == root)
+                    yield break;
+                id = nodes[id].Next;
+            }
+            yield return id;
+        }
+    }
+
+    public string GetPath(int id)
+    {
+        if (id == 0)
+            return "";
+        var length = 0;
+        for (var part = id; part > 0; part = nodes[part].Parent)
+            length += nodes[part].Name!.Length + 1;
+        return string.Create(length - 1, (nodes, id), static (text, state) =>
+        {
+            var end = text.Length;
+            for (var part = state.id; part > 0; part = state.nodes[part].Parent)
+            {
+                var name = state.nodes[part].Name!;
+                end -= name.Length;
+                name.AsSpan().CopyTo(text[end..]);
+                if (end > 0)
+                    text[--end] = '\\';
+            }
+        });
+    }
+
+    public ComparisonSummary Summarize()
+    {
+        var counts = new long[Enum.GetValues<ComparisonStatus>().Length];
+        foreach (var id in Traverse())
+        {
+            var n = nodes[id];
+            counts[(int)n.Result.Status]++;
+            if (n.Scan is ScanState.Unscanned && n.Result.Status != ComparisonStatus.Unscanned)
+                counts[(int)ComparisonStatus.Unscanned]++;
+        }
+        if (nodes[0].Scan == ScanState.Failed)
+            counts[(int)ComparisonStatus.Error]++;
+        return new(counts, nodes[0].Scan == ScanState.Complete);
+    }
+
+    public void Select(IEnumerable<int> ids, bool? include, bool subtree = false)
+    {
+        var work = ids.Distinct().ToArray();
+        if (subtree && work.Length > 1)
+        {
+            var membership = work.ToHashSet();
+            work = work.Where(id =>
+            {
+                for (var parent = nodes[id].Parent; parent >= 0; parent = nodes[parent].Parent)
+                    if (membership.Contains(parent))
+                        return false;
+                return true;
+            }).ToArray();
+        }
+        foreach (var id in work)
+        {
+            SetSelection(id, include);
+            if (subtree)
+                foreach (var child in Traverse(id))
+                    SetSelection(child, include);
+        }
+        if (work.Length > 0)
+            Changed(0);
+    }
+
+    public void ApproveReview(int id)
+    {
+        ref var n = ref At(id);
+        if (n.Result.Action != ProposedAction.Review || n.Scan != ScanState.Complete)
+            throw new InvalidOperationException("This entry cannot be approved.");
+        n.Flags |= Approved | Selected | HasSelection;
+        Changed(id);
+    }
+
+    private void SetSelection(int id, bool? include)
+    {
+        ref var n = ref At(id);
+        if (!Eligible(n))
+            return;
+        n.Flags |= HasSelection;
+        if (include ?? (n.Flags & Selected) == 0)
+            n.Flags |= Selected;
+        else
+            n.Flags &= unchecked((byte)~Selected);
+    }
+
+    private static bool Eligible(Node n) => n.Result.Action is ProposedAction.Copy or ProposedAction.Update or ProposedAction.Prepare ||
+        (n.Result.Action == ProposedAction.Review && (n.Flags & Approved) != 0);
+
+    internal int Upsert(int id, int parent, string name, FileStamp? original, FileStamp? backup,
+        ComparisonResult result, ScanState scan, string? detail = null)
+    {
+        byte flags = 0;
+        if (original.HasValue)
+            flags |= HasOriginal;
+        if (backup.HasValue)
+            flags |= HasBackup;
+
+        var previous = id < 0 ? default : nodes[id];
+        var typeMatches = previous.Name is not null &&
+            (original?.IsDirectory == true || backup?.IsDirectory == true) ==
+            ((previous.Original.IsDirectory && (previous.Flags & HasOriginal) != 0) ||
+             (previous.Backup.IsDirectory && (previous.Flags & HasBackup) != 0));
+        var unchanged = typeMatches && name == previous.Name && flags == (previous.Flags & (HasOriginal | HasBackup)) &&
+            original.GetValueOrDefault() == previous.Original && backup.GetValueOrDefault() == previous.Backup &&
+            result.Action == previous.Result.Action && result.Verification != VerificationState.Revalidate;
+        if (unchanged)
+            flags |= (byte)(previous.Flags & (Selected | Approved | HasSelection));
+        if ((flags & HasSelection) == 0 && result.Action is (ProposedAction.Copy or ProposedAction.Update or ProposedAction.Prepare))
+            flags |= Selected;
+
+        var first = typeMatches && scan is ScanState.Unscanned &&
+            result.Action is not (ProposedAction.Block or ProposedAction.Report) ? previous.First : -1;
+        if (id >= 0 && previous.First >= 0 && first < 0)
+            foreach (var child in Children(id).ToArray())
+                Drop(child);
+        if (first >= 0 || (typeMatches && previous.Scan == ScanState.Complete && scan == ScanState.Unscanned &&
+            result.Action is not (ProposedAction.Block or ProposedAction.Report)))
+            scan = previous.Scan;
+        if (id < 0)
+        {
+            if (free.TryPop(out var old))
+                id = old;
+            else
+            {
+                id = nodes.Count;
+                nodes.Add(default);
+            }
+        }
+        nodes[id] = new Node
+        {
+            Name = name, Detail = detail, Original = original.GetValueOrDefault(), Backup = backup.GetValueOrDefault(),
+            Parent = parent, First = first, Next = -1, Depth = parent < 0 ? 0 : nodes[parent].Depth + 1,
+            Result = result, Scan = scan, Flags = flags
+        };
+        return id;
+    }
+
+    internal void ReplaceChildren(int directory, List<int> children)
+    {
+        At(directory).First = children.Count == 0 ? -1 : children[0];
+        for (var index = 0; index < children.Count; index++)
+            At(children[index]).Next = index + 1 == children.Count ? -1 : children[index + 1];
+        At(directory).Scan = ScanState.Complete;
+        At(directory).Detail = null;
+    }
+
+    internal void SetScanFailure(int id, string message)
+    {
+        ref var n = ref At(id);
+        var child = n.First;
+        n.First = -1;
+        while (child >= 0)
+        {
+            var next = nodes[child].Next;
+            Drop(child);
+            child = next;
+        }
+        n.Result = new(ComparisonStatus.Error, ProposedAction.Report);
+        n.Scan = ScanState.Failed;
+        n.Detail = message;
+        n.Flags &= HasOriginal | HasBackup;
+    }
+
+    internal void RestoreDirectoryStatus(int id)
+    {
+        ref var n = ref At(id);
+        if (n.Result.Status != ComparisonStatus.Error || n.Scan != ScanState.Failed)
+            return;
+        n.Result = ComparisonResult.Classify((n.Flags & HasOriginal) != 0 ? n.Original : null,
+            (n.Flags & HasBackup) != 0 ? n.Backup : null, 0);
+        if (n.Result.Action == ProposedAction.Prepare)
+            n.Flags |= Selected;
+    }
+
+    internal void UpdateResult(int id, ComparisonResult result, string? detail = null)
+    {
+        ref var n = ref At(id);
+        if (n.Result.Action != result.Action || result.Verification == VerificationState.Revalidate)
+            n.Flags &= HasOriginal | HasBackup;
+        n.Result = result;
+        n.Detail = detail;
+        n.Scan = result.Status == ComparisonStatus.Error ? ScanState.Failed : ScanState.Complete;
+    }
+
+    internal void Drop(int root)
+    {
+        var pending = new Stack<int>();
+        pending.Push(root);
+        while (pending.TryPop(out var id))
+        {
+            foreach (var child in Children(id))
+                pending.Push(child);
+            At(id) = default;
+            free.Push(id);
+        }
+    }
+
+    internal void Changed(int root)
+    {
+        var id = root;
+        while (true)
+        {
+            while (nodes[id].First >= 0)
+                id = nodes[id].First;
+            while (true)
+            {
+                Refresh(id);
+                if (id == root)
+                {
+                    for (var parent = nodes[root].Parent; parent >= 0; parent = nodes[parent].Parent)
+                        Refresh(parent);
+                    Revision++;
+                    return;
+                }
+                if (nodes[id].Next < 0)
+                    id = nodes[id].Parent;
+                else
+                {
+                    id = nodes[id].Next;
+                    break;
+                }
+            }
+        }
+    }
+
+    private void Refresh(int id)
+    {
+        ref var n = ref At(id);
+        var candidate = Eligible(n);
+        n.CandidateCount = candidate ? 1 : 0;
+        n.SelectedCount = candidate && (n.Flags & Selected) != 0 ? 1 : 0;
+        if (n.Scan == ScanState.Partial)
+            n.Scan = ScanState.Complete;
+        for (var child = n.First; child >= 0; child = nodes[child].Next)
+        {
+            var entry = nodes[child];
+            n.CandidateCount += entry.CandidateCount;
+            n.SelectedCount += entry.SelectedCount;
+            if (n.Scan == ScanState.Complete && entry.Scan is ScanState.Partial or ScanState.Unscanned or ScanState.Failed)
+                n.Scan = ScanState.Partial;
+        }
+    }
+}
