@@ -40,9 +40,12 @@ public sealed class SyncPlan
     public PlanSummary Summary { get; }
     public bool IsArchiveTransfer { get; }
 
+    public bool Matches(ComparisonSession session) =>
+        !IsArchiveTransfer && SessionIdentity == session.Identity && Revision == session.Revision;
+
     public ApprovedPlan Approve(ComparisonSession session)
     {
-        if (IsArchiveTransfer || SessionIdentity != session.Identity || Revision != session.Revision || Operations.IsDefaultOrEmpty)
+        if (!Matches(session) || Operations.IsDefaultOrEmpty)
             throw new StaleDataException("The comparison or selection changed after this plan was prepared.");
         return new ApprovedPlan(this);
     }
@@ -107,7 +110,7 @@ public static class PlanBuilder
             Summarize(session.Backup, options, approved, partial, allocationUnit));
     }
 
-    public static SyncPlan ArchiveTransfer(Endpoint source, Endpoint destination, Guid profileId, string sourceName,
+    internal static SyncPlan ArchiveTransfer(Endpoint source, Endpoint destination, Guid profileId, string sourceName,
         string target, FileStamp sourceStamp, FileStamp? expected, IEnumerable<string> parents, CopyOptions options, int allocationUnit)
     {
         if (profileId == Guid.Empty || !RelativePath.IsSafeName(sourceName) || sourceStamp.IsDirectory ||
@@ -193,6 +196,8 @@ public static class PlanBuilder
             warnings.Add($"{reviewed:N0} explicitly reviewed destination file(s) will be replaced.");
         if (warnsSpecial)
             warnings.Add("Some original files are compressed, encrypted, or sparse. The plan preserves ordinary file data only.");
+        if (files > 0 && backup.Volume.FileSystem == "NTFS")
+            warnings.Add("New backup files inherit destination security. CopyKeel does not transfer original ACLs or ownership.");
         if (fatLimit)
             warnings.Add("FAT32 cannot store a file larger than 4 GiB minus one byte. Those operations will fail safely.");
         var directorySpace = checked(directories * allocationUnit);

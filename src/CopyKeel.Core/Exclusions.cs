@@ -65,6 +65,13 @@ public sealed class Exclusions
                 pattern.Append(character switch { '*' => "[^/]*", '?' => "[^/]", _ => Regex.Escape(character.ToString()) });
         }
         pattern.Append(@"\z");
-        return new Regex(pattern.ToString(), RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
+        try
+        {
+            return new Regex(pattern.ToString(), RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
+        }
+        catch (NotSupportedException error)
+        {
+            throw new ArgumentException($"Exclusion pattern is too complex: {input}", error);
+        }
     }
 }

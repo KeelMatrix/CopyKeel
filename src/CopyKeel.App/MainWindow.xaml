@@ -154,7 +154,8 @@
                               RowHeight="29" ColumnHeaderHeight="31" GridLinesVisibility="Horizontal"
                               HorizontalGridLinesBrush="{DynamicResource SubtleBorder}" BorderBrush="{DynamicResource SubtleBorder}"
                               SelectionChanged="Results_SelectionChanged" Sorting="Results_Sorting"
-                              MouseDoubleClick="Results_DoubleClick" AutomationProperties.Name="Comparison results">
+                              MouseDoubleClick="Results_DoubleClick" PreviewMouseRightButtonDown="Results_RightClick"
+                              AutomationProperties.Name="Comparison results">
                         <DataGrid.ContextMenu>
                             <ContextMenu>
                                 <MenuItem Header="Compare immediate contents" Tag="Immediate" Click="Action_Click"/>

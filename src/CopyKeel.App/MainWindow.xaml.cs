@@ -13,10 +13,12 @@ public partial class MainWindow : Window
 {
     private readonly MainViewModel model;
 
-    public MainWindow()
+    public MainWindow() : this(new LocalState()) { }
+
+    internal MainWindow(LocalState store)
     {
         InitializeComponent();
-        model = new(this);
+        model = new(this, store);
         DataContext = model;
         foreach (var column in ResultGrid.Columns)
             if (column.SortMemberPath.Length > 0 && model.Settings.HiddenColumns.Contains(column.SortMemberPath))
@@ -119,6 +121,16 @@ public partial class MainWindow : Window
 
     private void Results_SelectionChanged(object sender, SelectionChangedEventArgs e) =>
         model?.Highlight(ResultGrid.SelectedItems.OfType<ResultRow>());
+
+    private void Results_RightClick(object sender, MouseButtonEventArgs e)
+    {
+        if (e.OriginalSource is DependencyObject element &&
+            ItemsControl.ContainerFromElement(ResultGrid, element) is DataGridRow { IsSelected: false } row)
+        {
+            ResultGrid.SelectedItem = row.Item;
+            row.Focus();
+        }
+    }
 
     private void Results_Sorting(object sender, DataGridSortingEventArgs e)
     {

@@ -3,6 +3,7 @@ namespace CopyKeel.Core;
 public sealed class ComparisonService(IScanFileSystem fileSystem)
 {
     private readonly record struct Folder(int Id, string Path, int Levels);
+    private readonly record struct FolderCursor(int NextSibling, string ParentPath, int Levels);
     private readonly record struct NamePair(int Original, int Backup, int OriginalEnd, int BackupEnd);
 
     public ComparisonSession Compare(Endpoint original, Endpoint backup, ComparisonOptions options,
@@ -92,57 +93,85 @@ public sealed class ComparisonService(IScanFileSystem fileSystem)
     private void ScanBranch(ComparisonSession session, Folder root, Exclusions exclusions, OperationControl control,
         ProgressTracker progress, Action<ComparisonSession>? firstDirectory)
     {
-        var pending = new Stack<Folder>();
-        pending.Push(root);
-        while (pending.TryPop(out var folder))
+        var ancestry = new Stack<FolderCursor>();
+        Folder? work = root;
+        while (work is { } folder)
         {
             control.Checkpoint();
-            var current = session.Get(folder.Id);
-            progress.Observe(OperationPhase.Enumerating, folder.Path);
-            DirectoryListing? original = null;
-            DirectoryListing? backup = null;
-            try
+            if (ScanFolder(session, folder, exclusions, control, progress))
             {
-                if (session.Options.EnumerationWorkers == 2 && current.Original.HasValue && current.Backup.HasValue)
+                firstDirectory?.Invoke(session);
+                firstDirectory = null;
+                if (folder.Levels > 1 && session.FirstChild(folder.Id) >= 0)
+                    ancestry.Push(new(session.FirstChild(folder.Id), folder.Path, folder.Levels - 1));
+            }
+            work = null;
+            while (ancestry.TryPop(out var cursor))
+            {
+                var id = cursor.NextSibling;
+                if (id < 0)
+                    continue;
+                var sibling = session.NextSibling(id);
+                if (sibling >= 0)
+                    ancestry.Push(cursor with { NextSibling = sibling });
+                var entry = session.Get(id);
+                if (CanScan(entry))
                 {
-                    Parallel.Invoke(new ParallelOptions { CancellationToken = control.Token, MaxDegreeOfParallelism = 2 },
-                        () => original = fileSystem.List(session.Original, folder.Path, control.Token),
-                        () => backup = fileSystem.List(session.Backup, folder.Path, control.Token));
-                }
-                else
-                {
-                    if (current.Original.HasValue)
-                        original = fileSystem.List(session.Original, folder.Path, control.Token);
-                    if (current.Backup.HasValue)
-                        backup = fileSystem.List(session.Backup, folder.Path, control.Token);
+                    work = new Folder(id, RelativePath.Join(cursor.ParentPath, entry.Name), cursor.Levels);
+                    break;
                 }
             }
-            catch (AggregateException failure) when (failure.Flatten().InnerExceptions.All(IsFileError))
-            {
-                session.SetScanFailure(folder.Id, failure.Flatten().InnerExceptions[0].Message);
-                continue;
-            }
-            catch (Exception failure) when (IsFileError(failure))
-            {
-                session.SetScanFailure(folder.Id, failure.Message);
-                continue;
-            }
-
-            control.Checkpoint();
-            session.RestoreDirectoryStatus(folder.Id);
-            var left = original?.Entries ?? [];
-            var right = backup?.Entries ?? [];
-            progress.AddDiscovered((long)left.Count + right.Count);
-            progress.Observe(OperationPhase.Comparing, folder.Path);
-            MergeDirectory(session, folder, left, right, original?.CaseSensitive == true || backup?.CaseSensitive == true,
-                exclusions, progress, control, pending);
-            firstDirectory?.Invoke(session);
-            firstDirectory = null;
         }
+        control.Checkpoint();
+    }
+
+    private bool ScanFolder(ComparisonSession session, Folder folder, Exclusions exclusions,
+        OperationControl control, ProgressTracker progress)
+    {
+        var current = session.Get(folder.Id);
+        progress.Observe(OperationPhase.Enumerating, folder.Path);
+        DirectoryListing? original = null;
+        DirectoryListing? backup = null;
+        try
+        {
+            if (session.Options.EnumerationWorkers == 2 && current.Original.HasValue && current.Backup.HasValue)
+            {
+                Parallel.Invoke(new ParallelOptions { CancellationToken = control.Token, MaxDegreeOfParallelism = 2 },
+                    () => original = fileSystem.List(session.Original, folder.Path, control.Token),
+                    () => backup = fileSystem.List(session.Backup, folder.Path, control.Token));
+            }
+            else
+            {
+                if (current.Original.HasValue)
+                    original = fileSystem.List(session.Original, folder.Path, control.Token);
+                if (current.Backup.HasValue)
+                    backup = fileSystem.List(session.Backup, folder.Path, control.Token);
+            }
+        }
+        catch (AggregateException failure) when (failure.Flatten().InnerExceptions.All(IsFileError))
+        {
+            session.SetScanFailure(folder.Id, failure.Flatten().InnerExceptions[0].Message);
+            return false;
+        }
+        catch (Exception failure) when (IsFileError(failure))
+        {
+            session.SetScanFailure(folder.Id, failure.Message);
+            return false;
+        }
+
+        control.Checkpoint();
+        session.RestoreDirectoryStatus(folder.Id);
+        var left = original?.Entries ?? [];
+        var right = backup?.Entries ?? [];
+        progress.AddDiscovered((long)left.Count + right.Count);
+        progress.Observe(OperationPhase.Comparing, folder.Path);
+        MergeDirectory(session, folder, left, right, original?.CaseSensitive == true || backup?.CaseSensitive == true,
+            exclusions, progress, control);
+        return true;
     }
 
     private void MergeDirectory(ComparisonSession session, Folder folder, List<DiskEntry> original, List<DiskEntry> backup,
-        bool caseSensitive, Exclusions exclusions, ProgressTracker progress, OperationControl control, Stack<Folder> pending)
+        bool caseSensitive, Exclusions exclusions, ProgressTracker progress, OperationControl control)
     {
         original.Sort(CompareNames);
         backup.Sort(CompareNames);
@@ -210,17 +239,6 @@ public sealed class ComparisonService(IScanFileSystem fileSystem)
             }
             for (var i = 0; i < toHash.Count; i++)
                 session.UpdateResult(toHash[i], results[i].Result, results[i].Error);
-        }
-
-        if (folder.Levels > 1)
-        {
-            for (var index = children.Count - 1; index >= 0; index--)
-            {
-                var id = children[index];
-                var child = session.Get(id);
-                if (CanScan(child))
-                    pending.Push(new(id, RelativePath.Join(folder.Path, child.Name), folder.Levels - 1));
-            }
         }
 
         void Append(string name, FileStamp? source, FileStamp? destination, bool collision)

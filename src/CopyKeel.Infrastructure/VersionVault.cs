@@ -143,6 +143,9 @@ public sealed class VersionVault
     {
         Validate(version.Key, version.RelativePath);
         RelativePath.Validate(relativeTarget);
+        if (restore && (target.Volume != backup.Volume || target.RootId != backup.RootId ||
+            !string.Equals(relativeTarget, version.RelativePath, StringComparison.Ordinal)))
+            throw new SafetyException("A version can only be restored to its relative path in the approved backup.");
         if (relativeTarget.Split('\\').Any(Exclusions.IsOwned))
             throw new SafetyException("Version transfers cannot target CopyKeel-managed storage.");
         using var folder = PinExisting(backup, version.Key);
@@ -271,7 +274,7 @@ public sealed class VersionVault
     }
 
     private static string Digest(string path) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(path)));
-    private static bool IsDigest(string name) => name.Length == 64 && name.All(char.IsAsciiHexDigit);
-    private static bool IsStamp(string name) => name.Length == 55 && name[22] == '-' &&
+    private static bool IsDigest(string name) => name is { Length: 64 } && name.All(char.IsAsciiHexDigit);
+    private static bool IsStamp(string name) => name is { Length: 55 } && name[22] == '-' &&
         Guid.TryParseExact(name[23..], "N", out _) && RelativePath.IsSafeName(name);
 }

@@ -1,5 +1,3 @@
-using System.Runtime.InteropServices;
-
 namespace CopyKeel.Core;
 
 public readonly record struct ComparisonEntry(
@@ -18,6 +16,8 @@ public sealed record ComparisonSummary(long[] Counts, bool Complete)
     public long Unchanged => this[ComparisonStatus.ProbablyIdentical] + this[ComparisonStatus.ContentIdentical];
 }
 
+public readonly record struct SelectionTotals(long Files, long Directories, long Bytes);
+
 public sealed class ComparisonSession
 {
     private struct Node
@@ -32,9 +32,28 @@ public sealed class ComparisonSession
         public int Depth;
         public int SelectedCount;
         public int CandidateCount;
+        public int SelectedDirectories;
+        public int ImplicitDirectories;
+        public long SelectedBytes;
         public ComparisonResult Result;
         public ScanState Scan;
         public byte Flags;
+    }
+
+    private sealed class NodeStore
+    {
+        private const int BlockBits = 12;
+        private const int BlockSize = 1 << BlockBits;
+        private readonly List<Node[]> blocks = [];
+        public int Count { get; private set; }
+        public ref Node this[int id] => ref blocks[id >> BlockBits][id & (BlockSize - 1)];
+
+        public void Grow()
+        {
+            if ((Count & (BlockSize - 1)) == 0)
+                blocks.Add(new Node[BlockSize]);
+            Count++;
+        }
     }
 
     private const byte HasOriginal = 1;
@@ -42,7 +61,7 @@ public sealed class ComparisonSession
     private const byte Selected = 4;
     private const byte Approved = 8;
     private const byte HasSelection = 16;
-    private readonly List<Node> nodes = [];
+    private readonly NodeStore nodes = new();
     private readonly Stack<int> free = new();
 
     public ComparisonSession(Endpoint original, Endpoint backup, ComparisonOptions options)
@@ -60,8 +79,17 @@ public sealed class ComparisonSession
     public ComparisonOptions Options { get; private set; }
     public Guid Identity { get; } = Guid.NewGuid();
     public long Revision { get; private set; }
+    public SelectionTotals Selection
+    {
+        get
+        {
+            var root = nodes[0];
+            return new(root.SelectedCount - root.SelectedDirectories + root.ImplicitDirectories,
+                root.SelectedDirectories, root.SelectedBytes);
+        }
+    }
 
-    private ref Node At(int id) => ref CollectionsMarshal.AsSpan(nodes)[id];
+    private ref Node At(int id) => ref nodes[id];
 
     public ComparisonEntry Get(int id)
     {
@@ -73,6 +101,8 @@ public sealed class ComparisonSession
     }
 
     public bool Contains(int id) => (uint)id < (uint)nodes.Count && nodes[id].Name is not null;
+    internal int FirstChild(int id) => nodes[id].First;
+    internal int NextSibling(int id) => nodes[id].Next;
 
     public IEnumerable<int> Children(int id)
     {
@@ -248,7 +278,7 @@ public sealed class ComparisonSession
             else
             {
                 id = nodes.Count;
-                nodes.Add(default);
+                nodes.Grow();
             }
         }
         nodes[id] = new Node
@@ -359,6 +389,10 @@ public sealed class ComparisonSession
         var candidate = Eligible(n);
         n.CandidateCount = candidate ? 1 : 0;
         n.SelectedCount = candidate && (n.Flags & Selected) != 0 ? 1 : 0;
+        var directory = n.Original.IsDirectory;
+        n.SelectedDirectories = 0;
+        n.SelectedBytes = n.SelectedCount > 0 && !directory ? n.Original.Size : 0;
+        var implicitDirectories = 0;
         if (n.Scan == ScanState.Partial)
             n.Scan = ScanState.Complete;
         for (var child = n.First; child >= 0; child = nodes[child].Next)
@@ -366,8 +400,18 @@ public sealed class ComparisonSession
             var entry = nodes[child];
             n.CandidateCount += entry.CandidateCount;
             n.SelectedCount += entry.SelectedCount;
+            n.SelectedDirectories += entry.SelectedDirectories;
+            n.SelectedBytes += entry.SelectedBytes;
+            implicitDirectories += entry.ImplicitDirectories;
             if (n.Scan == ScanState.Complete && entry.Scan is ScanState.Partial or ScanState.Unscanned or ScanState.Failed)
                 n.Scan = ScanState.Partial;
         }
+        if (directory && candidate && n.SelectedCount > 0)
+        {
+            n.SelectedDirectories++;
+            if ((n.Flags & Selected) == 0)
+                implicitDirectories++;
+        }
+        n.ImplicitDirectories = implicitDirectories;
     }
 }

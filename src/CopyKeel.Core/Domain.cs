@@ -143,6 +143,8 @@ public static class RelativePath
             && !stem.Equals("PRN", StringComparison.OrdinalIgnoreCase)
             && !stem.Equals("AUX", StringComparison.OrdinalIgnoreCase)
             && !stem.Equals("NUL", StringComparison.OrdinalIgnoreCase)
+            && !stem.Equals("CONIN$", StringComparison.OrdinalIgnoreCase)
+            && !stem.Equals("CONOUT$", StringComparison.OrdinalIgnoreCase)
             && !(stem.Length == 4 && ("123456789¹²³".AsSpan().Contains(stem[3])) &&
                  (stem[..3].Equals("COM", StringComparison.OrdinalIgnoreCase) ||
                   stem[..3].Equals("LPT", StringComparison.OrdinalIgnoreCase)));

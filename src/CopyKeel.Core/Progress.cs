@@ -117,6 +117,7 @@ public sealed class ProgressTracker
     private readonly long plannedFiles;
     private long pending;
     private long pendingDirectories;
+    private long pendingDirectoryMetadata;
     private long discovered, compared, committed, directories, errors, skipped, transferred, verified, committedBytes;
     private long sampledBytes;
     private double sampledAt;
@@ -129,6 +130,7 @@ public sealed class ProgressTracker
     private double? estimatedProgress;
     private EtaRange eta;
     private bool finished;
+    private bool ended;
     private OperationPhase phase = OperationPhase.Discovering;
     private string path = "";
     private int current = -1;
@@ -148,6 +150,7 @@ public sealed class ProgressTracker
         plannedFiles = plan.Summary.Files;
         pending = plan.Operations.Length;
         pendingDirectories = plan.Summary.Directories;
+        pendingDirectoryMetadata = plan.IsArchiveTransfer ? 0 : pendingDirectories;
         foreach (var operation in plan.Operations)
         {
             if (operation.Type == OperationType.CreateDirectory)
@@ -186,10 +189,10 @@ public sealed class ProgressTracker
     {
         lock (sync)
         {
-            active[index] = new Work(operation);
+            var initial = operation.Type == OperationType.CreateDirectory ? OperationPhase.DirectoryCreation : OperationPhase.Setup;
+            active[index] = new Work(operation) { Phase = initial };
             current = index;
-            Observe(operation.Type == OperationType.CreateDirectory ? OperationPhase.DirectoryCreation : OperationPhase.Setup,
-                operation.RelativePath);
+            Observe(initial, operation.RelativePath);
         }
     }
 
@@ -264,7 +267,11 @@ public sealed class ProgressTracker
             var operation = work.Operation;
             pending--;
             if (operation.Type == OperationType.CreateDirectory)
+            {
                 pendingDirectories--;
+                if (outcome != OperationOutcome.Completed && pendingDirectoryMetadata > 0)
+                    pendingDirectoryMetadata--;
+            }
             else
             {
                 var bucket = Bucket(operation.Size);
@@ -290,6 +297,22 @@ public sealed class ProgressTracker
         }
     }
 
+    public OperationPhase PhaseOf(int index)
+    {
+        lock (sync)
+            return active.TryGetValue(index, out var work) ? work.Phase : phase;
+    }
+
+    public void CompleteDirectoryMetadata()
+    {
+        lock (sync)
+        {
+            if (pendingDirectoryMetadata > 0)
+                pendingDirectoryMetadata--;
+            lastActivity = ActiveTime();
+        }
+    }
+
     public void SetPaused(bool isPaused)
     {
         lock (sync)
@@ -309,9 +332,12 @@ public sealed class ProgressTracker
         lock (sync)
         {
             SetPaused(false);
+            ended = true;
             finished = finalized;
             if (finalized)
                 phase = OperationPhase.Finished;
+            else if (phase != OperationPhase.Cancelling)
+                phase = OperationPhase.Error;
             eta = default;
         }
     }
@@ -331,7 +357,7 @@ public sealed class ProgressTracker
                 sampledBytes = transferred;
                 sampledAt = now;
             }
-            if (exactTotal && !finished && phase is not OperationPhase.Cancelling && now - lastEtaAt >= 1)
+            if (exactTotal && !ended && phase is not OperationPhase.Cancelling && now - lastEtaAt >= 1)
             {
                 (eta, estimatedProgress) = Estimate(now, sinceActivity);
                 lastEtaAt = now;
@@ -344,13 +370,14 @@ public sealed class ProgressTracker
                 now > 0 ? transferred / now : 0, now > 0 ? committed / now : 0, now > 0 ? directories / now : 0,
                 TimeSpan.FromSeconds(now), TimeSpan.FromSeconds(WallTime()), TimeSpan.FromSeconds(WallTime() - now),
                 TimeSpan.FromSeconds(sinceActivity), finished ? 1 : estimatedProgress, eta,
-                !finished && !pauseStart.HasValue && sinceActivity >= 4);
+                !ended && !pauseStart.HasValue && sinceActivity >= 4);
         }
     }
 
     private (EtaRange Range, double? Fraction) Estimate(double now, double idle)
     {
-        var totalRemaining = pendingDirectories * Cost(OperationPhase.DirectoryCreation, AllSizes, 0.008) + 0.15;
+        var totalRemaining = pendingDirectories * Cost(OperationPhase.DirectoryCreation, AllSizes, 0.008) +
+            pendingDirectoryMetadata * Cost(OperationPhase.Finalizing, AllSizes, 0.003) + 0.15;
         double modeledOperations = 0;
         foreach (var (load, bucket) in workload.Select((load, index) => (load, index)))
         {

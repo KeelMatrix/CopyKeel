@@ -270,6 +270,10 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
                 if (Critical(failure))
                     throw;
             }
+            finally
+            {
+                run.Progress.CompleteDirectoryMetadata();
+            }
         }
     }
 
@@ -323,6 +327,9 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
         WindowsFileSystem.VerifyExpected(operation.RelativePath, operation.ExpectedBackup, previous?.Stamp);
         if (previous is { Links: > 1 })
             throw new IOException("The backup file has multiple hard links. CopyKeel leaves linked backup files in place.");
+        if (previous.HasValue && !plan.Options.PreserveVersions && plan.Backup.Volume.FileSystem == "NTFS" &&
+            WindowsNative.HasNamedStreams(RelativePath.Join(parent.Canonical.TrimEnd('\\'), name)))
+            throw new IOException("The existing backup has alternate data streams. Enable version preservation to retain those streams before replacement.");
         if (original.Links > 1 || (original.Stamp.Attributes &
             (FileAttributes.Encrypted | FileAttributes.Compressed | FileAttributes.SparseFile)) != 0 ||
             (plan.Original.Volume.FileSystem == "NTFS" &&
@@ -363,9 +370,7 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
                     WindowsNative.GenericRead, FileShare.ReadWrite | FileShare.Delete) ??
                     throw new IOException("The staged file vanished before SHA-256 verification.");
                 using var reread = new FileStream(independent, FileAccess.Read, 1);
-                var copiedHash = WindowsFileSystem.HashStream(reread, control, bytes => progress.VerifyBytes(index, bytes), out var length);
-                if (length != operation.Size || !CryptographicOperations.FixedTimeEquals(originalHash.GetHashAndReset(), copiedHash))
-                    throw new IOException("Staging SHA-256 verification failed.");
+                VerifyPayload(reread, operation.Size, originalHash.GetHashAndReset(), control, bytes => progress.VerifyBytes(index, bytes));
             }
             Measure(OperationPhase.Verifying, started, originalHash is not null ? copied : 0);
         }
@@ -379,7 +384,10 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
 
         started = SetPhase(OperationPhase.Metadata);
         WindowsNative.SetMetadata(staging, original);
-        record = record with { Temporary = WindowsNative.Inspect(staging).Identity };
+        var prepared = WindowsNative.Inspect(staging);
+        if (prepared.Stamp.Size != operation.Size)
+            throw new IOException("The staged file size changed before installation.");
+        record = record with { Temporary = prepared.Identity };
         save(record);
         Measure(OperationPhase.Metadata, started);
         started = SetPhase(OperationPhase.Flushing);
@@ -412,7 +420,7 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
                 WindowsNative.ReadAttributes, FileShare.ReadWrite | FileShare.Delete);
             var installed = committed is null ? null : (HandleInfo?)WindowsNative.Inspect(committed);
             if (installed is null || installed.Value.Identity != WindowsNative.Inspect(staging).Identity ||
-                installed.Value.Stamp.Size != operation.Size)
+                installed.Value.Stamp != prepared.Stamp)
                 throw new SafetyException("The final backup name could not be verified after installation.");
             if (prior is not null && versionFolder is null)
                 WindowsNative.DeleteOwned(prior);
@@ -472,6 +480,13 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
         WindowsFileSystem.OpenFile(parent, RelativePath.Name(path), WindowsNative.GenericRead, FileShare.Read) ??
         throw new FileNotFoundException("The approved original file is missing.", path);
 
+    internal static void VerifyPayload(Stream staging, long expected, byte[] sourceDigest, OperationControl control, Action<int>? read = null)
+    {
+        var digest = WindowsFileSystem.HashStream(staging, control, read, out var length);
+        if (length != expected || !CryptographicOperations.FixedTimeEquals(sourceDigest, digest))
+            throw new IOException("Staging SHA-256 verification failed.");
+    }
+
     private static void Revalidate(Endpoint backup, string path, ulong parentId, long remaining)
     {
         using var current = WindowsFileSystem.Pin(backup, RelativePath.Parent(path));
@@ -516,6 +531,7 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
 
         public void End(int index, RunStatus status, string? message = null)
         {
+            var phase = dryRun ? OperationPhase.Planning : Progress.PhaseOf(index);
             Results[index] = status;
             if (dryRun)
                 Progress.AddCompared(1);
@@ -527,7 +543,7 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
                     _ => OperationOutcome.Skipped
                 });
             if (message is not null)
-                Issue(plan.Operations[index].RelativePath, OperationPhase.Error, message);
+                Issue(plan.Operations[index].RelativePath, phase, message);
         }
 
         public void Issue(string path, OperationPhase phase, string message, bool warning = false)

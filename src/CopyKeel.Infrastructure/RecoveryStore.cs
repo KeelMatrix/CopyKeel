@@ -178,7 +178,7 @@ public sealed class RecoveryStore
 
     private static void Validate(ActiveMutation record)
     {
-        if (record.Id == Guid.Empty || record.Backup is null || record.Backup.Volume is null ||
+        if (record.Id == Guid.Empty || record.Backup is null || record.Backup.Volume?.Id is null ||
             !record.Backup.Volume.Id.StartsWith(@"\\?\VOLUME{", StringComparison.OrdinalIgnoreCase) ||
             !record.Backup.Volume.Id.EndsWith('}') ||
             !Guid.TryParse(record.Backup.Volume.Id[10..], out _))

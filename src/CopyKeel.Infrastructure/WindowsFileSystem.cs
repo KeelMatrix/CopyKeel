@@ -176,10 +176,25 @@ public sealed class WindowsFileSystem : IScanFileSystem
     {
         RelativePath.Validate(relative, allowEmpty: true);
         RelativePath.Validate(endpoint.RelativeRoot, allowEmpty: true);
-        var lease = OpenVolume(endpoint.Volume.Id + "\\", endpoint.Volume);
+        DirectoryLease lease;
         try
         {
-            Walk(lease, endpoint.RelativeRoot, create: false);
+            lease = OpenVolume(endpoint.Volume.Id + "\\", endpoint.Volume);
+        }
+        catch (StorageException failure) when (failure.Code is 2 or 3 or 15 or 21 or 55 or 433 or 1006 or 1110 or 1167)
+        {
+            throw new SafetyException($"The approved volume is unavailable. {failure.Message}");
+        }
+        try
+        {
+            try
+            {
+                Walk(lease, endpoint.RelativeRoot, create: false);
+            }
+            catch (DirectoryNotFoundException failure)
+            {
+                throw new SafetyException($"A selected root directory is missing. {failure.Message}");
+            }
             if (WindowsNative.Inspect(lease.Handle).Identity.Id != endpoint.RootId)
                 throw new SafetyException("A selected root directory was replaced after comparison.");
             Walk(lease, relative, create: false);
@@ -229,7 +244,7 @@ public sealed class WindowsFileSystem : IScanFileSystem
         uint disposition = WindowsNative.OpenExisting)
     {
         var exact = CheckCase(parent, name);
-        var handle = WindowsNative.OpenChild(parent.Handle, name, access, share, disposition,
+        var handle = WindowsNative.OpenChild(parent.Handle, name, access | WindowsNative.ReadAttributes, share, disposition,
             directory: false, exactCase: exact);
         if (handle is null)
             return null;

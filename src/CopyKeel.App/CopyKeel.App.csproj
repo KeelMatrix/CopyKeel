@@ -12,5 +12,6 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../CopyKeel.Infrastructure/CopyKeel.Infrastructure.csproj" />
+    <InternalsVisibleTo Include="CopyKeel.Tests" />
   </ItemGroup>
 </Project>
