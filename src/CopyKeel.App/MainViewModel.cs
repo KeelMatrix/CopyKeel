@@ -146,7 +146,7 @@ internal sealed class MainViewModel : Observable
             lastReport is { DryRun: false, Successful: false } && lastReport.Plan.Matches(session!));
         Add("Report", _ => ExportReport(), () => Idle && (session is not null || lastReport is not null));
         Add("Versions", _ => ViewVersions(), () => Idle && ActiveProfile is not null);
-        Add("Recovery", _ => Recover(show: true));
+        Add("Recovery", _ => ReviewRecovery());
         Add("Rename", _ => Advisory(duplicates: false), HasSession);
         Add("Duplicates", _ => Advisory(duplicates: true), HasSession);
         Commands = commands;
@@ -284,7 +284,7 @@ internal sealed class MainViewModel : Observable
 
     public async Task Start()
     {
-        await Safe(Recover(show: false));
+        await Safe(RecoverOnStartup());
         HasProgress = false;
         if (Profiles.Count == 1 && ActiveProfile is null)
             ActiveProfile = Profiles[0];
@@ -848,7 +848,9 @@ internal sealed class MainViewModel : Observable
         Notify(nameof(ReportSummary));
         Notify(nameof(Issues));
         ResultTab = 1;
-        Status = ReportSummary;
+        Status = counts.ContainsKey(RunStatus.CompletedRecoveryPending) || counts.ContainsKey(RunStatus.RecoveryRequired)
+            ? "Recovery is required. Open Tools → Review interrupted changes."
+            : ReportSummary;
         CommandManager.InvalidateRequerySuggested();
     }
 
@@ -1113,21 +1115,85 @@ internal sealed class MainViewModel : Observable
         dialogs.Read(duplicates ? "Duplicate files" : "Rename and move candidates", body.ToString());
     }
 
-    private async Task Recover(bool show)
+    private async Task RecoverOnStartup()
     {
-        var result = await Track((operation, tracker) => store.Recovery.Reconcile(operation.Token));
-        if (result.Warnings.Count > 0)
+        var result = await Track((operation, _) =>
         {
-            Status = $"Recovery retained {result.Warnings.Count:N0} entries that need attention.";
-            foreach (var warning in result.Warnings)
+            var startupRecovery = store.Recovery.Reconcile(operation.Token);
+            foreach (var warning in startupRecovery.Warnings)
                 store.Log(warning);
-            dialogs.Read("Backup recovery", Status + "\n\n" + string.Join("\n", result.Warnings));
-        }
-        else if (show || result.Resolved > 0)
-        {
+            return startupRecovery;
+        });
+        if (result.Warnings.Count > 0)
+            Status = $"{result.Warnings.Count:N0} recovery entries need attention. Open Tools → Review interrupted changes.";
+        else if (result.Resolved > 0)
             Status = $"Recovery reconciled {result.Resolved:N0} interrupted changes.";
-            if (show)
+    }
+
+    private async Task ReviewRecovery()
+    {
+        string? feedback = null;
+        Guid? selectedId = null;
+        while (true)
+        {
+            var items = await Track((operation, _) => store.Recovery.Review(operation.Token));
+            if (items.Count == 0)
+            {
+                Status = feedback ?? "There are no interrupted changes awaiting review.";
                 dialogs.Read("Backup recovery", Status);
+                return;
+            }
+
+            Status = $"{items.Count:N0} recovery entries need attention. Open Tools → Review interrupted changes.";
+            if (dialogs.ReviewRecovery(items, feedback, selectedId) is not { } choice)
+                return;
+            selectedId = choice.Item?.Id ?? selectedId;
+            if (choice.Refresh || choice.Item is not { } item)
+            {
+                feedback = null;
+                continue;
+            }
+
+            try
+            {
+                if (choice.Action is { } action)
+                {
+                    if (!dialogs.ConfirmRecovery(item, action))
+                        continue;
+                    try
+                    {
+                        var outcome = await Track((operation, tracker) =>
+                        {
+                            tracker.Observe(OperationPhase.Finalizing, item.DestinationPath);
+                            return store.Recovery.Resolve(item, action, operation.Token);
+                        });
+                        feedback = outcome.Message;
+                    }
+                    finally
+                    {
+                        if (session is not null)
+                            ClearSession();
+                    }
+                }
+                else
+                {
+                    await Track((_, _) =>
+                    {
+                        var path = store.Recovery.GetRecoveryDirectory(item);
+                        var explorer = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe");
+                        var start = new ProcessStartInfo(explorer) { UseShellExecute = true };
+                        start.ArgumentList.Add(path);
+                        using var launched = Process.Start(start);
+                        return true;
+                    });
+                    feedback = "Refresh after inspecting the folder in Explorer.";
+                }
+            }
+            catch (Exception failure) when (failure is IOException or UnauthorizedAccessException or ArgumentException
+                or System.ComponentModel.Win32Exception)
+            {
+                feedback = failure.Message;
+            }
         }
     }
 

@@ -56,7 +56,7 @@
                             <MenuItem Header="Find duplicate originals…" Tag="Duplicates" Click="Action_Click"/>
                             <Separator/>
                             <MenuItem Header="Browse saved versions…" Tag="Versions" Click="Action_Click"/>
-                            <MenuItem Header="Reconcile interrupted changes…" Tag="Recovery" Click="Action_Click"/>
+                            <MenuItem Header="Review interrupted changes…" Tag="Recovery" Click="Action_Click"/>
                         </ContextMenu>
                     </Button.ContextMenu>
                 </Button>

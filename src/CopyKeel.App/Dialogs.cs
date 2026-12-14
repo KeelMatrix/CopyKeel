@@ -8,7 +8,7 @@ using Microsoft.Win32;
 
 namespace CopyKeel.App;
 
-internal sealed class Dialogs(Window owner)
+internal sealed partial class Dialogs(Window owner)
 {
     public string? Folder(string title, string current)
     {
@@ -30,12 +30,13 @@ internal sealed class Dialogs(Window owner)
         return dialog.ShowDialog(owner) == true ? dialog.FileName : null;
     }
 
-    public bool Confirm(string title, string message, string action)
+    public bool Confirm(string title, string message, string action, bool defaultAction = true)
     {
         var (window, body, buttons) = Layout(title, 580, 255);
         body.Children.Add(new TextBlock { Text = message, TextWrapping = TextWrapping.Wrap, LineHeight = 21 });
         AddButton(buttons, "Cancel", () => window.DialogResult = false, cancel: true);
-        AddButton(buttons, action, () => window.DialogResult = true, primary: true);
+        var approve = AddButton(buttons, action, () => window.DialogResult = true, primary: true);
+        approve.IsDefault = defaultAction;
         return window.ShowDialog() == true;
     }
 

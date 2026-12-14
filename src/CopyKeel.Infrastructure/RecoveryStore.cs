@@ -20,7 +20,8 @@ internal readonly record struct RecoveryFile(FileIdentity Identity, FileStamp St
 internal sealed record ActiveMutation(
     Guid Id, Endpoint Backup, string RelativePath, FileIdentity Parent, RecoveryFile? Prior,
     MutationStage Stage = MutationStage.Reserved, RecoveryFile? Temporary = null, VersionKey? Version = null,
-    string? Sha256 = null, RecoveryFile? Installed = null, RecoveryFile? Displaced = null)
+    string? Sha256 = null, RecoveryFile? Installed = null, RecoveryFile? Displaced = null,
+    ManualRecovery? Manual = null)
 {
     public string TempName => $".copykeel-tmp-{Id:N}";
     public string RollbackName => $".copykeel-rollback-{Id:N}";
@@ -28,7 +29,7 @@ internal sealed record ActiveMutation(
 
 public sealed record RecoveryResult(int Resolved, IReadOnlyList<string> Warnings);
 
-public sealed class RecoveryStore
+public sealed partial class RecoveryStore
 {
     private readonly string directory;
     private const int RecordLimit = 64;
@@ -162,7 +163,24 @@ public sealed class RecoveryStore
 
     internal RecoveryDisposition ResolveOne(ActiveMutation record, CancellationToken cancellationToken = default)
     {
+        try
+        {
+            return ReconcileMutation(record, cancellationToken);
+        }
+        catch (Exception failure) when (failure is IOException or UnauthorizedAccessException or ArgumentException or JsonException)
+        {
+            RememberReviewReason(record.Id, failure.Message);
+            throw;
+        }
+    }
+
+    private RecoveryDisposition ReconcileMutation(ActiveMutation record, CancellationToken cancellationToken)
+    {
         Validate(record);
+        if (record.Manual is not null)
+            throw new SafetyException("This record has a recovery move in progress. Continue from the recovery review.");
+        if (record.Prior.HasValue && record.Backup.Volume.FileSystem != "NTFS")
+            throw new SafetyException("Recovery cannot replace or restore a previous file on this filesystem.");
         var relativeParent = RelativePath.Parent(record.RelativePath);
         var name = RelativePath.Name(record.RelativePath);
         using var parent = WindowsFileSystem.Pin(record.Backup, relativeParent);
@@ -170,7 +188,6 @@ public sealed class RecoveryStore
             throw new SafetyException($"Recovery needs the original backup directory for {record.RelativePath}.");
 
         using var final = WindowsFileSystem.OpenFile(parent, name, WindowsNative.GenericRead, FileShare.Read);
-        using var temp = OpenArtifact(parent, record.TempName, record.Temporary, allowRename: false);
         using var versionParent = record.Version is null ? null : VersionVault.PinExisting(record.Backup, record.Version);
         using var previous = record.Version is null
             ? OpenArtifact(parent, record.RollbackName, record.Displaced ?? record.Prior, record.Displaced is null)
@@ -178,16 +195,27 @@ public sealed class RecoveryStore
 
         var disposition = RecoveryDisposition.Aborted;
         var finalInfo = final is null ? null : (HandleInfo?)WindowsNative.Inspect(final);
+        // Restoring the identified old file into an empty name is independent of staging cleanup.
+        // A changed temporary artifact can still block retirement of the record below.
+        if (previous is not null && finalInfo is null)
+        {
+            var move = new RecoveryMove(RecoveryPart.Restore, Guid.NewGuid(), RecoveryFile.Capture(WindowsNative.Inspect(previous)));
+            Save(record with { Manual = new([move]) });
+            cancellationToken.ThrowIfCancellationRequested();
+            WindowsFileSystem.CheckCase(parent, name);
+            WindowsNative.Rename(previous, parent.Handle, name);
+            var restored = RecoveryFile.Capture(WindowsNative.Inspect(previous));
+            if (!SameMovedFile(move.Before, restored))
+                throw new SafetyException("The restored file's identity or metadata changed. Review the recovery evidence.");
+            Save(record with { Manual = new([move with { After = restored }]) });
+        }
+
+        using var temp = OpenArtifact(parent, record.TempName, record.Temporary, allowRename: false);
         if (previous is not null)
         {
-            if (finalInfo is null)
+            if (finalInfo is { } installedInfo)
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                WindowsNative.Rename(previous, parent.Handle, name);
-            }
-            else
-            {
-                RequireInstalled(final!, finalInfo.Value, record, cancellationToken);
+                RequireInstalled(final!, installedInfo, record, cancellationToken);
                 if (temp is not null)
                     throw new SafetyException($"Recovery retained an unexpected staging file for {record.RelativePath}.");
                 if (record.Version is null)
@@ -228,7 +256,7 @@ public sealed class RecoveryStore
         return disposition;
     }
 
-    private static void RequireInstalled(SafeFileHandle final, HandleInfo info, ActiveMutation record, CancellationToken token)
+    private void RequireInstalled(SafeFileHandle final, HandleInfo info, ActiveMutation record, CancellationToken token)
     {
         if (record.Stage < MutationStage.Prepared ||
             !(record.Installed?.Matches(info) ??
@@ -241,7 +269,10 @@ public sealed class RecoveryStore
             var digest = WindowsFileSystem.HashStream(input, new OperationControl(token), null, out var length);
             if (length != info.Stamp.Size || !CryptographicOperations.FixedTimeEquals(digest, Convert.FromHexString(hex)) ||
                 !RecoveryFile.Capture(info).Matches(WindowsNative.Inspect(final)))
+            {
+                RememberRejectedFinal(record.Id, RecoveryFile.Capture(info));
                 throw new SafetyException($"Recovery retained backup data for {record.RelativePath}. The installed file failed its recorded SHA-256 verification.");
+            }
         }
     }
 
