@@ -37,6 +37,8 @@ internal static unsafe class WindowsNative
     private const int DispositionInfo = 4;
     private const int DispositionInfoEx = 21;
     private const int CaseSensitiveInfo = 23;
+    private const uint SetCompressionControl = 0x0009C040;
+    private const uint SetSparseControl = 0x000900C4;
 
     public static SafeFileHandle OpenAnchor(string absolute)
     {
@@ -54,8 +56,24 @@ internal static unsafe class WindowsNative
     {
         if (!RelativePath.IsSafeName(name))
             throw new SafetyException($"Unsafe path component: {name}");
-        if (name.Length == 0)
-            throw new SafetyException("A file name is required.");
+        return OpenRelative(parent, name, access, share, disposition, directory, exactCase);
+    }
+
+    public static SafeFileHandle OpenNamedStream(SafeFileHandle parent, string name, string stream, uint access,
+        FileShare share, uint disposition, bool exactCase)
+    {
+        const string type = ":$DATA";
+        if (!RelativePath.IsSafeName(name) || stream.Length <= 1 + type.Length ||
+            stream[0] != ':' || !stream.EndsWith(type, StringComparison.Ordinal) ||
+            stream.AsSpan(1, stream.Length - 1 - type.Length).IndexOfAny(":\\/\0") >= 0)
+            throw new SafetyException("The file has an unsafe or unsupported alternate data stream name.");
+        return OpenRelative(parent, name + stream, access, share, disposition, directory: false, exactCase)
+            ?? throw new StaleDataException($"An alternate data stream changed: {name}{stream}.");
+    }
+
+    private static SafeFileHandle? OpenRelative(SafeFileHandle parent, string name, uint access, FileShare share,
+        uint disposition, bool? directory, bool exactCase)
+    {
         fixed (char* characters = name)
         {
             var length = checked((ushort)(name.Length * 2));
@@ -157,24 +175,39 @@ internal static unsafe class WindowsNative
         throw new StorageException("Cannot query directory case sensitivity", error);
     }
 
-    public static bool HasNamedStreams(string path)
+    public static bool HasNamedStreams(string path) => EnumerateNamedStreams(path).Any();
+
+    public static IEnumerable<(string Name, long Size)> EnumerateNamedStreams(string path)
     {
         using var find = FindFirstStreamW(path, 0, out var data, 0);
         if (find.IsInvalid)
         {
             var error = Marshal.GetLastPInvokeError();
             if (error == 38)
-                return false;
+                yield break;
             throw new StorageException("Cannot query alternate data streams", error);
         }
-        if (!string.Equals(data.Name, "::$DATA", StringComparison.Ordinal))
-            return true;
-        if (FindNextStreamW(find, out _))
-            return true;
+        do
+        {
+            if (!string.Equals(data.Name, "::$DATA", StringComparison.Ordinal))
+                yield return (data.Name, data.Size);
+        } while (FindNextStreamW(find, out data));
         var end = Marshal.GetLastPInvokeError();
         if (end != 38)
             throw new StorageException("Cannot finish reading alternate data streams", end);
-        return false;
+    }
+
+    public static void SetCompression(SafeFileHandle file)
+    {
+        ushort format = 1; // COMPRESSION_FORMAT_DEFAULT
+        if (!DeviceIoControl(file, SetCompressionControl, &format, sizeof(ushort), IntPtr.Zero, 0, out _, IntPtr.Zero))
+            throw Failure("Cannot preserve NTFS compression");
+    }
+
+    public static void SetSparse(SafeFileHandle file)
+    {
+        if (!DeviceIoControl(file, SetSparseControl, null, 0, IntPtr.Zero, 0, out _, IntPtr.Zero))
+            throw Failure("Cannot preserve the sparse file layout");
     }
 
     public static void SetMetadata(SafeFileHandle target, HandleInfo source, bool directory = false)
@@ -305,4 +338,7 @@ internal static unsafe class WindowsNative
     private static extern bool FindNextStreamW(FindStreamHandle find, out StreamDetails data);
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool FindClose(IntPtr handle);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool DeviceIoControl(SafeFileHandle file, uint code, void* input, uint inputSize,
+        IntPtr output, uint outputSize, out uint returned, IntPtr overlapped);
 }

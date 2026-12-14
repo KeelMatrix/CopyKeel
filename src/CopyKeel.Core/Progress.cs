@@ -45,6 +45,7 @@ public sealed class ProgressTracker
     {
         public PlannedOperation Operation { get; } = operation;
         public long Transfer;
+        public long Written;
         public long Verify;
         public bool Flushed;
         public double StageSince;
@@ -298,14 +299,17 @@ public sealed class ProgressTracker
         }
     }
 
-    public void Transfer(int index, int bytes)
+    public void Transfer(int index, int bytes) => Transfer(index, bytes, bytes);
+
+    public void Transfer(int index, int processedBytes, int writtenBytes)
     {
         lock (sync)
         {
             var work = active[index];
-            work.Transfer += bytes;
-            transferred += bytes;
-            copying.Bytes += bytes;
+            work.Transfer += processedBytes;
+            work.Written += writtenBytes;
+            transferred += writtenBytes;
+            copying.Bytes += writtenBytes;
             current = index;
             work.LastActivity = ActiveTime();
             SetActivity(OperationPhase.Copying, work.Operation.RelativePath, work.LastActivity);
@@ -337,7 +341,7 @@ public sealed class ProgressTracker
         lock (sync)
         {
             var work = active[index];
-            work.Transfer = work.Verify = 0;
+            work.Transfer = work.Written = work.Verify = 0;
             work.Flushed = false;
             var now = ActiveTime();
             work.RetryUntil = now + delay.TotalSeconds;
@@ -480,7 +484,7 @@ public sealed class ProgressTracker
             foreach (var entry in active.Values)
             {
                 if (!entry.Flushed)
-                    awaitingFlush += entry.Transfer;
+                    awaitingFlush += entry.Written;
                 if (entry.Phase is OperationPhase.Copying or OperationPhase.Verifying or OperationPhase.Flushing)
                     idle = Math.Max(idle, now - entry.LastActivity);
             }

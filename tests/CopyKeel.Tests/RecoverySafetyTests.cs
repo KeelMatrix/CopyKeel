@@ -58,6 +58,40 @@ public sealed class RecoverySafetyTests : IDisposable
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Recovery_checks_named_streams_before_releasing_the_rollback(bool changeStream)
+    {
+        var fixture = Setup();
+        File.WriteAllText(Path.Combine(fixture.Original.DisplayPath, "file.txt:notes"), "original stream");
+        Interrupt(fixture, CopyCheckpoint.InstalledRecorded, VerificationMode.Basic);
+        var recordPath = Assert.Single(Directory.GetFiles(Path.Combine(root, "State", "Active"), "*.json"));
+        var record = LocalState.ReadJson<ActiveMutation>(recordPath);
+        Assert.NotNull(record.StreamsSha256);
+        Assert.Equal("original stream", File.ReadAllText(fixture.Target + ":notes"));
+        var rollback = Path.Combine(fixture.Backup.DisplayPath, record.RollbackName);
+        if (changeStream)
+        {
+            File.WriteAllText(fixture.Target + ":notes", "modified stream");
+            using var parent = WindowsFileSystem.Pin(fixture.Backup);
+            using var final = WindowsFileSystem.OpenFile(parent, "file.txt", WindowsNative.GenericRead, FileShare.Read)!;
+            fixture.State.Recovery.Save(record with { Installed = RecoveryFile.Capture(WindowsNative.Inspect(final)) });
+        }
+
+        var result = fixture.State.Recovery.Reconcile();
+        if (changeStream)
+        {
+            Assert.Contains("alternate data streams failed verification", Assert.Single(result.Warnings), StringComparison.Ordinal);
+            Assert.Equal(Fixture.Prior, File.ReadAllText(rollback));
+        }
+        else
+        {
+            Assert.Equal(1, result.Resolved);
+            Assert.False(File.Exists(rollback));
+        }
+    }
+
+    [Theory]
     [InlineData(VerificationMode.Basic)]
     [InlineData(VerificationMode.Size)]
     [InlineData(VerificationMode.Sha256)]

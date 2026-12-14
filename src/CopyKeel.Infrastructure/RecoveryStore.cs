@@ -21,7 +21,7 @@ internal sealed record ActiveMutation(
     Guid Id, Endpoint Backup, string RelativePath, FileIdentity Parent, RecoveryFile? Prior,
     MutationStage Stage = MutationStage.Reserved, RecoveryFile? Temporary = null, VersionKey? Version = null,
     string? Sha256 = null, RecoveryFile? Installed = null, RecoveryFile? Displaced = null,
-    ManualRecovery? Manual = null)
+    ManualRecovery? Manual = null, string? StreamsSha256 = null)
 {
     public string TempName => $".copykeel-tmp-{Id:N}";
     public string RollbackName => $".copykeel-rollback-{Id:N}";
@@ -215,7 +215,7 @@ public sealed partial class RecoveryStore
         {
             if (finalInfo is { } installedInfo)
             {
-                RequireInstalled(final!, installedInfo, record, cancellationToken);
+                RequireInstalled(parent, name, final!, installedInfo, record, cancellationToken);
                 if (temp is not null)
                     throw new SafetyException($"Recovery retained an unexpected staging file for {record.RelativePath}.");
                 if (record.Version is null)
@@ -237,7 +237,7 @@ public sealed partial class RecoveryStore
         {
             if (record.Prior.HasValue && (record.Stage != MutationStage.Installed || record.Version is not null))
                 throw new SafetyException($"Recovery could not identify the previous backup for {record.RelativePath}.");
-            RequireInstalled(final!, info, record, cancellationToken);
+            RequireInstalled(parent, name, final!, info, record, cancellationToken);
             disposition = RecoveryDisposition.Installed;
         }
         else if (record.Prior.HasValue && finalInfo is null)
@@ -256,7 +256,8 @@ public sealed partial class RecoveryStore
         return disposition;
     }
 
-    private void RequireInstalled(SafeFileHandle final, HandleInfo info, ActiveMutation record, CancellationToken token)
+    private void RequireInstalled(WindowsFileSystem.DirectoryLease parent, string name, SafeFileHandle final, HandleInfo info,
+        ActiveMutation record, CancellationToken token)
     {
         if (record.Stage < MutationStage.Prepared ||
             !(record.Installed?.Matches(info) ??
@@ -273,6 +274,13 @@ public sealed partial class RecoveryStore
                 RememberRejectedFinal(record.Id, RecoveryFile.Capture(info));
                 throw new SafetyException($"Recovery retained backup data for {record.RelativePath}. The installed file failed its recorded SHA-256 verification.");
             }
+        }
+        if (record.StreamsSha256 is { } streamDigest &&
+            (NtfsStreams.Digest(new(parent, name, info.Identity), new OperationControl(token)) != streamDigest ||
+             !RecoveryFile.Capture(info).Matches(WindowsNative.Inspect(final))))
+        {
+            RememberRejectedFinal(record.Id, RecoveryFile.Capture(info));
+            throw new SafetyException($"Recovery retained backup data for {record.RelativePath}. The installed alternate data streams failed verification.");
         }
     }
 
@@ -308,7 +316,9 @@ public sealed partial class RecoveryStore
         if (!Enum.IsDefined(record.Stage) ||
             (record.Stage >= MutationStage.Staging && record.Temporary is null) ||
             (record.Stage == MutationStage.Installed && record.Installed is null) ||
-            (record.Sha256 is { } hex && (hex.Length != 64 || !hex.All(char.IsAsciiHexDigit))))
+            (record.Sha256 is { } hex && (hex.Length != 64 || !hex.All(char.IsAsciiHexDigit))) ||
+            (record.StreamsSha256 is { } streams && (streams.Length != 64 || !streams.All(char.IsAsciiHexDigit) ||
+                record.Stage < MutationStage.Prepared || record.Sha256 is null || record.Backup.Volume.FileSystem != "NTFS")))
             throw new SafetyException("The recovery record has invalid stage or verification evidence.");
         if (record.Version is { } version)
             VersionVault.Validate(version, record.RelativePath);

@@ -212,13 +212,21 @@ public sealed partial class RecoveryStore
             $"{record.Backup.Volume.Id} · serial {record.Backup.Volume.Serial:X8} · {record.Backup.Volume.FileSystem}",
             record.Stage.ToString(), Describe(observations[0], record.Installed ?? record.Temporary ?? record.Prior),
             Describe(observations[1], record.Displaced ?? record.Prior), Describe(observations[2], record.Temporary),
-            record.Sha256 is { } digest ? $"Recorded SHA-256 · {digest}" : "No content digest was recorded.",
+            DescribeVerification(record),
             issue ?? GetReviewReason(record.Id) ?? Explain(record, observations), preserved,
             GetActions(record, observations), canOpen)
         {
             RecordToken = ReviewToken(record),
             Observations = observations
         };
+    }
+
+    private static string DescribeVerification(ActiveMutation record)
+    {
+        if (record.Sha256 is not { } digest)
+            return "No content digest was recorded.";
+        var contents = $"Recorded SHA-256 · {digest}";
+        return record.StreamsSha256 is { } streams ? $"{contents}\nAlternate data streams SHA-256 · {streams}" : contents;
     }
 
     private ActiveMutation ReadReviewRecord(Guid id)
@@ -545,7 +553,7 @@ public sealed partial class RecoveryStore
             {
                 if (final is null)
                     throw new StaleDataException("The destination changed before the record could be resolved.");
-                RequireInstalled(final, WindowsNative.Inspect(final), record, cancellationToken);
+                RequireInstalled(parent, RelativePath.Name(record.RelativePath), final, WindowsNative.Inspect(final), record, cancellationToken);
             }
             Forget(record.Id);
         }

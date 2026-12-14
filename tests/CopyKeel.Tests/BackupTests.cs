@@ -1,6 +1,7 @@
 using CopyKeel.Core;
 using CopyKeel.Infrastructure;
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 
 namespace CopyKeel.Tests;
@@ -139,6 +140,91 @@ public sealed class BackupTests : IDisposable
         Assert.Single(Directory.EnumerateFiles(backup.DisplayPath));
         Assert.Empty(state.Recovery.Reconcile().Warnings);
     }
+
+    [Fact]
+    public void Backup_preserves_ntfs_streams_compression_and_sparse_contents()
+    {
+        var (original, backup, state) = Prepare();
+        var compressedPath = Path.Combine(original.DisplayPath, "compressed.txt");
+        File.WriteAllText(compressedPath, new string('x', 32_768));
+        File.WriteAllText(compressedPath + ":Zone.Identifier", "download zone");
+        File.WriteAllText(compressedPath + ":notes", "independent stream");
+        File.WriteAllBytes(compressedPath + ":empty", []);
+        using (var parent = WindowsFileSystem.Pin(original))
+        {
+            using (var compressed = WindowsFileSystem.OpenFile(parent, "compressed.txt",
+                WindowsNative.GenericRead | WindowsNative.GenericWrite, FileShare.Read)!)
+                WindowsNative.SetCompression(compressed);
+            using var sparse = WindowsFileSystem.OpenFile(parent, "sparse.bin",
+                WindowsNative.GenericRead | WindowsNative.GenericWrite, FileShare.Read, WindowsNative.CreateNew)!;
+            WindowsNative.SetSparse(sparse);
+            using var output = new FileStream(sparse, FileAccess.Write);
+            output.WriteByte(1);
+            output.Position = 2L << 20;
+            output.WriteByte(2);
+            output.SetLength(5L << 20);
+        }
+
+        var session = Compare(original, backup);
+        var plan = PlanBuilder.Build(session, Guid.NewGuid(), new() { Verification = VerificationMode.Sha256 }, 4096);
+        var progress = new ProgressTracker(plan);
+        var result = new CopyEngine(disk, state.Recovery).Execute(plan.Approve(session), control, progress);
+
+        Assert.True(result.Successful, string.Join(Environment.NewLine, result.Issues));
+        var compressedBackup = Path.Combine(backup.DisplayPath, "compressed.txt");
+        Assert.True(File.GetAttributes(compressedBackup).HasFlag(FileAttributes.Compressed));
+        Assert.Equal("download zone", File.ReadAllText(compressedBackup + ":Zone.Identifier"));
+        Assert.Equal("independent stream", File.ReadAllText(compressedBackup + ":notes"));
+        Assert.Empty(File.ReadAllBytes(compressedBackup + ":empty"));
+        var sparseBackup = Path.Combine(backup.DisplayPath, "sparse.bin");
+        Assert.True(File.GetAttributes(sparseBackup).HasFlag(FileAttributes.SparseFile));
+        var sparseBytes = File.ReadAllBytes(sparseBackup);
+        Assert.Equal(5 << 20, sparseBytes.Length);
+        Assert.Equal(1, sparseBytes[0]);
+        Assert.Equal(2, sparseBytes[2 << 20]);
+        Assert.Equal(0, sparseBytes[^1]);
+        var allocated = GetCompressedFileSizeW(sparseBackup, out var highSize);
+        Assert.Equal(0u, highSize);
+        Assert.InRange(allocated, 1u, (1u << 20) - 1);
+        Assert.InRange(progress.Snapshot().TransferredBytes, 1, (1 << 20) - 1);
+        Assert.Empty(state.Recovery.Reconcile().Warnings);
+    }
+
+    [Fact]
+    public void Efs_source_requires_encrypted_staging()
+    {
+        var (original, backup, state) = Prepare();
+        var source = Path.Combine(original.DisplayPath, "protected.txt");
+        var target = Path.Combine(backup.DisplayPath, "protected.txt");
+        File.WriteAllText(source, "protected content");
+        try
+        {
+            File.Encrypt(source);
+        }
+        catch (IOException failure) when ((failure.HResult & 0xffff) is 1 or 50 or 6004 or 6014 or 6015)
+        {
+            return; // The test volume or Windows policy does not provide EFS.
+        }
+
+        var session = Compare(original, backup);
+        var plan = PlanBuilder.Build(session, Guid.NewGuid(), new(), 4096);
+        var engine = new CopyEngine(disk, state.Recovery);
+        var blocked = engine.Execute(plan.Approve(session), control, new(plan));
+        Assert.False(blocked.Successful);
+        Assert.Contains(blocked.Issues, issue => issue.Message.Contains("EFS-encrypted destination folder", StringComparison.Ordinal));
+        Assert.Empty(Directory.EnumerateFileSystemEntries(backup.DisplayPath));
+
+        File.Encrypt(backup.DisplayPath);
+        session = Compare(original, backup);
+        plan = PlanBuilder.Build(session, Guid.NewGuid(), new(), 4096);
+        var applied = engine.Execute(plan.Approve(session), control, new(plan));
+        Assert.True(applied.Successful, string.Join(Environment.NewLine, applied.Issues));
+        Assert.True(File.GetAttributes(target).HasFlag(FileAttributes.Encrypted));
+        Assert.Equal("protected content", File.ReadAllText(target));
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern uint GetCompressedFileSizeW(string path, out uint highSize);
 
     [Fact]
     public void Backup_with_an_alternate_stream_requires_version_preservation()

@@ -272,6 +272,7 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
         var actual = current is null ? null : (HandleInfo?)WindowsNative.Inspect(current);
         WindowsFileSystem.VerifyExpected(operation.RelativePath, operation.ExpectedBackup, actual?.Stamp);
         ValidateReplacement(plan, dest, name, actual);
+        RequireEncryptedDestination(plan.Backup, operation.Original, actual?.Stamp, WindowsNative.Inspect(dest.Handle).Stamp);
     }
 
     private static (DirectoryIdentity Identity, HandleInfo? Source) CreateDirectory(SyncPlan plan, PlannedOperation operation)
@@ -434,16 +435,32 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
         var previous = prior is null ? null : (HandleInfo?)WindowsNative.Inspect(prior);
         WindowsFileSystem.VerifyExpected(operation.RelativePath, operation.ExpectedBackup, previous?.Stamp);
         ValidateReplacement(plan, parent, name, previous);
-        if (original.Links > 1 || (original.Stamp.Attributes &
-            (FileAttributes.Encrypted | FileAttributes.Compressed | FileAttributes.SparseFile)) != 0 ||
-            (plan.Original.Volume.FileSystem == "NTFS" &&
-                WindowsNative.HasNamedStreams(RelativePath.Join(sourceParent.Canonical.TrimEnd('\\'), RelativePath.Name(operation.InputPath)))))
+        var sourceFile = new StreamFile(sourceParent, RelativePath.Name(operation.InputPath), original.Identity);
+        var streams = plan.Original.Volume.FileSystem == "NTFS" ? sourceFile.List() : [];
+        var ntfs = plan.Backup.Volume.FileSystem == "NTFS";
+        var compressed = original.Stamp.Attributes.HasFlag(FileAttributes.Compressed);
+        var sparse = original.Stamp.Attributes.HasFlag(FileAttributes.SparseFile);
+        var encrypted = RequireEncryptedDestination(plan.Backup, original.Stamp, previous?.Stamp, parentInfo.Stamp);
+        if (original.Links > 1)
             run.Issue(operation.RelativePath, OperationPhase.Setup,
-                "The original has filesystem-specific data such as streams, hard links, compression, encryption, or sparseness. CopyKeel copies ordinary file data.",
+                "The original has multiple hard links. This backup stores an independent copy.",
                 warning: true);
+        if (!ntfs && (compressed || sparse || streams.Length > 0))
+        {
+            var unsupported = new List<string>();
+            if (streams.Length > 0)
+                unsupported.Add("alternate data streams");
+            if (compressed)
+                unsupported.Add("NTFS compression");
+            if (sparse)
+                unsupported.Add("sparse layout");
+            run.Issue(operation.RelativePath, OperationPhase.Setup,
+                $"The backup volume cannot preserve {string.Join(", ", unsupported)}. The main contents will be copied.",
+                warning: true);
+        }
         RecordTiming(CopyStage.Inspect, native);
         native = StartTiming();
-        CheckSpace(plan.Backup, operation.Size);
+        CheckSpace(plan.Backup, checked(operation.Size + (ntfs ? streams.Sum(stream => stream.Size) : 0)));
         RecordTiming(CopyStage.Validation, native);
 
         var record = new ActiveMutation(Guid.NewGuid(), plan.Backup, operation.RelativePath, parentIdentity,
@@ -463,6 +480,13 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
         {
             save(record);
             Checkpoint?.Invoke(CopyCheckpoint.StagingCreated, operation.RelativePath);
+            var stagedInfo = WindowsNative.Inspect(staging);
+            if (encrypted && !stagedInfo.Stamp.Attributes.HasFlag(FileAttributes.Encrypted))
+                throw new IOException("The staging file did not inherit EFS encryption. The file was left unchanged.");
+            if (ntfs && compressed && !stagedInfo.Stamp.Attributes.HasFlag(FileAttributes.Compressed))
+                WindowsNative.SetCompression(staging);
+            if (ntfs && sparse)
+                WindowsNative.SetSparse(staging);
             using var input = new FileStream(source, FileAccess.Read, 1);
             // Keep the original, write-denying staging handle live through error handling.
             using var borrowedStage = new SafeFileHandle(staging.DangerousGetHandle(), ownsHandle: false);
@@ -474,22 +498,27 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
             var verification = plan.Options.Verification;
             var verifyContents = verification == VerificationMode.Sha256;
             // A replacement needs recovery evidence even when the selected mode skips a staged-file reread.
-            using var originalHash = verifyContents || prior is not null
+            using var originalHash = verifyContents || prior is not null || (ntfs && streams.Length > 0)
                 ? IncrementalHash.CreateHash(HashAlgorithmName.SHA256) : null;
             var copyCheckpoint = Checkpoint;
             var reportedCopy = false;
-            var copied = Transfer(input, output, originalHash, operation.Size, control, bytes =>
+            var copied = Transfer(input, output, originalHash, operation.Size, control, (processed, written) =>
             {
-                progress.Transfer(index, bytes);
+                progress.Transfer(index, processed, written);
                 if (copyCheckpoint is not null && !reportedCopy)
                 {
                     reportedCopy = true;
                     copyCheckpoint(CopyCheckpoint.Copying, operation.RelativePath);
                 }
-            }, remaining => Revalidate(remaining));
+            }, Revalidate, preserveSparse: ntfs && sparse);
             if (copied != operation.Size || input.Position != operation.Size || output.Position != copied)
                 throw new StaleDataException("The transfer length differs from the approved source length.");
+            if (output.Length < copied && ntfs && sparse)
+                output.SetLength(copied);
             var sourceDigest = originalHash?.GetHashAndReset();
+            var stagingFile = new StreamFile(parent, record.TempName, stagedInfo.Identity);
+            var streamDigest = ntfs ? NtfsStreams.Copy(sourceFile, stagingFile, streams, control,
+                bytes => progress.Transfer(index, 0, bytes), Revalidate) : null;
             Measure(OperationPhase.Copying, started, copied);
             RecordTiming(CopyStage.Transfer, native, copied);
 
@@ -532,6 +561,18 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
             if (prepared.Stamp.Size != operation.Size)
                 throw new IOException("The staged file size changed before installation.");
             Measure(OperationPhase.Flushing, started);
+            if ((encrypted && !prepared.Stamp.Attributes.HasFlag(FileAttributes.Encrypted)) ||
+                (ntfs && compressed && !prepared.Stamp.Attributes.HasFlag(FileAttributes.Compressed)) ||
+                (ntfs && sparse && !prepared.Stamp.Attributes.HasFlag(FileAttributes.SparseFile)))
+                throw new IOException("The staging file did not retain the required encryption, compression, or sparse attribute.");
+            if (streamDigest is not null)
+            {
+                progress.Stage(index, OperationPhase.Verifying);
+                if (NtfsStreams.Digest(stagingFile with { Identity = prepared.Identity }, control,
+                    bytes => progress.VerifyBytes(index, bytes)) != streamDigest ||
+                    !WindowsFileSystem.Stable(prepared, WindowsNative.Inspect(staging)))
+                    throw new IOException("Staged alternate data stream verification failed.");
+            }
 
             if (prior is not null && plan.Options.PreserveVersions)
             {
@@ -549,7 +590,8 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
             {
                 Stage = MutationStage.Prepared,
                 Temporary = RecoveryFile.Capture(prepared),
-                Sha256 = sourceDigest is null ? null : Convert.ToHexString(sourceDigest)
+                Sha256 = sourceDigest is null ? null : Convert.ToHexString(sourceDigest),
+                StreamsSha256 = streamDigest
             };
             save(record);
             Checkpoint?.Invoke(CopyCheckpoint.Prepared, operation.RelativePath);
@@ -563,6 +605,13 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
                     run.RequireSafe();
                     Revalidate(0);
                     PlannedPaths.Require(sourceParent, expectedOriginalParent, operation.RelativePath);
+                    if (streamDigest is not null)
+                    {
+                        if (!WindowsFileSystem.Stable(original, WindowsNative.Inspect(source)))
+                            throw new StaleDataException("The original file changed after alternate data stream verification.");
+                        if (!WindowsFileSystem.Stable(prepared, WindowsNative.Inspect(staging)))
+                            throw new SafetyException("The staged file changed after alternate data stream verification.");
+                    }
                     if (prior is not null)
                     {
                         if (!WindowsFileSystem.Stable(previous!.Value, WindowsNative.Inspect(prior)))
@@ -659,8 +708,8 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
     private void RecordTiming(CopyStage stage, long started, long bytes = 0) =>
         timings?.Record(stage, Stopwatch.GetElapsedTime(started).TotalSeconds, bytes);
 
-    private static long Transfer(Stream input, Stream output, IncrementalHash? hash, long expected, OperationControl control,
-        Action<int> progress, Action<long> validate)
+    internal static long Transfer(Stream input, Stream output, IncrementalHash? hash, long expected, OperationControl control,
+        Action<int, int> progress, Action<long> validate, bool preserveSparse = false)
     {
         var buffer = ArrayPool<byte>.Shared.Rent(WindowsFileSystem.BufferSize);
         try
@@ -676,10 +725,14 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
                     return total;
                 if (total > expected - read)
                     throw new StaleDataException("The original file grew during copying.");
-                output.Write(buffer, 0, read);
+                var written = read;
+                if (preserveSparse)
+                    written = WriteSparse(output, buffer.AsSpan(0, read));
+                else
+                    output.Write(buffer, 0, read);
                 hash?.AppendData(buffer, 0, read);
                 total += read;
-                progress(read);
+                progress(read, written);
                 if (total - lastCheck >= (64L << 20) || System.Diagnostics.Stopwatch.GetElapsedTime(lastCheckedAt).TotalSeconds >= 4)
                 {
                     validate(expected - total);
@@ -692,6 +745,26 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
         {
             ArrayPool<byte>.Shared.Return(buffer);
         }
+    }
+
+    private static int WriteSparse(Stream output, ReadOnlySpan<byte> data)
+    {
+        const int blockSize = 64 * 1024;
+        var start = output.Position;
+        var written = 0;
+        for (var offset = 0; offset < data.Length; offset += blockSize)
+        {
+            var block = data.Slice(offset, Math.Min(blockSize, data.Length - offset));
+            if (!block.ContainsAnyExcept((byte)0))
+                continue;
+            if (output.Position != start + offset)
+                output.Position = start + offset;
+            output.Write(block);
+            written += block.Length;
+        }
+        if (output.Position != start + data.Length)
+            output.Position = start + data.Length;
+        return written;
     }
 
     private static SafeFileHandle OpenSource(WindowsFileSystem.DirectoryLease parent, string path) =>
@@ -730,6 +803,15 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
     {
         if (plan.Backup.Volume.FileSystem == "FAT32" && operation.Size > uint.MaxValue)
             throw new IOException("FAT32 cannot hold a file larger than 4 GiB minus one byte.");
+    }
+
+    private static bool RequireEncryptedDestination(Endpoint backup, FileStamp? source, FileStamp? previous, FileStamp parent)
+    {
+        var encrypted = source?.Attributes.HasFlag(FileAttributes.Encrypted) == true ||
+            previous?.Attributes.HasFlag(FileAttributes.Encrypted) == true;
+        if (encrypted && (backup.Volume.FileSystem != "NTFS" || !parent.Attributes.HasFlag(FileAttributes.Encrypted)))
+            throw new IOException("This backup requires an EFS-encrypted destination folder to keep the file encrypted.");
+        return encrypted;
     }
 
     private static bool Expected(Exception failure) => failure is IOException or UnauthorizedAccessException or ArgumentException;
