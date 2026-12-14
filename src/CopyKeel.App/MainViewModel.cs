@@ -55,6 +55,8 @@ internal sealed class MainViewModel : Observable
     private string progressDetails = "";
     private string volumeText = "Choose a backup folder to identify its volume.";
     private string summary = "Choose folders and compare to review proposed changes.";
+    private ComparisonBanner? banner;
+    private bool comparisonInterrupted;
     private string selection = "No changes selected";
     private string originalPath = "";
     private string backupPath = "";
@@ -247,6 +249,7 @@ internal sealed class MainViewModel : Observable
     public string Status { get => status; private set => Set(ref status, value); }
     public string VolumeText { get => volumeText; private set => Set(ref volumeText, value); }
     public string Summary { get => summary; private set => Set(ref summary, value); }
+    public ComparisonBanner? Banner { get => banner; private set => Set(ref banner, value); }
     public string Selection { get => selection; private set => Set(ref selection, value); }
     public string OptionsText => $"{Text.Label(copy.Verification)} validation · Versions {(copy.PreserveVersions ? "on" : "off")} · {comparison.Exclusions.Length:N0} exclusion rules";
     public bool Busy { get => busy; private set { if (Set(ref busy, value)) { Notify(nameof(Idle)); CommandManager.InvalidateRequerySuggested(); } } }
@@ -312,6 +315,8 @@ internal sealed class MainViewModel : Observable
         Rows = [];
         highlighted = [];
         Summary = "Compare the selected folders to review proposed changes.";
+        Banner = null;
+        comparisonInterrupted = false;
         Selection = "No changes selected";
         Notify(nameof(PageLabel));
         CommandManager.InvalidateRequerySuggested();
@@ -404,9 +409,6 @@ internal sealed class MainViewModel : Observable
 
     private async Task Compare(bool integrity = false)
     {
-        var options = CurrentComparison();
-        if (integrity)
-            options = options with { Mode = ComparisonMode.Strict, Depth = null };
         var original = OriginalPath;
         var backup = BackupPath;
         var edited = backupTouched;
@@ -418,6 +420,9 @@ internal sealed class MainViewModel : Observable
         var interrupted = false;
         try
         {
+            var options = CurrentComparison();
+            if (integrity)
+                options = options with { Mode = ComparisonMode.Strict, Depth = null };
             await Track((operation, tracker) =>
             {
                 tracker.Observe(OperationPhase.Discovering, original);
@@ -444,6 +449,12 @@ internal sealed class MainViewModel : Observable
         {
             interrupted = true;
         }
+        catch (Exception failure)
+        {
+            Banner = ComparisonBanner.Failed(failure.Message);
+            throw;
+        }
+        comparisonInterrupted = interrupted;
         if (scanned is not null)
         {
             session = scanned;
@@ -454,6 +465,8 @@ internal sealed class MainViewModel : Observable
             if (!interrupted && profile is not null)
                 UpdateProfile(profile with { LastCompared = DateTimeOffset.UtcNow });
         }
+        else if (interrupted)
+            Banner = new(ComparisonTone.Yellow, "Comparison incomplete", "The comparison was cancelled. Run it again to check both folders.");
         Status = interrupted ? "Comparison cancelled. Discovered results are partial." :
             integrity ? "SHA-256 integrity comparison finished." : "Comparison finished.";
     }
@@ -466,6 +479,8 @@ internal sealed class MainViewModel : Observable
         ComparisonSession? retained = null;
         Profile? retainedProfile = null;
         var current = ActiveProfile;
+        var interrupted = false;
+        Banner = null;
         try
         {
             await Track((operation, tracker) =>
@@ -481,7 +496,7 @@ internal sealed class MainViewModel : Observable
                         WindowsFileSystem.ValidateRoots(source, backup);
                         var compared = comparisonService.Compare(source, backup, profile.Comparison, operation, tracker);
                         var counts = compared.Summarize();
-                        summaries.Add($"{profile.Name} · {(counts.Complete ? "Complete" : "Partial")} · " +
+                        summaries.Add($"{profile.Name} · {ComparisonBanner.FromSummary(counts).Title} · " +
                             $"{counts[ComparisonStatus.New]:N0} new · {counts[ComparisonStatus.Modified]:N0} modified · " +
                             $"{counts[ComparisonStatus.Error]:N0} errors");
                         succeeded.Add(profile.Id);
@@ -493,7 +508,7 @@ internal sealed class MainViewModel : Observable
                     }
                     catch (Exception failure) when (failure is IOException or ArgumentException or UnauthorizedAccessException)
                     {
-                        summaries.Add($"{profile.Name} · {failure.Message}");
+                        summaries.Add($"{profile.Name} · Comparison failed · {failure.Message}");
                     }
                 }
                 return true;
@@ -501,6 +516,7 @@ internal sealed class MainViewModel : Observable
         }
         catch (OperationCanceledException)
         {
+            interrupted = true;
             summaries.Add("Remaining comparisons cancelled.");
         }
         if (retained is not null)
@@ -512,6 +528,14 @@ internal sealed class MainViewModel : Observable
             ShowBackupPath(retained.Backup.DisplayPath);
             ScheduleVolume();
             await RefreshRows(true, true);
+        }
+        else
+        {
+            ResultTab = 0;
+            ClearSession();
+            Banner = interrupted
+                ? new(ComparisonTone.Yellow, "Comparison incomplete", "The comparison was cancelled before a profile finished.")
+                : ComparisonBanner.Failed("No saved profile could be compared. See the profile results for details.");
         }
         foreach (var profile in profiles.Where(item => succeeded.Contains(item.Id)))
             UpdateProfile(profile with { LastCompared = DateTimeOffset.UtcNow }, persist: false);
@@ -559,6 +583,7 @@ internal sealed class MainViewModel : Observable
             if (result.Totals is { } totals)
             {
                 summaryRevision = result.Revision;
+                Banner = sessionApplied ? ResultsOutOfDate() : ComparisonBanner.FromSummary(totals, comparisonInterrupted);
                 Summary = $"{(totals.Complete ? "Complete" : "Partial")} totals  ·  " +
                     $"New {totals[ComparisonStatus.New] + totals[ComparisonStatus.NewDirectory]:N0}  ·  " +
                     $"Modified {totals[ComparisonStatus.Modified]:N0}  ·  Different {totals[ComparisonStatus.Different]:N0}  ·  " +
@@ -701,6 +726,7 @@ internal sealed class MainViewModel : Observable
         var current = session!;
         var items = highlighted.Length == 0 ? new[] { current.Handle(0) } : highlighted;
         var interrupted = false;
+        Banner = null;
         try
         {
             await Track((operation, tracker) =>
@@ -738,6 +764,12 @@ internal sealed class MainViewModel : Observable
         {
             interrupted = true;
         }
+        catch (Exception failure)
+        {
+            Banner = ComparisonBanner.Failed(failure.Message);
+            throw;
+        }
+        comparisonInterrupted = interrupted;
         sessionApplied = false;
         if (action is "immediate" or "extend" or "recursive" or "prepare")
             foreach (var handle in items.Where(current.Contains))
@@ -822,6 +854,7 @@ internal sealed class MainViewModel : Observable
         var approval = plan.Approve(current);
         var report = await Track((operation, tracker) => engine.Execute(approval, operation, tracker), plan);
         sessionApplied = true;
+        Banner = ResultsOutOfDate();
         SetReport(report);
         if (report.Successful && !retry && !plan.Summary.Partial && profile is not null && await Task.Run(() =>
         {
@@ -836,6 +869,9 @@ internal sealed class MainViewModel : Observable
         }))
             UpdateProfile(profile with { LastSynchronized = DateTimeOffset.UtcNow });
     }
+
+    private static ComparisonBanner ResultsOutOfDate() =>
+        new(ComparisonTone.Yellow, "Compare again", "Run a fresh comparison to see which items still need a backup.");
 
     private void SetReport(RunReport report)
     {

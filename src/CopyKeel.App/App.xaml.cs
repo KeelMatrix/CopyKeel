@@ -43,6 +43,11 @@ public partial class App : Application
             Resources["SubtleBorder"] = SystemColors.WindowTextBrush;
             Resources["MutedText"] = SystemColors.WindowTextBrush;
             Resources["KeelAccent"] = SystemColors.HighlightBrush;
+            foreach (var tone in Enum.GetValues<ComparisonTone>())
+            {
+                Resources[$"Comparison{tone}Surface"] = SystemColors.WindowBrush;
+                Resources[$"Comparison{tone}Accent"] = SystemColors.WindowTextBrush;
+            }
             return;
         }
         Resources["WindowSurface"] = Brush(dark ? "#FF14181D" : "#FFF3F5F7");
@@ -50,6 +55,15 @@ public partial class App : Application
         Resources["SubtleBorder"] = Brush(dark ? "#FF3A454D" : "#FFD8E0E6");
         Resources["MutedText"] = Brush(dark ? "#FFB9C5CB" : "#FF465864");
         Resources["KeelAccent"] = Brush(dark ? "#FF197C71" : "#FF12665E");
+        ComparisonColors(ComparisonTone.Green, dark ? "#FF19382B" : "#FFEAF7EE", dark ? "#FF89E0AE" : "#FF11603B");
+        ComparisonColors(ComparisonTone.Yellow, dark ? "#FF43341A" : "#FFFFF5D6", dark ? "#FFFFD176" : "#FF754A00");
+        ComparisonColors(ComparisonTone.Red, dark ? "#FF48242A" : "#FFFCECED", dark ? "#FFFFA5AB" : "#FFA32828");
+
+        void ComparisonColors(ComparisonTone tone, string surface, string accent)
+        {
+            Resources[$"Comparison{tone}Surface"] = Brush(surface);
+            Resources[$"Comparison{tone}Accent"] = Brush(accent);
+        }
 
         static SolidColorBrush Brush(string color)
         {

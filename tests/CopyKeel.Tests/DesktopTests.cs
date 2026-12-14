@@ -41,8 +41,11 @@ public sealed class DesktopTests
                     var depth = Assert.IsType<ComboBox>(window.FindName("DepthBox"));
                     var modes = Assert.IsType<ComboBox>(window.FindName("ModeBox"));
                     var explanation = Assert.IsType<TextBlock>(window.FindName("ModeExplanation"));
+                    var banner = Assert.IsType<Border>(window.FindName("ComparisonStatusBanner"));
+                    var bannerTitle = Assert.IsType<TextBlock>(window.FindName("ComparisonStatusTitle"));
                     await dispatcher.InvokeAsync(() => { }, DispatcherPriority.ContextIdle);
 
+                    Assert.Equal(Visibility.Collapsed, banner.Visibility);
                     Assert.False(profiles.IsEnabled);
                     Assert.Equal("No saved profiles", placeholder.Text);
                     Assert.Equal(System.Windows.Visibility.Visible, placeholder.Visibility);
@@ -129,6 +132,9 @@ public sealed class DesktopTests
                     model.BackupPath = target;
                     model.RunCommand("Compare");
                     await WaitFor(() => model.Rows.Count == 1 && model.Status == "Comparison finished.");
+                    Assert.Equal(Visibility.Visible, banner.Visibility);
+                    Assert.Equal("Backup needed", bannerTitle.Text);
+                    Assert.Same(app.Resources["ComparisonYellowSurface"], banner.Background);
                     Assert.Equal("ui-test.txt", Assert.Single(model.Rows).Name);
                     Assert.Contains("1 files", model.Selection, StringComparison.Ordinal);
                     model.RunCommand("DryRun");
@@ -160,6 +166,27 @@ public sealed class DesktopTests
                     await WaitFor(() => model.Idle && model.Rows.Count == 1 && model.Rows[0].Picked == false);
                     model.Rows[0].Picked = true;
                     await WaitFor(() => model.Idle && model.Rows.Count == 1 && model.Rows[0].Picked == true);
+
+                    foreach (var file in Directory.GetFiles(source))
+                    {
+                        var destination = Path.Combine(target, Path.GetFileName(file));
+                        File.Copy(file, destination);
+                        File.SetLastWriteTimeUtc(destination, File.GetLastWriteTimeUtc(file));
+                    }
+                    File.WriteAllText(Path.Combine(target, "backup-only.txt"), "keep this file");
+                    model.RunCommand("Compare");
+                    await WaitFor(() => model.Idle && model.Banner?.Tone == ComparisonTone.Green);
+                    Assert.Equal("No backup needed", bannerTitle.Text);
+                    Assert.Same(app.Resources["ComparisonGreenSurface"], banner.Background);
+                    Assert.Contains("size and modification time", model.Banner!.Detail, StringComparison.Ordinal);
+
+                    model.OriginalPath = Path.Combine(root, "Missing");
+                    Assert.Null(model.Banner);
+                    model.RunCommand("Compare");
+                    await WaitFor(() => model.Idle && model.Banner?.Tone == ComparisonTone.Red);
+                    Assert.Equal("Comparison failed", bannerTitle.Text);
+                    Assert.Same(app.Resources["ComparisonRedSurface"], banner.Background);
+
                     app.ApplyTheme(AppTheme.Light);
                     window.Close();
                     complete.TrySetResult();

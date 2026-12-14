@@ -1,0 +1,48 @@
+using CopyKeel.App;
+using CopyKeel.Core;
+
+namespace CopyKeel.Tests;
+
+public sealed class ComparisonBannerTests
+{
+    [Theory]
+    [InlineData(ComparisonStatus.ProbablyIdentical, true, "No backup needed", "size and modification time")]
+    [InlineData(ComparisonStatus.ContentIdentical, true, "No backup needed", "SHA-256")]
+    [InlineData(ComparisonStatus.BackupOnly, true, "No backup needed", "Extra items")]
+    [InlineData(ComparisonStatus.Excluded, true, "No backup needed", "Excluded items")]
+    [InlineData(ComparisonStatus.Modified, true, "Backup needed", "modified")]
+    [InlineData(ComparisonStatus.NewDirectory, true, "Backup needed", "New")]
+    [InlineData(ComparisonStatus.New, false, "Comparison incomplete", "changes to back up")]
+    [InlineData(ComparisonStatus.Unscanned, false, "Comparison incomplete", "unscanned")]
+    [InlineData(ComparisonStatus.Different, true, "Review needed", "Different")]
+    [InlineData(ComparisonStatus.Conflict, false, "Review needed", "Conflict")]
+    [InlineData(ComparisonStatus.Error, false, "Comparison has errors", "Error")]
+    public void Result_names_reflect_what_needs_attention(ComparisonStatus status, bool complete, string title, string detail)
+    {
+        var summary = Summarize(complete, status);
+        var banner = ComparisonBanner.FromSummary(summary);
+
+        Assert.Equal(title, banner.Title);
+        Assert.Contains(detail, banner.Detail, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Errors_take_priority_and_a_cancelled_comparison_cannot_show_green()
+    {
+        var errors = ComparisonBanner.FromSummary(Summarize(false, ComparisonStatus.New, ComparisonStatus.Conflict, ComparisonStatus.Error));
+        var cancelled = ComparisonBanner.FromSummary(Summarize(true, ComparisonStatus.ProbablyIdentical), cancelled: true);
+
+        Assert.Equal(ComparisonTone.Red, errors.Tone);
+        Assert.Equal("Comparison has errors", errors.Title);
+        Assert.Equal(ComparisonTone.Yellow, cancelled.Tone);
+        Assert.Contains("cancelled", cancelled.Detail, StringComparison.Ordinal);
+    }
+
+    private static ComparisonSummary Summarize(bool complete, params ComparisonStatus[] statuses)
+    {
+        var counts = new long[Enum.GetValues<ComparisonStatus>().Length];
+        foreach (var status in statuses)
+            counts[(int)status]++;
+        return new(counts, complete);
+    }
+}
