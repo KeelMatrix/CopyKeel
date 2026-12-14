@@ -1,0 +1,104 @@
+# CopyKeel
+
+CopyKeel is a Windows x64 desktop application for manual Original → Backup synchronization. The backup contains ordinary files and folders. Open it in Explorer without CopyKeel.
+
+## Use CopyKeel
+
+1. Choose existing **Original** and **Backup** folders. Browse, type a path, or drop a folder on either field. Use **Profiles** to save the folders and their settings. CopyKeel identifies the backup volume by its Windows volume ID, serial number, and filesystem. It follows an unambiguous drive-letter change and asks before rebinding a profile.
+2. Choose a comparison mode, scan depth, and any exclusions. The default depth is two. Depth zero is the root itself. At depth two, a folder discovered at depth two is listed with its contents unscanned.
+3. Click **Compare** or press Ctrl+Enter. The result table has a tree and a flat layout, searchable paths, sortable columns, status filters, and folder selection. Ctrl+F focuses search. Space toggles highlighted rows. Enter expands the highlighted folder. Right-click for on-demand scan, integrity, review, or Explorer actions.
+4. Select the desired changes. New and ordinary modified entries start selected. Folders select discovered eligible descendants. Use **Prepare entire folder for backup** before approving undiscovered contents. A newer backup or an ambiguous difference needs separate review before it can be selected. CopyKeel blocks type mismatches and name collisions.
+5. Use **Dry run** to validate the plan without filesystem writes. **Apply selected changes** opens a confirmation with counts, incoming bytes, estimated permanent growth, peak free-space requirement, verification, and version settings. Ctrl+Shift+Enter opens the same review. Pause, resume, or cancel with the progress controls. Escape requests cancellation.
+6. Review the **Session report**. Use **Export** for CSV, JSON, or tab-separated plain text. Reports are generated on demand and use a new filename. Recompare after applying changes to refresh destination metadata. **Retry** prepares a fresh approval limited to failed, skipped, or pending entries from the matching run. If a file changed, recompare before approving it again.
+
+**Compare all** scans saved profiles sequentially and shows per-profile summaries. It keeps one detailed result set in memory. Open and compare another profile to review its individual entries. The **Tools** menu also offers full-profile SHA-256 verification, rename and move candidates, duplicate originals, saved versions, and recovery.
+
+## Comparison and exclusions
+
+| Mode | Behavior |
+| --- | --- |
+| Fast | Compares paths, types, sizes, and UTC modification times without reading file contents. |
+| Smart | Hashes same-size pairs with timestamp differences and allows content confirmation for rename candidates. Selected entries can be verified from the results. |
+| Strict | Hashes both files for matching same-size pairs. A size mismatch already establishes a difference. |
+
+**Probably identical** means the size and timestamp matched within the configured tolerance. **Content identical** means the SHA-256 digests matched during the comparison. Verification detects changes observed while reading or revalidating files. Fast mode cannot recognize a change that leaves the observed metadata intact.
+
+**Partial** totals cover discovered entries only. Unscanned or failed branches propagate an incomplete state. Expanding an unscanned folder compares its immediate contents. The context menu can extend the discovered boundary by one level, rescan a selection, compare recursively, or exclude a path. Exclusion rules apply to both sides. Examples include '*.tmp', '**/node_modules/**', and 'Temp/**'. The editor tests a rule against a relative file or folder path. Hidden and system exclusions are optional. There are no default broad user exclusions. CopyKeel-owned temporary, rollback, and version storage is excluded.
+
+Comparison results, selections, and hashes live in memory. A new application session starts with fresh enumeration. Directory timestamps are never used to infer descendant changes.
+
+## File safety and recovery
+
+- Comparison and integrity actions are read-only. Backup-only files stay in place. Each backup plan is immutable, uses selection from one comparison revision, and requires confirmation.
+- CopyKeel pins the approved volume, roots, and parent directories during mutation. It skips reparse points, rejects overlapping roots and unsafe names, and uses non-overwriting, handle-relative renames on the destination volume. The program checks source and backup metadata again before installing each file.
+- Incoming bytes go into a unique temporary file. Source stability and transfer length are mandatory checks. **Size** also inspects the staged file length. **SHA-256** independently rereads the staged file and verifies its digest against the source bytes before committing. CopyKeel applies supported metadata and flushes the staging file before changing the destination name.
+- For replacements, the previous backup moves to an owned rollback name or its version directory once the staging file is ready. A separate rename installs the new file. An interruption between those renames can briefly leave the final name absent. Recovery restores the identified old file when the final name is free, or retains it if another file occupies the name. It never resumes an old plan.
+- Recovery automatically runs at startup. Use **Tools → Reconcile interrupted changes** after reconnecting the expected volume. Pending records, unknown artifacts, or external edits that prevent safe reconciliation are reported. CopyKeel leaves unidentified files in place. An interruption in the narrow window between creating a temporary file and recording its identity can require manual inspection.
+- Available space is checked before execution and during large copies. Plan estimates distinguish incoming bytes, permanent growth, and peak space for staging, allocation, concurrent writes, and a reserve. FAT32 files are limited to 4 GiB minus one byte.
+- Timestamps, ordinary attributes, file contents, and empty directories are preserved where the filesystem supports them. New files inherit destination security. NTFS ACLs, ownership, alternate streams, hard-link relationships, compression, encryption, and sparse representation are outside the ordinary copy format. Unsupported source properties generate warnings when detected. CopyKeel blocks replacement of a multiply linked backup and requires version preservation before replacing a backup with named NTFS streams.
+- Cancellation is cooperative. A blocked Windows storage request may delay it. File flushes and same-volume renames reduce interruption risk. Device firmware, write caching, power loss, and filesystem damage still affect durability.
+
+### Previous versions
+
+Enable **Preserve previous backup versions** in **Settings** and save a profile. The default is off. CopyKeel prefers a sibling '.CopyKeel\Versions' directory on the backup volume, with an in-backup fallback when permissions prevent that location. Versions include a profile ID, path digest, UTC time, and restorable relative path. **Browse saved versions** can restore to the bound backup, export a copy, or remove an explicitly selected version after confirmation. Restoring over an existing backup preserves the current file as another version.
+
+Versions consume storage for as long as they are kept. CopyKeel never automatically purges versions. Writable version storage is not ransomware-proof.
+
+## Progress and ETA
+
+Discovery and comparison show exact discovered and compared counts with unknown total work. Copying shows exact physical bytes transferred, committed backup bytes, verified bytes, file counts, and per-file progress. Transferred bytes can exceed planned bytes after retries. Expand **Progress details** for active, wall, and paused times, rates, ETA confidence, and estimated finish range.
+
+ETA estimates setup, data movement, verification reads, metadata, flushes, prior-file handling, commits, and directory work separately. Eight non-overlapping size buckets cover empty files through files above 1 GiB. A time-weighted average and a rolling robust sample window adapt to measured changes. The model discounts sparse samples, accounts for observed overlap under bounded copy concurrency, and widens the range during stalls or unstable throughput. Intentional pauses are excluded from active time. A warm-up period precedes estimates, and overall progress stays below 100% until finalization ends. No historical ETA data is persisted.
+
+## Development and distribution
+
+Use the .NET 10 SDK on Windows x64. Build from the repository root.
+
+~~~powershell
+dotnet build CopyKeel.slnx -c Debug
+dotnet build CopyKeel.slnx -c Release
+dotnet test CopyKeel.slnx -c Release
+
+dotnet publish src/CopyKeel.App -c Release -r win-x64 --self-contained false -o artifacts/CopyKeel-win-x64-framework
+dotnet publish src/CopyKeel.App -c Release -r win-x64 --self-contained true -o artifacts/CopyKeel-win-x64
+~~~
+
+Run 'CopyKeel.exe' from the output folder. The framework-dependent build requires the .NET 10 Windows Desktop Runtime. Keep the complete output folder with either executable. The application runs as the current user and ships with long-path and per-monitor DPI manifests. Microsoft ties supported Windows 10 and 11 editions to the .NET and Windows servicing lifecycles. [Microsoft .NET support on Windows](https://learn.microsoft.com/en-us/dotnet/core/install/windows#supported-versions)
+
+Debug and Release builds, WPF command binding, and filesystem tests were exercised on Windows 10 22H2 x64 on NTFS. FAT32 and exFAT device execution, physical USB removal, Windows 11, and hardware power-loss recovery still need device testing. CopyKeel targets directly mounted local drive paths. Network shares, junctions, symbolic links, substituted drives, and mounted subdirectory aliases are excluded from backup roots and traversal. A single huge directory needs memory for its two immediate listings and can delay first results; tree navigation creates rows only for the active page.
+
+| Project | Responsibility |
+| --- | --- |
+| CopyKeel.App | WPF views, commands, view models, themes, and review dialogs |
+| CopyKeel.Core | Comparison, compact sessions, selection, plans, progress, and ETA |
+| CopyKeel.Infrastructure | Windows paths and storage, staged copy, version and recovery records, settings, and reports |
+| CopyKeel.Tests | xUnit unit, isolated NTFS integration, ETA, and desktop smoke tests |
+| CopyKeel.Benchmarks | Synthetic workloads, explicitly generated disk workloads, and ETA simulations |
+
+Small JSON settings and profiles, current recovery records, and rotated diagnostics live in '%LOCALAPPDATA%\CopyKeel'. Comparison inventories and completed operation reports are never written there. Profile deletion leaves backup data and versions on disk.
+
+## Benchmarks
+
+~~~powershell
+dotnet run -c Release --project tools/CopyKeel.Benchmarks -- --count 10000
+dotnet run -c Release --project tools/CopyKeel.Benchmarks -- --count 100000 --shape deep
+dotnet run -c Release --project tools/CopyKeel.Benchmarks -- --count 1000000 --shape mixed
+dotnet run -c Release --project tools/CopyKeel.Benchmarks -- --count 1000000 --shape wide --changed 10
+dotnet run -c Release --project tools/CopyKeel.Benchmarks -- --count 10000 --real --payload-kib 2 --large-mib 64 --copy
+~~~
+
+Only '--real' generates a physical dataset. It creates and removes its own temporary directories. '--copy' runs a SHA-256 verified backup into that fixture. The benchmark reports comparison throughput, first-page projection, filtering, selection, process peak memory, allocation, cancellation, progress-counter overhead, and a WPF dispatcher heartbeat. The heartbeat is a dispatch-latency measure. It uses no rendering or human input. The ETA simulation reports warm-up, stabilization after a sustained slowdown, midpoint error, and range coverage.
+
+One Release run on the development machine produced the following results. Mixed and wide rows are synthetic. Peak memory includes the initial scan, filtering, and a second scan cancelled at first results.
+
+| Workload | Comparison | First result sample | Process peak |
+| --- | ---: | ---: | ---: |
+| 10,000 mixed | 0.06 s | 28 ms | 44 MiB |
+| 100,000 mixed | 0.23 s | 28 ms | 68 MiB |
+| 1,000,000 mixed | 1.20 s | 30 ms | 219 MiB |
+| 1,000,000 wide | 1.64 s | 1.51 s | 568 MiB |
+| 10,000 files on NTFS | 0.09 s | 30 ms | 63 MiB |
+
+The NTFS fixture installed 2,001 files and 69.2 MB in 29.76 seconds with SHA-256 and zero copy errors. The simulated cache slowdown stabilized in 6.7 seconds. Median absolute ETA midpoint error was 0.6%, with 87.8% of sampled outcomes inside the displayed range. These figures describe the measured fixtures. Hardware, size distributions, cache behavior, and contention affect other workloads.
+
+Regression targets on the same development machine are under 3 seconds and 350 MiB peak for the million-entry mixed scenario, first-page projection under 500 ms on that shape, and no premature 100% progress. The deterministic slowdown trace targets a midpoint within 20% of the known remainder for three consecutive samples within 15 simulated seconds of the slowdown.
