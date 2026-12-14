@@ -1,0 +1,209 @@
+using System.Security.Cryptography;
+using System.Text;
+using CopyKeel.Core;
+
+namespace CopyKeel.Tests;
+
+public sealed class ComparisonTests
+{
+    private static readonly long Now = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc).Ticks;
+    private static readonly FileStamp File = new(10, Now, FileAttributes.Normal);
+    private static readonly FileStamp Folder = new(0, Now, FileAttributes.Directory);
+    private static readonly Endpoint Source = new(@"C:\Original", "", new("source", 1, "NTFS"), "Original", 100);
+    private static readonly Endpoint Target = new(@"D:\Backup", "", new("backup", 2, "exFAT"), "Backup", 200);
+    private static readonly OperationControl Control = new(CancellationToken.None);
+
+    [Fact]
+    public void Classifications_distinguish_metadata_from_SHA256_and_protect_newer_backups()
+    {
+        Assert.Equal(ComparisonStatus.New, ComparisonResult.Classify(File, null, 0).Status);
+        Assert.Equal(ComparisonStatus.NewDirectory, ComparisonResult.Classify(Folder, null, 0).Status);
+        Assert.Equal(ComparisonStatus.BackupOnly, ComparisonResult.Classify(null, File, 0).Status);
+        Assert.Equal(ComparisonStatus.MatchedDirectory, ComparisonResult.Classify(Folder, Folder, 0).Status);
+        Assert.Equal(ProposedAction.Block, ComparisonResult.Classify(File, Folder, 0).Action);
+        Assert.Equal(ComparisonStatus.ProbablyIdentical, ComparisonResult.Classify(File, File, 0).Status);
+        Assert.Equal(VerificationState.Metadata, ComparisonResult.Classify(File, File, 0).Verification);
+        Assert.Equal(ComparisonStatus.ContentIdentical, ComparisonResult.Classify(File, File, 0, true).Status);
+        Assert.Equal(ComparisonStatus.Different, ComparisonResult.Classify(File, File, 0, false).Status);
+        Assert.Equal(ComparisonStatus.Different, ComparisonResult.Classify(File, File with { Size = 99 }, 0).Status);
+        Assert.Equal(ComparisonStatus.Modified, ComparisonResult.Classify(File, File with { LastWriteTicks = Now - 5 }, 0).Status);
+        Assert.Equal(ProposedAction.Review, ComparisonResult.Classify(File, File with { Size = 99, LastWriteTicks = Now + 8 }, 5).Action);
+        Assert.Equal(ComparisonStatus.ProbablyIdentical, ComparisonResult.Classify(File, File with { LastWriteTicks = Now + 5 }, 5).Status);
+    }
+
+    [Theory]
+    [InlineData(ComparisonMode.Fast, ComparisonStatus.Modified, ComparisonStatus.ProbablyIdentical, 0)]
+    [InlineData(ComparisonMode.Smart, ComparisonStatus.ContentIdentical, ComparisonStatus.ProbablyIdentical, 2)]
+    [InlineData(ComparisonMode.Strict, ComparisonStatus.ContentIdentical, ComparisonStatus.Different, 4)]
+    public void Modes_have_distinct_content_checks(ComparisonMode mode, ComparisonStatus metadataDiff, ComparisonStatus contentDiff, int hashes)
+    {
+        var disk = new TestDisk();
+        disk.Put(Source, "", new("clock", File with { LastWriteTicks = Now + TimeSpan.TicksPerMinute }), new("edit", File));
+        disk.Put(Target, "", new("clock", File), new("edit", File));
+        disk.Content[(Target.RootId, "edit")] = "different";
+        var result = new ComparisonService(disk).Compare(Source, Target, new() { Mode = mode, HashWorkers = 2 }, Control, new());
+        Assert.Equal(metadataDiff, Entry(result, "clock").Result.Status);
+        Assert.Equal(contentDiff, Entry(result, "edit").Result.Status);
+        Assert.Equal(hashes, disk.HashCount);
+    }
+
+    [Fact]
+    public void Depth_and_on_demand_merge_preserve_selection_and_revoke_plan_approval()
+    {
+        var disk = new TestDisk();
+        disk.Put(Source, "", new("Photos", Folder), new("note.txt", File));
+        disk.Put(Source, "Photos", new DiskEntry("2025", Folder));
+        disk.Put(Source, @"Photos\2025", new DiskEntry("日本語.png", File));
+        var scanner = new ComparisonService(disk);
+        var result = scanner.Compare(Source, Target, new() { Depth = 2 }, Control, new());
+        var note = Entry(result, "note.txt");
+        result.Select([note.Id], false);
+        var oldPlan = PlanBuilder.Build(result, Guid.NewGuid(), new(), 4096);
+        Assert.Equal(ScanState.Unscanned, Entry(result, "2025").Scan);
+        Assert.False(result.Summarize().Complete);
+        Assert.DoesNotContain((Source.RootId, @"Photos\2025"), disk.Listed);
+        scanner.Extend(result, Entry(result, "Photos").Id, Control, new());
+        Assert.True(result.Summarize().Complete);
+        Assert.False(result.Get(note.Id).Selected);
+        Assert.Equal(ComparisonStatus.New, Entry(result, "日本語.png").Result.Status);
+        Assert.Equal(1, disk.Listed.Count(read => read == (Source.RootId, "")));
+        Assert.Throws<StaleDataException>(() => oldPlan.Approve(result));
+    }
+
+    [Fact]
+    public void Exclusions_prune_both_sides_and_failures_are_never_new_items()
+    {
+        var disk = new TestDisk();
+        disk.Put(Source, "", new("repo", Folder), new("local.log", File), new("lost", Folder));
+        disk.Put(Target, "", new("repo", Folder), new("lost", Folder));
+        disk.Put(Source, "repo", new DiskEntry(".git", Folder), new DiskEntry("settings.ini", File with { Attributes = FileAttributes.Hidden }));
+        disk.Put(Target, "repo", new DiskEntry(".git", Folder));
+        disk.Put(Source, "lost", new DiskEntry("valuable.bin", File));
+        disk.BadDirectories.Add((Target.RootId, "lost"));
+        var result = new ComparisonService(disk).Compare(Source, Target,
+            new() { Depth = null, Exclusions = ["**/.git/**", "*.log"], ExcludeHidden = true }, Control, new());
+        Assert.Equal(3, result.Summarize()[ComparisonStatus.Excluded]);
+        Assert.Equal(ComparisonStatus.Error, Entry(result, "lost").Result.Status);
+        Assert.False(result.Summarize().Complete);
+        Assert.DoesNotContain(result.Traverse(), id => result.Get(id).Name == "valuable.bin");
+        Assert.All(disk.Listed, item => Assert.False(item.Path.EndsWith(".git", StringComparison.Ordinal)));
+    }
+
+    [Fact]
+    public void Case_collisions_type_conflicts_and_reparse_points_are_blocked()
+    {
+        var disk = new TestDisk { CaseSensitive = true };
+        disk.Put(Source, "", new("Résumé", File), new("RÉSUMÉ", File), new("folder", Folder), new("mount", Folder with { Attributes = Folder.Attributes | FileAttributes.ReparsePoint }));
+        disk.Put(Target, "", new DiskEntry("folder", File));
+        var result = new ComparisonService(disk).Compare(Source, Target, new() { Depth = null }, Control, new());
+        Assert.Equal(4, result.Summarize()[ComparisonStatus.Conflict]);
+        Assert.All(result.Traverse(), id => Assert.Equal(ProposedAction.Block, result.Get(id).Result.Action));
+        Assert.Empty(PlanBuilder.Build(result, Guid.NewGuid(), new(), 4096).Operations);
+    }
+
+    [Fact]
+    public void Review_requires_explicit_permission_and_backup_only_stays_unselected()
+    {
+        var disk = new TestDisk();
+        disk.Put(Source, "", new DiskEntry("newer", File));
+        disk.Put(Target, "", new("newer", File with { LastWriteTicks = Now + TimeSpan.TicksPerMinute }), new("extra", File));
+        var result = new ComparisonService(disk).Compare(Source, Target, new(), Control, new());
+        result.SelectAll(result.Traverse(), true);
+        Assert.Empty(PlanBuilder.Build(result, Guid.NewGuid(), new(), 512).Operations);
+        result.ApproveReview(Entry(result, "newer").Id);
+        var operation = Assert.Single(PlanBuilder.Build(result, Guid.NewGuid(), new(), 512).Operations);
+        Assert.True(operation.ConflictApproved);
+        Assert.Equal("newer", operation.RelativePath);
+    }
+
+    [Fact]
+    public void A_changed_file_is_reported_and_never_claimed_as_verified()
+    {
+        var disk = new TestDisk();
+        disk.Put(Source, "", new DiskEntry("file", File));
+        disk.Put(Target, "", new DiskEntry("file", File));
+        disk.ChangeWhenHashing = true;
+        var result = new ComparisonService(disk).Compare(Source, Target, new() { Mode = ComparisonMode.Strict }, Control, new());
+        var entry = Entry(result, "file");
+        Assert.Equal(ComparisonStatus.Error, entry.Result.Status);
+        Assert.Equal(VerificationState.Revalidate, entry.Result.Verification);
+        Assert.False(entry.Eligible);
+    }
+
+    [Fact]
+    public void Advisory_confirmation_groups_by_content_without_selecting_changes()
+    {
+        var disk = new TestDisk();
+        disk.Put(Source, "", new("new name.txt", File), new("same contents.txt", File));
+        disk.Put(Target, "", new DiskEntry("old name.txt", File));
+        var result = new ComparisonService(disk).Compare(Source, Target, new(), Control, new());
+        var revision = result.Revision;
+        var detections = new FileAdvisories(disk);
+        var group = Assert.Single(detections.Analyze(result, false, true, Control, new()).Groups);
+        Assert.Equal(2, group.OriginalCount);
+        Assert.Equal(1, group.BackupCount);
+        Assert.Single(detections.Analyze(result, true, true, Control, new()).Groups);
+        Assert.Equal(revision, result.Revision);
+    }
+
+    [Theory]
+    [InlineData("..")]
+    [InlineData("folder\\..\\escape")]
+    [InlineData("CON.txt")]
+    [InlineData("COM¹.bin")]
+    [InlineData("name:stream")]
+    [InlineData("trailing.")]
+    [InlineData("C:\\exit")]
+    public void Unsafe_paths_are_rejected(string name) => Assert.Throws<ArgumentException>(() => RelativePath.Validate(name));
+
+    [Fact]
+    public void Glob_rules_match_segments_and_exact_relative_paths()
+    {
+        var exclusions = new Exclusions(["**/node_modules/**", "cache?.bin", "one/exact", "*.tmp"]);
+        Assert.True(exclusions.Matches(@"node_modules", FileAttributes.Directory));
+        Assert.True(exclusions.Matches(@"src\node_modules\data", FileAttributes.Normal));
+        Assert.True(exclusions.Matches(@"Src\CACHE2.BIN", FileAttributes.Normal));
+        Assert.True(exclusions.Matches(@"one\exact", FileAttributes.Directory));
+        Assert.True(exclusions.Matches(@"src\a.tmp", FileAttributes.Normal));
+        Assert.False(exclusions.Matches(@"unrelated\one\exact", FileAttributes.Directory));
+        Assert.False(exclusions.Matches(@"src\my_node_modules\other", FileAttributes.Normal));
+    }
+
+    private static ComparisonEntry Entry(ComparisonSession session, string name) =>
+        session.Traverse().Select(session.Get).Single(item => item.Name == name);
+
+    private sealed class TestDisk : IScanFileSystem
+    {
+        private readonly Dictionary<(ulong Root, string Path), DiskEntry[]> directories = [];
+        public List<(ulong Root, string Path)> Listed { get; } = [];
+        public HashSet<(ulong Root, string Path)> BadDirectories { get; } = [];
+        public Dictionary<(ulong Root, string Path), string> Content { get; } = [];
+        private int hashCount;
+        public int HashCount => hashCount;
+        public bool CaseSensitive { get; init; }
+        public bool ChangeWhenHashing { get; set; }
+
+        public void Put(Endpoint root, string relative, params DiskEntry[] entries) => directories[(root.RootId, relative)] = entries;
+
+        public DirectoryListing List(Endpoint root, string relative, CancellationToken cancellationToken)
+        {
+            var key = (root.RootId, relative);
+            Listed.Add(key);
+            if (BadDirectories.Contains(key))
+                throw new UnauthorizedAccessException("Directory denied by fixture.");
+            return new([.. directories.GetValueOrDefault(key, [])], CaseSensitive);
+        }
+
+        public FileStamp ReadStamp(Endpoint root, string relative) =>
+            directories[(root.RootId, RelativePath.Parent(relative))].Single(item => item.Name == RelativePath.Name(relative)).Stamp;
+
+        public byte[] Hash(Endpoint root, string relative, FileStamp expected, OperationControl control, Action<int>? bytes = null)
+        {
+            Interlocked.Increment(ref hashCount);
+            if (ChangeWhenHashing)
+                throw new StaleDataException("The fixture changed during hashing.");
+            bytes?.Invoke((int)expected.Size);
+            return SHA256.HashData(Encoding.UTF8.GetBytes(Content.GetValueOrDefault((root.RootId, relative), "same")));
+        }
+    }
+}

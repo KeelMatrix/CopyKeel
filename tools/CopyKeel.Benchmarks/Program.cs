@@ -1,0 +1,161 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Windows.Threading;
+using CopyKeel.Core;
+using CopyKeel.Infrastructure;
+
+namespace CopyKeel.Benchmarks;
+
+internal static class Program
+{
+    [STAThread]
+    private static int Main(string[] args)
+    {
+        CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
+        if (args.Contains("--help"))
+        {
+            Console.WriteLine("CopyKeel benchmark\n--count N --shape mixed|deep|wide --changed N --real --payload-kib N --large-mib N --copy");
+            return 0;
+        }
+
+        try
+        {
+            var options = Options.Parse(args);
+            if (options.Real)
+            {
+                using var dataset = PhysicalData.Create(options);
+                RunWithDispatcher(options, dataset.FileSystem, dataset.Original, dataset.Backup, dataset.State);
+            }
+            else
+            {
+                var synthetic = new SyntheticData(options);
+                RunWithDispatcher(options, synthetic, SyntheticData.Original, SyntheticData.Backup, null);
+            }
+            return 0;
+        }
+        catch (Exception failure) when (failure is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            Console.Error.WriteLine(failure.Message);
+            return 1;
+        }
+    }
+
+    private static void RunWithDispatcher(Options options, IScanFileSystem disk, Endpoint original, Endpoint backup, LocalState? state)
+    {
+        var dispatcher = Dispatcher.CurrentDispatcher;
+        var display = new DispatcherFrame();
+        var jitter = new List<double>();
+        var last = Stopwatch.GetTimestamp();
+        var timer = new DispatcherTimer(DispatcherPriority.Input, dispatcher) { Interval = TimeSpan.FromMilliseconds(16) };
+        timer.Tick += (_, _) =>
+        {
+            jitter.Add(Stopwatch.GetElapsedTime(last).TotalMilliseconds);
+            last = Stopwatch.GetTimestamp();
+        };
+        timer.Start();
+        var workload = Task.Run(() => Measure(options, disk, original, backup, state));
+        _ = workload.ContinueWith(_ => dispatcher.BeginInvoke(() => display.Continue = false), TaskScheduler.Default);
+        Dispatcher.PushFrame(display);
+        timer.Stop();
+        workload.GetAwaiter().GetResult();
+        jitter.Sort();
+        if (jitter.Count > 0)
+            Console.WriteLine($"dispatcher 16 ms heartbeat: {jitter.Count:N0} ticks, p95 {jitter[(int)((jitter.Count - 1) * 0.95)]:N1} ms, max {jitter[^1]:N1} ms");
+    }
+
+    private static void Measure(Options options, IScanFileSystem disk, Endpoint original, Endpoint backup, LocalState? state)
+    {
+        var watch = Stopwatch.StartNew();
+        var allocated = GC.GetTotalAllocatedBytes();
+        var control = new OperationControl(CancellationToken.None);
+        var first = TimeSpan.Zero;
+        Console.WriteLine($"{(state is null ? "simulated" : "physical")} {options.Shape}, {options.Count:N0} original entries, {options.Changed}% changed");
+        var progress = new ProgressTracker();
+        var scanner = new ComparisonService(disk);
+        var session = scanner.Compare(original, backup, new() { Depth = null }, control, progress, preview =>
+        {
+            _ = preview.Children(0).Take(50).Select(id => (preview.Get(id), preview.GetPath(id))).ToArray();
+            first = watch.Elapsed;
+        });
+        var compare = watch.Elapsed;
+        var progressSnapshot = progress.Snapshot();
+        Console.WriteLine($"compare: {progressSnapshot.Compared:N0} entries in {compare.TotalSeconds:N2} s " +
+            $"({progressSnapshot.Compared / Math.Max(compare.TotalSeconds, 0.0001):N0}/s), first page sample {first.TotalMilliseconds:N1} ms");
+        Console.WriteLine($"enumerated metadata: {progressSnapshot.Discovered:N0} entries across both sides");
+
+        var query = new ResultQuery("file", ComparisonStatus.Modified, true, ResultField.OriginalSize, true);
+        watch.Restart();
+        var index = query.Build(session, new HashSet<int>());
+        var filter = watch.Elapsed;
+        watch.Restart();
+        var page = index.Take(500).Select(id => (session.Get(id), session.GetPath(id))).ToArray();
+        var pageMs = watch.Elapsed.TotalMilliseconds;
+        watch.Restart();
+        session.SelectAll(index, null);
+        Console.WriteLine($"filter + size sort {index.LongLength:N0} rows: {filter.TotalMilliseconds:N1} ms, project {page.Length} rows: {pageMs:N1} ms, " +
+            $"bulk invert: {watch.Elapsed.TotalMilliseconds:N1} ms");
+        session.SelectAll(index, null);
+
+        using (var cancellation = new CancellationTokenSource())
+        {
+            long cancelledAt = 0;
+            try
+            {
+                scanner.Compare(original, backup, new() { Depth = null }, new(cancellation.Token), new(), _ =>
+                {
+                    cancelledAt = Stopwatch.GetTimestamp();
+                    cancellation.Cancel();
+                });
+            }
+            catch (OperationCanceledException) when (cancelledAt != 0)
+            {
+                Console.WriteLine($"comparison cancellation at first results: {Stopwatch.GetElapsedTime(cancelledAt).TotalMilliseconds:N1} ms");
+            }
+        }
+
+        if (state is not null && disk is WindowsFileSystem windows)
+        {
+            var file = default(ComparisonEntry);
+            var maximum = -1L;
+            foreach (var id in session.Traverse())
+            {
+                var candidate = session.Get(id);
+                if (candidate.Original is { IsDirectory: false } stamp && stamp.Size > maximum)
+                {
+                    maximum = stamp.Size;
+                    file = candidate;
+                }
+            }
+            if (maximum >= 0)
+            {
+                watch.Restart();
+                _ = windows.Hash(original, session.GetPath(file.Id), file.Original!.Value, control);
+                Console.WriteLine($"SHA-256: {maximum:N0} bytes in {watch.Elapsed.TotalMilliseconds:N1} ms");
+            }
+            if (options.Copy)
+            {
+                var plan = PlanBuilder.Build(session, Guid.NewGuid(), new() { Verification = VerificationMode.Sha256 }, 4096);
+                var tracker = new ProgressTracker(plan);
+                watch.Restart();
+                var result = new CopyEngine(windows, state.Recovery).Execute(plan.Approve(session), control, tracker);
+                var copy = watch.Elapsed;
+                var final = tracker.Snapshot();
+                Console.WriteLine($"copy + SHA-256 + durable staging: {final.CommittedFiles:N0} files, {final.CommittedBytes:N0} bytes in " +
+                    $"{copy.TotalSeconds:N2} s ({final.CommittedBytes / Math.Max(copy.TotalSeconds, 0.0001) / 1_048_576:N2} MiB/s), errors {final.Failed:N0}");
+                if (!result.Successful)
+                    throw new IOException(string.Join("\n", result.Issues.Take(3).Select(issue => issue.Message)));
+            }
+        }
+
+        watch.Restart();
+        var trackerOverhead = new ProgressTracker();
+        for (var indexer = 0; indexer < 1_000_000; indexer++)
+            trackerOverhead.AddVerified(4096);
+        var progressMs = watch.Elapsed.TotalMilliseconds;
+        using var process = Process.GetCurrentProcess();
+        Console.WriteLine($"progress: 1M counter updates in {progressMs:N1} ms; allocations {(GC.GetTotalAllocatedBytes() - allocated) / 1_048_576d:N1} MiB; " +
+            $"process peak working set {process.PeakWorkingSet64 / 1_048_576d:N1} MiB");
+        EtaScenario.Run();
+    }
+}

@@ -1,0 +1,72 @@
+using System.Windows.Controls;
+using System.Windows.Threading;
+using CopyKeel.App;
+using CopyKeel.Core;
+using CopyKeel.Infrastructure;
+
+namespace CopyKeel.Tests;
+
+public sealed class DesktopTests
+{
+    [Fact]
+    public async Task Wpf_window_loads_and_connected_compare_and_dry_run_produce_real_results()
+    {
+        var complete = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var thread = new Thread(() =>
+        {
+            var dispatcher = Dispatcher.CurrentDispatcher;
+            dispatcher.BeginInvoke(async () =>
+            {
+                var root = Path.Combine(Path.GetTempPath(), $"CopyKeel-ui-{Guid.NewGuid():N}");
+                try
+                {
+                    var source = Path.Combine(root, "Original");
+                    var target = Path.Combine(root, "Backup");
+                    Directory.CreateDirectory(source);
+                    Directory.CreateDirectory(target);
+                    File.WriteAllText(Path.Combine(source, "ui-test.txt"), "UI-backed test");
+                    var app = new CopyKeel.App.App();
+                    app.InitializeComponent();
+                    app.ApplyTheme(AppTheme.Dark);
+                    var window = new MainWindow(new LocalState(Path.Combine(root, "State")));
+                    window.ApplyTemplate();
+                    Assert.IsType<DataGrid>(window.FindName("ResultGrid"));
+                    var model = Assert.IsType<MainViewModel>(window.DataContext);
+                    model.OriginalPath = source;
+                    model.BackupPath = target;
+                    model.RunCommand("Compare");
+                    await WaitFor(() => model.Rows.Count == 1 && model.Status == "Comparison finished.");
+                    Assert.Equal("ui-test.txt", Assert.Single(model.Rows).Name);
+                    Assert.Contains("1 files", model.Selection, StringComparison.Ordinal);
+                    model.RunCommand("DryRun");
+                    await WaitFor(() => model.ReportSummary.Contains("1 validated", StringComparison.Ordinal));
+                    Assert.Empty(Directory.EnumerateFileSystemEntries(target));
+                    app.ApplyTheme(AppTheme.Light);
+                    window.Close();
+                    complete.TrySetResult();
+                }
+                catch (Exception failure)
+                {
+                    complete.TrySetException(failure);
+                }
+                finally
+                {
+                    if (Directory.Exists(root))
+                        Directory.Delete(root, recursive: true);
+                    dispatcher.BeginInvokeShutdown(DispatcherPriority.Background);
+                }
+            });
+            Dispatcher.Run();
+        }) { IsBackground = true };
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        await complete.Task.WaitAsync(TimeSpan.FromSeconds(20));
+
+        static async Task WaitFor(Func<bool> condition)
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            while (!condition())
+                await Task.Delay(25, timeout.Token);
+        }
+    }
+}
