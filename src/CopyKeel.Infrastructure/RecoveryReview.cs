@@ -34,24 +34,50 @@ internal sealed record RecoveryObservation(string Location, RecoveryFile? File, 
 
 public sealed partial class RecoveryStore
 {
+    private readonly System.Threading.Lock reviewCacheGate = new();
     private readonly Dictionary<Guid, string> reviewReasons = [];
     private readonly Dictionary<Guid, RecoveryFile> rejectedFinals = [];
 
     private void RememberRejectedFinal(Guid id, RecoveryFile observed)
     {
-        if (rejectedFinals.Count >= RecordLimit)
-            rejectedFinals.Clear();
-        rejectedFinals[id] = observed;
+        lock (reviewCacheGate)
+        {
+            if (rejectedFinals.Count >= RecordLimit)
+                rejectedFinals.Clear();
+            rejectedFinals[id] = observed;
+        }
     }
 
-    private bool IsRejectedFinal(ActiveMutation record, RecoveryObservation[] observations) =>
-        rejectedFinals.TryGetValue(record.Id, out var observed) && observations[0].File == observed;
+    private bool IsRejectedFinal(ActiveMutation record, RecoveryObservation[] observations)
+    {
+        lock (reviewCacheGate)
+            return rejectedFinals.TryGetValue(record.Id, out var observed) && observations[0].File == observed;
+    }
 
     private void RememberReviewReason(Guid id, string reason)
     {
-        if (reviewReasons.Count >= RecordLimit)
-            reviewReasons.Clear();
-        reviewReasons[id] = reason;
+        lock (reviewCacheGate)
+        {
+            if (reviewReasons.Count >= RecordLimit)
+                reviewReasons.Clear();
+            reviewReasons[id] = reason;
+        }
+    }
+
+    private string? GetReviewReason(Guid id)
+    {
+        lock (reviewCacheGate)
+            return reviewReasons.GetValueOrDefault(id);
+    }
+
+    private void ClearReviewEvidence(Guid id, bool includeRejectedFinal = false)
+    {
+        lock (reviewCacheGate)
+        {
+            reviewReasons.Remove(id);
+            if (includeRejectedFinal)
+                rejectedFinals.Remove(id);
+        }
     }
 
     public IReadOnlyList<RecoveryReviewItem> Review(CancellationToken cancellationToken = default)
@@ -104,23 +130,21 @@ public sealed partial class RecoveryStore
             {
                 case RecoveryReviewAction.RetryAutomatic:
                     ResolveOne(record, cancellationToken);
-                    reviewReasons.Remove(record.Id);
-                    rejectedFinals.Remove(record.Id);
+                    ClearReviewEvidence(record.Id, includeRejectedFinal: true);
                     return new(true, "Automatic recovery resolved the record.");
                 case RecoveryReviewAction.RestorePrevious:
                     record = RecordMoves(record, current, [RecoveryPart.Restore]);
                     ApplyMoves(record, parent, version, RecoveryPart.Restore, cancellationToken);
-                    reviewReasons.Remove(record.Id);
+                    ClearReviewEvidence(record.Id);
                     return new(false, "The identified previous backup was restored. Review any remaining files before resolving the record.");
                 case RecoveryReviewAction.PreserveConflicts:
                     record = RecordMoves(record, current, Conflicts(record, current));
                     ApplyMoves(record, parent, version, null, cancellationToken);
-                    reviewReasons.Remove(record.Id);
+                    ClearReviewEvidence(record.Id);
                     return new(false, "The conflicting files were preserved under separate names. Review the recorded locations.");
                 case RecoveryReviewAction.Complete:
                     CompleteManual(record, parent, version, current, cancellationToken);
-                    reviewReasons.Remove(record.Id);
-                    rejectedFinals.Remove(record.Id);
+                    ClearReviewEvidence(record.Id, includeRejectedFinal: true);
                     return new(true, "The relevant files are accounted for and the recovery record was resolved.");
                 default:
                     throw new ArgumentOutOfRangeException(nameof(action));
@@ -189,7 +213,7 @@ public sealed partial class RecoveryStore
             record.Stage.ToString(), Describe(observations[0], record.Installed ?? record.Temporary ?? record.Prior),
             Describe(observations[1], record.Displaced ?? record.Prior), Describe(observations[2], record.Temporary),
             record.Sha256 is { } digest ? $"Recorded SHA-256 · {digest}" : "No content digest was recorded.",
-            issue ?? reviewReasons.GetValueOrDefault(record.Id) ?? Explain(record, observations), preserved,
+            issue ?? GetReviewReason(record.Id) ?? Explain(record, observations), preserved,
             GetActions(record, observations), canOpen)
         {
             RecordToken = ReviewToken(record),

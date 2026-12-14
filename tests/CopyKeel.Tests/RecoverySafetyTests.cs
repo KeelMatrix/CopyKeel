@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Collections.Immutable;
 using System.Security.Cryptography;
 using CopyKeel.Core;
@@ -141,6 +142,84 @@ public sealed class RecoverySafetyTests : IDisposable
     }
 
     [Fact]
+    public void Simultaneous_copy_worker_recovery_failures_keep_records_and_backups_intact()
+    {
+        const int workers = 4;
+        const string unrelated = "unrelated staging data";
+        var fixture = Setup();
+        for (var index = 1; index < workers; index++)
+        {
+            var name = $"file-{index}.txt";
+            File.WriteAllText(Path.Combine(fixture.Original.DisplayPath, name), Fixture.Incoming);
+            var target = Path.Combine(fixture.Backup.DisplayPath, name);
+            File.WriteAllText(target, Fixture.Prior);
+            File.SetLastWriteTimeUtc(target, DateTime.UtcNow.AddDays(-1));
+        }
+
+        var store = fixture.State.Recovery;
+        var activeDirectory = Path.Combine(root, "State", "Active");
+        var (session, plan) = Plan(fixture, VerificationMode.Size, workers: workers);
+        var installedRecords = new ConcurrentDictionary<Guid, ActiveMutation>();
+        using var checkpoint = new Barrier(workers);
+        using var injected = new Barrier(workers);
+        var engine = new CopyEngine(disk, store)
+        {
+            Checkpoint = (stage, relative) =>
+            {
+                if (stage != CopyCheckpoint.InstalledRecorded)
+                    return;
+                Assert.True(checkpoint.SignalAndWait(TimeSpan.FromSeconds(20)), "Copy workers did not all reach recovery.");
+                var record = Assert.Single(ReadRecords(), record => record.RelativePath == relative);
+                Assert.True(installedRecords.TryAdd(record.Id, record));
+                File.WriteAllText(Path.Combine(fixture.Backup.DisplayPath, record.TempName), unrelated);
+                Assert.True(injected.SignalAndWait(TimeSpan.FromSeconds(20)), "Copy workers did not all inject a failure.");
+                throw new IOException("Simulated concurrent cleanup failure");
+            }
+        };
+
+        var report = engine.Execute(plan.Approve(session), control, new ProgressTracker(plan));
+        Assert.Equal(workers, report.Results.Length);
+        Assert.All(report.Results, status => Assert.Equal(RunStatus.CompletedRecoveryPending, status));
+        var retained = ReadRecords();
+        Assert.Equal(workers, retained.Length);
+        Assert.All(retained, record =>
+        {
+            Assert.Equal(installedRecords[record.Id], record);
+            Assert.Equal(Fixture.Incoming, File.ReadAllText(Path.Combine(fixture.Backup.DisplayPath, record.RelativePath)));
+            Assert.Equal(Fixture.Prior, File.ReadAllText(Path.Combine(fixture.Backup.DisplayPath, record.RollbackName)));
+            Assert.Equal(unrelated, File.ReadAllText(Path.Combine(fixture.Backup.DisplayPath, record.TempName)));
+        });
+
+        // With staging out of the way, simultaneous digest rejections exercise both review caches.
+        var rejected = retained.Select(record => record with { Sha256 = new string('0', 64) }).ToArray();
+        foreach (var record in rejected)
+        {
+            File.Delete(Path.Combine(fixture.Backup.DisplayPath, record.TempName));
+            store.Save(record);
+        }
+        using var retry = new Barrier(workers);
+        Parallel.ForEach(rejected, new ParallelOptions { MaxDegreeOfParallelism = workers }, record =>
+        {
+            Assert.True(retry.SignalAndWait(TimeSpan.FromSeconds(20)), "Recovery attempts did not run together.");
+            var failure = Assert.Throws<SafetyException>(() => store.ResolveOne(record));
+            Assert.Contains("SHA-256", failure.Message, StringComparison.Ordinal);
+        });
+        Assert.Equal(rejected.OrderBy(record => record.Id), ReadRecords().OrderBy(record => record.Id));
+        Assert.All(rejected, record =>
+            Assert.Equal(Fixture.Prior, File.ReadAllText(Path.Combine(fixture.Backup.DisplayPath, record.RollbackName))));
+        var review = store.Review();
+        Assert.Equal(workers, review.Count);
+        Assert.All(review, item =>
+        {
+            Assert.Contains("SHA-256", item.Reason, StringComparison.Ordinal);
+            Assert.Contains(RecoveryReviewAction.PreserveConflicts, item.AvailableActions);
+        });
+
+        ActiveMutation[] ReadRecords() =>
+            Directory.GetFiles(activeDirectory, "*.json").Select(path => LocalState.ReadJson<ActiveMutation>(path)).ToArray();
+    }
+
+    [Fact]
     public void Version_survives_interruption_and_in_place_edits_invalidate_selection()
     {
         var fixture = Setup();
@@ -214,12 +293,13 @@ public sealed class RecoverySafetyTests : IDisposable
         return new(disk.Identify(source), disk.Identify(target), new LocalState(Path.Combine(root, "State")), path);
     }
 
-    private (ComparisonSession Session, SyncPlan Plan) Plan(Fixture fixture, VerificationMode mode, bool preserve = false)
+    private (ComparisonSession Session, SyncPlan Plan) Plan(Fixture fixture, VerificationMode mode, bool preserve = false,
+        int workers = 1)
     {
         var session = new ComparisonService(disk).Compare(fixture.Original, fixture.Backup, new(), control, new());
         return (session, PlanBuilder.Build(session, Guid.NewGuid(), new()
         {
-            Verification = mode, PreserveVersions = preserve, Workers = 1
+            Verification = mode, PreserveVersions = preserve, Workers = workers
         }, 4096));
     }
 
