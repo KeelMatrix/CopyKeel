@@ -18,7 +18,7 @@ public enum AppTheme { System, Light, Dark }
 
 public sealed record ComparisonOptions
 {
-    public int? Depth { get; init; } = 2;
+    public int? Depth { get; init; }
     public ComparisonMode Mode { get; init; }
     public int ToleranceMilliseconds { get; init; } = 2_000;
     public string[] Exclusions { get; init; } = [];

@@ -54,6 +54,7 @@ internal sealed class UiCommand(Func<object?, Task> action, Func<bool> allowed, 
 
 internal sealed record FilterChoice(string Label, ComparisonStatus? Status);
 internal sealed record DepthChoice(string Label, int? Depth, bool Custom = false);
+internal sealed record ComparisonModeChoice(ComparisonMode Value, string Label, string Description);
 
 internal sealed class ResultRow
 {

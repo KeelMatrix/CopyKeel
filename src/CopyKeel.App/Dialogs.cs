@@ -86,13 +86,36 @@ internal sealed partial class Dialogs(Window owner)
 
     public string[]? Exclusions(string[] initial)
     {
-        var (window, body, buttons) = Layout("Exclusions", 560, 470);
-        var rules = Field(body, "One rule per line. Start an exact root-relative path with /", string.Join('\n', initial));
+        var (window, body, buttons) = Layout("Exclusions", 560, 550);
+        var examples = new TextBlock { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 12) };
+        examples.Inlines.Add("Enter one rule per line to skip matches in both the original and the backup.");
+        foreach (var (pattern, meaning) in new[]
+        {
+            ("Thumbs.db", "This exact name in any folder"),
+            ("*.tmp", "Any name ending in .tmp"),
+            ("/Photos/notes.txt", "Only this path relative to the selected folder"),
+            ("**/node_modules/**", "Folders named node_modules anywhere, including their contents"),
+            ("report-?.txt", "One character after the dash, such as report-1.txt")
+        })
+        {
+            examples.Inlines.Add(new System.Windows.Documents.LineBreak());
+            examples.Inlines.Add(new System.Windows.Documents.Run(pattern) { FontFamily = new("Consolas") });
+            examples.Inlines.Add("  —  " + meaning);
+        }
+        examples.Inlines.Add(new System.Windows.Documents.LineBreak());
+        examples.Inlines.Add("Use Settings to exclude files and folders marked hidden or system.");
+        body.Children.Add(examples);
+
+        var rules = Field(body, "Exclusion rules", string.Join('\n', initial));
         rules.AcceptsReturn = true;
-        rules.Height = 180;
+        rules.Height = 140;
         rules.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
         var target = Field(body, "Test relative path", @"Photos\thumb.tmp");
-        var directory = new CheckBox { Content = "Test as a folder", Margin = new Thickness(0, 0, 0, 10) };
+        var directory = new CheckBox
+        {
+            Content = "Test as a folder", Margin = new Thickness(0, 0, 0, 10),
+            ToolTip = "Check this when the test path refers to a folder."
+        };
         body.Children.Add(directory);
         var feedback = new TextBlock { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 5, 0, 0) };
         body.Children.Add(feedback);

@@ -32,6 +32,38 @@ public sealed class DesktopTests
                     window.ApplyTemplate();
                     Assert.IsType<DataGrid>(window.FindName("ResultGrid"));
                     var model = Assert.IsType<MainViewModel>(window.DataContext);
+                    var profiles = Assert.IsType<ComboBox>(window.FindName("ProfileBox"));
+                    var placeholder = Assert.IsType<TextBlock>(window.FindName("ProfilePlaceholder"));
+                    var depth = Assert.IsType<ComboBox>(window.FindName("DepthBox"));
+                    var modes = Assert.IsType<ComboBox>(window.FindName("ModeBox"));
+                    var explanation = Assert.IsType<TextBlock>(window.FindName("ModeExplanation"));
+                    await dispatcher.InvokeAsync(() => { }, DispatcherPriority.ContextIdle);
+
+                    Assert.False(profiles.IsEnabled);
+                    Assert.Equal("No saved profiles", placeholder.Text);
+                    Assert.Equal(System.Windows.Visibility.Visible, placeholder.Visibility);
+                    Assert.Equal("Unlimited", Assert.IsType<DepthChoice>(depth.SelectedItem).Label);
+                    Assert.Null(new ComparisonOptions().Depth);
+                    Assert.Equal(ComparisonMode.Fast, model.Mode);
+                    foreach (var choice in model.Modes)
+                    {
+                        modes.SetCurrentValue(ComboBox.SelectedValueProperty, choice.Value);
+                        await dispatcher.InvokeAsync(() => { }, DispatcherPriority.ContextIdle);
+                        Assert.Equal(choice.Value, model.Mode);
+                        Assert.Equal(choice.Description, explanation.Text);
+                    }
+
+                    var saved = new Profile { Name = "Depth-limited backup", Comparison = new() { Depth = 2 } };
+                    model.Profiles.Add(saved);
+                    model.ActiveProfile = saved;
+                    await dispatcher.InvokeAsync(() => { }, DispatcherPriority.ContextIdle);
+                    Assert.True(profiles.IsEnabled);
+                    Assert.Same(saved, profiles.SelectedItem);
+                    Assert.Equal(System.Windows.Visibility.Collapsed, placeholder.Visibility);
+                    Assert.Equal(2, Assert.IsType<DepthChoice>(depth.SelectedItem).Depth);
+                    model.ActiveProfile = null;
+                    model.Profiles.Clear();
+
                     model.OriginalPath = source;
                     model.BackupPath = target;
                     model.RunCommand("Compare");

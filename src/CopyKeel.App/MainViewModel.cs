@@ -79,7 +79,7 @@ internal sealed class MainViewModel : Observable
         var savedProfiles = store.LoadProfiles();
         settings = savedSettings.Value;
         Profiles = new(savedProfiles.Value.OrderBy(profile => profile.Name, StringComparer.CurrentCultureIgnoreCase));
-        depth = Depths[1];
+        depth = Depths.Single(choice => !choice.Custom && choice.Depth == comparison.Depth);
         filter = Filters[0];
         flat = settings.FlatResults;
         status = savedSettings.Warning ?? savedProfiles.Warning ?? "Ready";
@@ -157,7 +157,12 @@ internal sealed class MainViewModel : Observable
 
     public IReadOnlyDictionary<string, ICommand> Commands { get; }
     public ObservableCollection<Profile> Profiles { get; }
-    public IReadOnlyList<ComparisonMode> Modes { get; } = Enum.GetValues<ComparisonMode>();
+    public IReadOnlyList<ComparisonModeChoice> Modes { get; } =
+    [
+        new(ComparisonMode.Fast, "Fast", "Compares file sizes and modification times only."),
+        new(ComparisonMode.Smart, "Smart", "Also checks file contents when sizes match but modification times differ."),
+        new(ComparisonMode.Strict, "Strict", "Checks the contents of every matching pair with the same size using SHA-256. Usually takes the longest.")
+    ];
     public IReadOnlyList<DepthChoice> Depths { get; } =
         [new("1 level", 1), new("2 levels", 2), new("3 levels", 3), new("5 levels", 5),
          new("10 levels", 10), new("Unlimited", null), new("Custom", null, Custom: true)];
