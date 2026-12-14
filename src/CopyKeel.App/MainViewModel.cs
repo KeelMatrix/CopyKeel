@@ -12,7 +12,7 @@ namespace CopyKeel.App;
 internal sealed class MainViewModel : Observable
 {
     private readonly LocalState store;
-    private readonly WindowsFileSystem disk = new();
+    private readonly WindowsFileSystem disk;
     private readonly VersionVault versions = new();
     private readonly ComparisonService comparisonService;
     private readonly CopyEngine engine;
@@ -22,9 +22,10 @@ internal sealed class MainViewModel : Observable
     private readonly DispatcherTimer filterTimer;
     private readonly DispatcherTimer volumeTimer;
     private readonly Guid adhoc = Guid.NewGuid();
-    private readonly HashSet<int> expanded = [];
+    private readonly HashSet<NodeHandle> expanded = [];
     private readonly System.Threading.Lock modelGate = new();
     private CancellationTokenSource? cancel;
+    private CancellationTokenSource? projectionCancel;
     private OperationControl? control;
     private ProgressTracker? progress;
     private ComparisonSession? session;
@@ -34,14 +35,17 @@ internal sealed class MainViewModel : Observable
     private CopyOptions copy = new();
     private AppSettings settings;
     private int[] resultIds = [];
-    private int[] highlighted = [];
+    private NodeHandle[] highlighted = [];
     private IReadOnlyList<ResultRow> rows = [];
     private int page;
     private bool busy;
     private bool sessionApplied;
     private bool loadingProfile;
     private bool backupTouched;
-    private int projection;
+    private long resultRevision = -1;
+    private long summaryRevision = -1;
+    private bool displayedFlat;
+    private bool projectionDirty;
     private int resultTab;
     private bool hasProgress;
     private bool indeterminate;
@@ -66,6 +70,7 @@ internal sealed class MainViewModel : Observable
     public MainViewModel(Window owner, LocalState store)
     {
         this.store = store;
+        disk = new(store.Recovery);
         dispatcher = owner.Dispatcher;
         dialogs = new(owner);
         comparisonService = new(disk);
@@ -257,7 +262,11 @@ internal sealed class MainViewModel : Observable
     private int PageCount => (int)((resultIds.LongLength + settings.PageSize - 1) / settings.PageSize);
     private bool HasSession() => Idle && session is not null;
     private bool CanApply() => HasSession() && !sessionApplied && session!.Get(0).SelectedCount > 0;
-    public void Highlight(IEnumerable<ResultRow> items) => highlighted = items.Select(item => item.Id).ToArray();
+    public void Highlight(IEnumerable<ResultRow> items)
+    {
+        if (Idle && session is { } current)
+            highlighted = items.Where(item => Matches(current, item)).Select(item => item.Handle).ToArray();
+    }
     public void RunCommand(string key, object? parameter = null) => Commands[key].Execute(parameter);
 
     public void SortBy(ResultField field, bool reverse)
@@ -289,10 +298,12 @@ internal sealed class MainViewModel : Observable
 
     private void ClearSession()
     {
+        projectionCancel?.Cancel();
         session = null;
         sessionApplied = false;
         expanded.Clear();
         resultIds = [];
+        resultRevision = summaryRevision = -1;
         Rows = [];
         highlighted = [];
         Summary = "Compare the selected folders to review proposed changes.";
@@ -303,6 +314,8 @@ internal sealed class MainViewModel : Observable
 
     private void ScheduleFilter()
     {
+        projectionDirty = true;
+        projectionCancel?.Cancel();
         filterTimer.Stop();
         filterTimer.Start();
     }
@@ -411,7 +424,8 @@ internal sealed class MainViewModel : Observable
                 comparisonService.Scan(scanned, 0, options.Depth ?? int.MaxValue, operation, tracker, partial =>
                 {
                     var preview = partial.Children(0).Take(100).Select(id =>
-                        new ResultRow(partial.Get(id), partial.GetPath(id), false, false, (_, _) => { })).ToArray();
+                        new ResultRow(partial.Get(id), partial.GetPath(id), partial.Identity, partial.Handle(id), partial.Revision,
+                            false, false, _ => { })).ToArray();
                     _ = dispatcher.BeginInvoke(DispatcherPriority.Background, () =>
                     {
                         if (Busy && session is null)
@@ -506,30 +520,40 @@ internal sealed class MainViewModel : Observable
         if (session is not { } current)
             return;
         var query = new ResultQuery(Search.Trim(), Filter.Status, Flat, sort, descending);
-        var folders = expanded.ToHashSet();
-        var request = ++projection;
-        var revision = current.Revision;
-        var index = await Task.Run(() =>
+        var folders = expanded.ToArray();
+        var previousSummary = summaryRevision;
+        projectionCancel?.Cancel();
+        using var request = new CancellationTokenSource();
+        projectionCancel = request;
+        projectionDirty = true;
+        try
         {
-            lock (modelGate)
-                return query.Build(current, folders);
-        });
-        if (request != projection || current != session || revision != current.Revision || Busy)
-            return;
-        resultIds = index;
-        if (resetPage)
-            page = 0;
-        page = Math.Clamp(page, 0, Math.Max(0, PageCount - 1));
-        ShowPage(current);
-        if (counts)
-        {
-            var totals = await Task.Run(() =>
+            var result = await Task.Run(() =>
             {
                 lock (modelGate)
-                    return current.Summarize();
+                {
+                    request.Token.ThrowIfCancellationRequested();
+                    var revision = current.Revision;
+                    var ids = query.Build(current, folders.Where(current.Contains).Select(folder => folder.Id).ToHashSet(), request.Token);
+                    var totals = counts || previousSummary != revision ? current.Summarize(request.Token) : null;
+                    return (Revision: revision, Ids: ids, Totals: totals);
+                }
             });
-            if (request == projection && current == session && revision == current.Revision)
+            if (!ReferenceEquals(request, projectionCancel) || request.IsCancellationRequested ||
+                current != session || Busy || result.Revision != current.Revision)
+                return;
+            expanded.RemoveWhere(handle => !current.Contains(handle));
+            resultIds = result.Ids;
+            resultRevision = result.Revision;
+            projectionDirty = false;
+            displayedFlat = query.Flat || query.Status.HasValue || query.Search.Length != 0;
+            if (resetPage)
+                page = 0;
+            page = Math.Clamp(page, 0, Math.Max(0, PageCount - 1));
+            ShowPage(current);
+            if (result.Totals is { } totals)
             {
+                summaryRevision = result.Revision;
                 Summary = $"{(totals.Complete ? "Complete" : "Partial")} totals  ·  " +
                     $"New {totals[ComparisonStatus.New] + totals[ComparisonStatus.NewDirectory]:N0}  ·  " +
                     $"Modified {totals[ComparisonStatus.Modified]:N0}  ·  Different {totals[ComparisonStatus.Different]:N0}  ·  " +
@@ -538,11 +562,20 @@ internal sealed class MainViewModel : Observable
                     $"Excluded {totals[ComparisonStatus.Excluded]:N0}  ·  Unscanned {totals[ComparisonStatus.Unscanned]:N0}";
             }
         }
+        catch (OperationCanceledException) when (request.IsCancellationRequested)
+        {
+            // A newer request or an exclusive mutation owns the next publication.
+        }
+        finally
+        {
+            if (ReferenceEquals(projectionCancel, request))
+                projectionCancel = null;
+        }
     }
 
     private Task ChangePage(int step)
     {
-        if (session is { } current)
+        if (session is { } current && resultRevision == current.Revision)
         {
             page += step;
             ShowPage(current);
@@ -552,10 +585,20 @@ internal sealed class MainViewModel : Observable
 
     private void ShowPage(ComparisonSession current)
     {
-        var flatView = Flat || Filter.Status.HasValue || !string.IsNullOrWhiteSpace(Search);
+        if (resultRevision != current.Revision)
+            return;
         Rows = resultIds.Skip(page * settings.PageSize).Take(settings.PageSize)
-            .Select(id => new ResultRow(current.Get(id), current.GetPath(id), expanded.Contains(id), flatView,
-                (item, pick) => _ = Safe(Select([item], pick, subtree: true)))).ToArray();
+            .Select(id =>
+            {
+                var handle = current.Handle(id);
+                var revision = current.Revision;
+                return new ResultRow(current.Get(id), current.GetPath(id), current.Identity, handle, revision,
+                    expanded.Contains(handle), displayedFlat, pick =>
+                    {
+                        if (Idle && ReferenceEquals(current, session) && revision == current.Revision)
+                            _ = Safe(Select([handle], pick, subtree: true));
+                    });
+            }).ToArray();
         var (files, folders, bytes) = current.Selection;
         Selection = files + folders == 0 ? "No changes selected" :
             $"{files:N0} files · {folders:N0} folders · {Text.Bytes(bytes)} incoming · " +
@@ -564,38 +607,59 @@ internal sealed class MainViewModel : Observable
         CommandManager.InvalidateRequerySuggested();
     }
 
-    private async Task Select(int[] ids, bool? value, bool subtree)
+    private async Task Select(NodeHandle[] handles, bool? value, bool subtree)
     {
-        if (Busy || session is not { } current || ids.Length == 0)
+        if (Busy || session is not { } current || handles.Length == 0)
             return;
+        var previous = current.Revision;
+        await Mutate(() => current.Select(handles.Where(current.Contains).Select(handle => handle.Id), value, subtree));
+        await RefreshSelection(current, previous);
+    }
+
+    private async Task Mutate(Action mutation)
+    {
+        projectionCancel?.Cancel();
         Busy = true;
         try
         {
             await Task.Run(() =>
             {
                 lock (modelGate)
-                    current.Select(ids.Where(current.Contains), value, subtree);
+                    mutation();
             });
         }
         finally
         {
             Busy = false;
         }
-        ShowPage(current);
+    }
+
+    private async Task RefreshSelection(ComparisonSession current, long previous)
+    {
+        if (resultRevision == previous)
+        {
+            resultRevision = current.Revision;
+            if (summaryRevision == previous)
+                summaryRevision = current.Revision;
+            ShowPage(current);
+        }
+        if (projectionDirty || resultRevision != current.Revision)
+            await RefreshRows();
     }
 
     private async Task SelectFiltered(bool? value)
     {
         var current = session!;
+        var previous = current.Revision;
         var candidates = new ResultQuery(Search.Trim(), Filter.Status, true, ResultField.Name, false);
         await Track((operation, tracker) =>
         {
             tracker.Observe(OperationPhase.Planning, "Filtered results");
-            var ids = candidates.Build(current, expanded, operation.Token);
+            var ids = candidates.Build(current, new HashSet<int>(), operation.Token);
             current.SelectAll(ids, value);
             return true;
         });
-        ShowPage(current);
+        await RefreshSelection(current, previous);
     }
 
     private async Task SelectStatus()
@@ -607,17 +671,20 @@ internal sealed class MainViewModel : Observable
 
     private Task SelectHighlighted(bool? value) => Select([.. highlighted], value, subtree: true);
 
+    private static bool Matches(ComparisonSession current, ResultRow row) =>
+        row.Session == current.Identity && row.Revision == current.Revision && current.Contains(row.Handle);
+
     private async Task ToggleFolder(ResultRow? item)
     {
-        if (item is null || !item.CanExpand || session is not { } current || !current.Contains(item.Id))
+        if (item is null || !item.CanExpand || session is not { } current || !Matches(current, item))
             return;
-        if (!expanded.Add(item.Id))
+        if (!expanded.Add(item.Handle))
         {
-            expanded.Remove(item.Id);
+            expanded.Remove(item.Handle);
             await RefreshRows();
             return;
         }
-        highlighted = [item.Id];
+        highlighted = [item.Handle];
         if (item.Entry.Scan is ScanState.Unscanned or ScanState.Failed)
             await OnDemand("immediate");
         else
@@ -627,18 +694,19 @@ internal sealed class MainViewModel : Observable
     private async Task OnDemand(string action)
     {
         var current = session!;
-        var items = highlighted.Length == 0 ? new[] { 0 } : highlighted.Where(current.Contains).ToArray();
+        var items = highlighted.Length == 0 ? new[] { current.Handle(0) } : highlighted;
         var interrupted = false;
         try
         {
             await Track((operation, tracker) =>
             {
-                var verifyTargets = new HashSet<int>();
-                foreach (var id in items)
+                var verifyTargets = new HashSet<NodeHandle>();
+                foreach (var handle in items)
                 {
                     operation.Checkpoint();
-                    if (!current.Contains(id))
+                    if (!current.Contains(handle))
                         continue;
+                    var id = handle.Id;
                     var item = current.Get(id);
                     if (action == "rescan")
                         comparisonService.Rescan(current, id, operation, tracker);
@@ -648,16 +716,16 @@ internal sealed class MainViewModel : Observable
                             comparisonService.Extend(current, id, operation, tracker);
                         else
                             comparisonService.Scan(current, id, action == "immediate" ? 1 : int.MaxValue, operation, tracker);
-                        if (action == "prepare")
+                        if (action == "prepare" && current.Contains(handle))
                             current.Select([id], include: true, subtree: true);
-                        if (action == "verify")
-                            verifyTargets.UnionWith(current.Traverse(id));
+                        if (action == "verify" && current.Contains(handle))
+                            verifyTargets.UnionWith(current.Traverse(id).Select(current.Handle));
                     }
                     else if (action == "verify")
-                        verifyTargets.Add(id);
+                        verifyTargets.Add(handle);
                 }
                 if (verifyTargets.Count > 0)
-                    comparisonService.Verify(current, verifyTargets, operation, tracker);
+                    comparisonService.Verify(current, verifyTargets.Where(current.Contains).Select(handle => handle.Id), operation, tracker);
                 return true;
             });
         }
@@ -667,8 +735,8 @@ internal sealed class MainViewModel : Observable
         }
         sessionApplied = false;
         if (action is "immediate" or "extend" or "recursive" or "prepare")
-            foreach (var id in items)
-                expanded.Add(id);
+            foreach (var handle in items.Where(current.Contains))
+                expanded.Add(handle);
         Status = interrupted ? "Operation cancelled. Review partial results." : "Comparison results updated.";
         await RefreshRows(counts: true);
     }
@@ -676,8 +744,12 @@ internal sealed class MainViewModel : Observable
     private async Task ExcludeRows()
     {
         var current = session!;
-        foreach (var item in highlighted.Where(current.Contains))
-            current.Exclude(item);
+        var targets = highlighted;
+        await Mutate(() =>
+        {
+            foreach (var handle in targets.Where(current.Contains))
+                current.Exclude(handle.Id);
+        });
         comparison = current.Options;
         Notify(nameof(OptionsText));
         await RefreshRows(counts: true);
@@ -686,7 +758,10 @@ internal sealed class MainViewModel : Observable
     private async Task ApproveRows()
     {
         var current = session!;
-        var ids = highlighted.Where(id => current.Contains(id) && current.Get(id).Result.Action == ProposedAction.Review).ToArray();
+        var revision = current.Revision;
+        var targets = highlighted.Where(handle => current.Contains(handle) &&
+            current.Get(handle.Id).Result.Action == ProposedAction.Review).ToArray();
+        var ids = targets.Select(handle => handle.Id).ToArray();
         if (ids.Length == 0)
             throw new ArgumentException("Select a file marked Review.");
         var preview = string.Join("\n", ids.Take(8).Select(id =>
@@ -700,8 +775,13 @@ internal sealed class MainViewModel : Observable
             $"Allow replacing {ids.Length:N0} reviewed backup files? Review entries can include newer backup copies. " +
             $"Application still requires a separate approval.\n\n{preview}", "Select reviewed files"))
             return;
-        foreach (var id in ids)
-            current.ApproveReview(id);
+        await Mutate(() =>
+        {
+            if (current.Revision != revision)
+                throw new StaleDataException("The review selection changed. Reopen the review.");
+            foreach (var handle in targets.Where(current.Contains))
+                current.ApproveReview(handle.Id);
+        });
         await RefreshRows(counts: true);
     }
 
@@ -720,8 +800,8 @@ internal sealed class MainViewModel : Observable
             if (retry && previous is not null)
             {
                 var indices = Enumerable.Range(0, previous.Results.Length)
-                    .Where(index => previous.Results[index] != RunStatus.Completed).ToHashSet();
-                return PlanBuilder.Retry(previous.Plan, indices, cluster);
+                    .Where(previous.IsRetryable).ToHashSet();
+                return PlanBuilder.Retry(previous.Plan, indices, cluster, previous.CreatedDirectories);
             }
             return PlanBuilder.Build(current, profile?.Id ?? adhoc, options, cluster, operation.Token);
         });
@@ -738,7 +818,17 @@ internal sealed class MainViewModel : Observable
         var report = await Track((operation, tracker) => engine.Execute(approval, operation, tracker), plan);
         sessionApplied = true;
         SetReport(report);
-        if (report.Successful && !plan.Summary.Partial && profile is not null)
+        if (report.Successful && !retry && !plan.Summary.Partial && profile is not null && await Task.Run(() =>
+        {
+            lock (modelGate)
+                return plan.Matches(current) && current.Traverse().Select(current.Get).All(entry => entry.Result.Action switch
+                {
+                    ProposedAction.Copy or ProposedAction.Update or ProposedAction.Review => entry.Selected,
+                    ProposedAction.Prepare => entry.SelectedCount > 0,
+                    ProposedAction.Block or ProposedAction.Inspect or ProposedAction.Report => false,
+                    _ => true
+                });
+        }))
             UpdateProfile(profile with { LastSynchronized = DateTimeOffset.UtcNow });
     }
 
@@ -746,10 +836,13 @@ internal sealed class MainViewModel : Observable
     {
         lastReport = report;
         var counts = report.Results.GroupBy(result => result).ToDictionary(group => group.Key, group => group.LongCount());
-        ReportSummary = $"{(report.DryRun ? "Dry run" : "Backup")} · {(report.Interrupted ? "Interrupted" : "Finished")} · " +
+        ReportSummary = $"{(report.DryRun ? "Dry run" : "Backup")} · {report.Outcome} · " +
             $"{counts.GetValueOrDefault(RunStatus.Completed):N0} {(report.DryRun ? "validated" : "completed")} · " +
             $"{counts.GetValueOrDefault(RunStatus.Failed):N0} failed · {counts.GetValueOrDefault(RunStatus.Skipped):N0} skipped · " +
-            $"{counts.GetValueOrDefault(RunStatus.Pending):N0} pending" +
+            $"{counts.GetValueOrDefault(RunStatus.Pending):N0} pending · " +
+            $"{counts.GetValueOrDefault(RunStatus.CompletedRecoveryPending):N0} installed, recovery pending · " +
+            $"{counts.GetValueOrDefault(RunStatus.RecoveryRequired):N0} require recovery · " +
+            $"{counts.GetValueOrDefault(RunStatus.IncompleteMetadata):N0} incomplete metadata" +
             (report.Plan.Summary.Partial ? " · Partial comparison" : "") +
             (report.OmittedIssues > 0 ? $" · {report.OmittedIssues:N0} additional messages omitted" : "");
         Notify(nameof(ReportSummary));
@@ -862,7 +955,7 @@ internal sealed class MainViewModel : Observable
         var profile = ActiveProfile!;
         if (dialogs.Save("Export profile", "CopyKeel-profile.json", "JSON (*.json)|*.json") is not { } file)
             return;
-        var target = ExportTarget(file);
+        var target = await ExportTarget(file, profile.OriginalPath);
         await Track((operation, tracker) => { ReportWriter.Profile(target.Folder, target.Name, profile); return true; });
         Status = $"Profile exported to {file}.";
     }
@@ -871,13 +964,13 @@ internal sealed class MainViewModel : Observable
     {
         if (dialogs.Save("Export current report", "CopyKeel-report.csv", "CSV (*.csv)|*.csv|JSON (*.json)|*.json|Text (*.txt)|*.txt") is not { } file)
             return;
-        var target = ExportTarget(file);
+        var report = ResultTab == 1 ? lastReport : null;
+        var current = session;
+        var target = await ExportTarget(file);
         var format = Path.GetExtension(file).ToLowerInvariant() switch
         {
             ".json" => ReportFormat.Json, ".txt" => ReportFormat.Text, _ => ReportFormat.Csv
         };
-        var report = ResultTab == 1 ? lastReport : null;
-        var current = session;
         await Track((operation, tracker) =>
         {
             if (report is not null)
@@ -889,27 +982,59 @@ internal sealed class MainViewModel : Observable
         Status = $"Report exported to {file}.";
     }
 
-    private (Endpoint Folder, string Name) ExportTarget(string file)
+    private async Task<(Endpoint Folder, string Name)> ExportTarget(string file, string? profileOriginal = null)
     {
-        var directory = disk.Identify(Path.GetDirectoryName(Path.GetFullPath(file))!);
-        foreach (var source in Profiles.Select(profile => profile.OriginalPath).Append(OriginalPath)
-            .Where(path => !string.IsNullOrWhiteSpace(path)).Distinct(StringComparer.OrdinalIgnoreCase))
+        var path = Path.GetFullPath(file);
+        var sources = ProtectedOriginals(profileOriginal);
+        return await Track((_, _) =>
         {
-            Endpoint identity;
+            var destination = disk.Identify(Path.GetDirectoryName(path)!);
+            RequireOutsideOriginals(destination, "", sources);
+            return (destination, Path.GetFileName(path));
+        });
+    }
+
+    private (Endpoint[] Known, string[] Entered) ProtectedOriginals(string? profileOriginal = null)
+    {
+        var known = new[] { session?.Original, lastReport?.Plan.Original }
+            .OfType<Endpoint>().Where(endpoint => !(lastReport?.Plan.IsArchiveTransfer == true && endpoint == lastReport.Plan.Original))
+            .ToArray();
+        var entered = Profiles.Select(profile => profile.OriginalPath).Append(OriginalPath).Append(profileOriginal)
+            .OfType<string>().Where(path => !string.IsNullOrWhiteSpace(path)).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        return (known, entered);
+    }
+
+    private void RequireOutsideOriginals(Endpoint destination, string relative, (Endpoint[] Known, string[] Entered) sources)
+    {
+        var directory = relative.Length == 0 ? destination.RelativeRoot : RelativePath.Join(destination.RelativeRoot, relative);
+        foreach (var original in sources.Known)
+            RequireSeparate(original);
+        foreach (var source in sources.Entered)
+        {
+            Endpoint original;
             try
             {
-                identity = disk.Identify(source);
+                original = disk.Identify(source);
             }
             catch (Exception failure) when (failure is IOException or ArgumentException or UnauthorizedAccessException)
             {
+                // An inaccessible source may still be an alias on this volume.
+                var drive = Path.GetPathRoot(source);
+                if (string.Equals(drive, Path.GetPathRoot(destination.DisplayPath), StringComparison.OrdinalIgnoreCase))
+                    throw new SafetyException($"Cannot safely separate the destination from original folder {source}. {failure.Message}");
                 continue;
             }
-            if (directory.Volume == identity.Volume && (identity.RelativeRoot.Length == 0 ||
-                identity.RelativeRoot.Equals(directory.RelativeRoot, StringComparison.OrdinalIgnoreCase) ||
-                directory.RelativeRoot.StartsWith(identity.RelativeRoot + "\\", StringComparison.OrdinalIgnoreCase)))
-                throw new SafetyException("Choose an export destination outside original data.");
+            RequireSeparate(original);
         }
-        return (directory, Path.GetFileName(file));
+
+        void RequireSeparate(Endpoint original)
+        {
+            if (StringComparer.OrdinalIgnoreCase.Equals(destination.Volume.Id, original.Volume.Id) &&
+                (original.RelativeRoot.Length == 0 ||
+                 StringComparer.OrdinalIgnoreCase.Equals(original.RelativeRoot, directory) ||
+                 directory.StartsWith(original.RelativeRoot + "\\", StringComparison.OrdinalIgnoreCase)))
+                throw new SafetyException("Choose a destination outside original data.");
+        }
     }
 
     private async Task ViewVersions()
@@ -946,9 +1071,14 @@ internal sealed class MainViewModel : Observable
                 {
                     if (dialogs.Save("Export saved version", Path.GetFileName(relative), "All files (*.*)|*.*") is not { } file)
                         continue;
-                    (target, relative) = ExportTarget(file);
+                    (target, relative) = await ExportTarget(file, profile.OriginalPath);
                 }
-                var plan = await Track((operation, tracker) => versions.PrepareTransfer(backup, choice.Item, target, relative, restore, copy));
+                var sources = ProtectedOriginals(profile.OriginalPath);
+                var plan = await Track((operation, tracker) =>
+                {
+                    RequireOutsideOriginals(target, RelativePath.Parent(relative), sources);
+                    return versions.PrepareTransfer(backup, choice.Item, target, relative, restore, copy);
+                });
                 if (dialogs.ConfirmPlan(plan))
                 {
                     var approval = plan.ApproveArchiveTransfer();
@@ -1044,8 +1174,10 @@ internal sealed class MainViewModel : Observable
     private Task Explorer(bool backup)
     {
         var current = session!;
-        var id = highlighted.FirstOrDefault();
-        var entry = current.Get(current.Contains(id) ? id : 0);
+        var handle = highlighted.Length == 0 ? current.Handle(0) : highlighted[0];
+        if (!current.Contains(handle))
+            throw new StaleDataException("The selected path changed. Select it again.");
+        var entry = current.Get(handle.Id);
         var endpoint = backup ? current.Backup : current.Original;
         var stamp = backup ? entry.Backup : entry.Original;
         if (stamp is null || stamp.Value.Reparse)
@@ -1061,10 +1193,11 @@ internal sealed class MainViewModel : Observable
     {
         if (Busy)
             throw new InvalidOperationException("CopyKeel is already working.");
+        projectionCancel?.Cancel();
         using var cancellation = new CancellationTokenSource();
         cancel = cancellation;
         var operation = new OperationControl(cancellation.Token);
-        var tracker = new ProgressTracker(plan);
+        var tracker = new ProgressTracker(plan, control: operation);
         control = operation;
         progress = tracker;
         Busy = true;
@@ -1076,9 +1209,12 @@ internal sealed class MainViewModel : Observable
             var value = await Task.Run(() =>
             {
                 lock (modelGate)
+                {
+                    using var worker = operation.EnterWorker();
                     return work(operation, tracker);
+                }
             });
-            tracker.Finish(!cancellation.IsCancellationRequested && (value is not RunReport report || !report.Interrupted));
+            tracker.Finish(!cancellation.IsCancellationRequested && (value is not RunReport report || report.Successful));
             return value;
         }
         catch (OperationCanceledException)
@@ -1109,18 +1245,12 @@ internal sealed class MainViewModel : Observable
 
     private Task Pause()
     {
-        if (control is { } operation && progress is { } tracker)
+        if (control is { } operation)
         {
             if (operation.IsPaused)
-            {
                 operation.Resume();
-                tracker.SetPaused(false);
-            }
             else
-            {
                 operation.Pause();
-                tracker.SetPaused(true);
-            }
             Notify(nameof(PauseLabel));
             RefreshProgress();
         }
@@ -1131,7 +1261,6 @@ internal sealed class MainViewModel : Observable
     {
         cancel?.Cancel();
         control?.Resume();
-        progress?.SetPaused(false);
         progress?.Observe(OperationPhase.Cancelling, "");
         Status = "Cancelling at the next safe boundary.";
         CommandManager.InvalidateRequerySuggested();
@@ -1145,20 +1274,22 @@ internal sealed class MainViewModel : Observable
         var snapshot = tracker.Snapshot();
         Indeterminate = snapshot.EstimatedWorkProgress is null && snapshot.Phase != OperationPhase.Finished;
         ProgressValue = (snapshot.EstimatedWorkProgress ?? 0) * 100;
-        var phase = cancel?.IsCancellationRequested == true ? "Cancelling" : Text.Label(snapshot.Phase);
+        var phase = cancel?.IsCancellationRequested == true ? "Cancelling" :
+            snapshot.Phase == OperationPhase.PauseRequested ? "Pause requested" : Text.Label(snapshot.Phase);
         var estimate = snapshot.Phase is OperationPhase.Finished or OperationPhase.Error or OperationPhase.Cancelling ? "" :
             snapshot.Stalled ? $"Waiting for storage or processing · {Text.Time(snapshot.SinceActivity)} since progress" :
-            snapshot.Phase == OperationPhase.Paused ? $"Paused · {Text.Eta(snapshot.Eta)}" :
+            snapshot.Phase == OperationPhase.Paused ? Text.Eta(snapshot.Eta) :
+            snapshot.Phase == OperationPhase.PauseRequested ? "Waiting for workers to reach a safe checkpoint" :
             snapshot.PlannedBytes > 0 || snapshot.Pending > 0 ? Text.Eta(snapshot.Eta) : "ETA unknown";
         ProgressHeading = phase + (estimate.Length == 0 ? "" : $"  ·  {estimate}") +
             (snapshot.Path.Length == 0 ? "" : $"  ·  {snapshot.Path}");
-        var finish = snapshot.Phase != OperationPhase.Paused &&
+        var finish = snapshot.Phase is not (OperationPhase.Paused or OperationPhase.PauseRequested) &&
             snapshot.Eta is { EarliestFinish: { } first, LatestFinish: { } last } ? $" · Finishes about {first:t}–{last:t}" : "";
         ProgressDetails = $"Discovered {snapshot.Discovered:N0} · Compared {snapshot.Compared:N0} · Completed {snapshot.CommittedFiles:N0} files / {snapshot.Directories:N0} folders · " +
             $"Pending {snapshot.Pending:N0} · Failed {snapshot.Failed:N0} · Skipped {snapshot.Skipped:N0}\n" +
-            $"Transferred {Text.Bytes(snapshot.TransferredBytes)} · Planned {Text.Bytes(snapshot.PlannedBytes)} · Committed {Text.Bytes(snapshot.CommittedBytes)} · Verified {Text.Bytes(snapshot.VerifiedBytes)}\n" +
-            $"Current file {Text.Bytes(snapshot.CurrentBytes)} / {Text.Bytes(snapshot.CurrentSize)} · Instant {Text.Rate(snapshot.InstantBytesPerSecond)} · " +
-            $"Smoothed {Text.Rate(snapshot.SmoothedBytesPerSecond)} · Average {Text.Rate(snapshot.AverageBytesPerSecond)}\n" +
+            $"Buffered writes {Text.Bytes(snapshot.TransferredBytes)} · Awaiting flush {Text.Bytes(snapshot.CachePendingBytes)} · Planned {Text.Bytes(snapshot.PlannedBytes)} · Committed {Text.Bytes(snapshot.CommittedBytes)} · Verification read {Text.Bytes(snapshot.VerifiedBytes)}\n" +
+            $"Current file {Text.Bytes(snapshot.CurrentBytes)} / {Text.Bytes(snapshot.CurrentSize)} · Buffered write rate {Text.Rate(snapshot.InstantBytesPerSecond)} · " +
+            $"Smoothed {Text.Rate(snapshot.SmoothedBytesPerSecond)} · Average {Text.Rate(snapshot.AverageBytesPerSecond)} · Verify reads {Text.Rate(snapshot.VerifyBytesPerSecond)}\n" +
             $"{snapshot.FilesPerSecond:N1} files/s · {snapshot.DirectoriesPerSecond:N1} folders/s · Active {Text.Time(snapshot.ActiveElapsed)} · " +
             $"Wall {Text.Time(snapshot.WallElapsed)} · Paused {Text.Time(snapshot.Paused)}{finish}";
     }

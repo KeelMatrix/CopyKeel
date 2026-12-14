@@ -17,6 +17,7 @@ public sealed record ComparisonSummary(long[] Counts, bool Complete)
 }
 
 public readonly record struct SelectionTotals(long Files, long Directories, long Bytes);
+public readonly record struct NodeHandle(int Id, int Generation);
 
 public sealed class ComparisonSession
 {
@@ -38,6 +39,7 @@ public sealed class ComparisonSession
         public ComparisonResult Result;
         public ScanState Scan;
         public byte Flags;
+        public int Generation;
     }
 
     private sealed class NodeStore
@@ -63,6 +65,8 @@ public sealed class ComparisonSession
     private const byte HasSelection = 16;
     private readonly NodeStore nodes = new();
     private readonly Stack<int> free = new();
+    private readonly Dictionary<int, (DirectoryIdentity? Original, DirectoryIdentity? Backup)> directories = [];
+    private int nextGeneration;
 
     public ComparisonSession(Endpoint original, Endpoint backup, ComparisonOptions options)
     {
@@ -101,6 +105,25 @@ public sealed class ComparisonSession
     }
 
     public bool Contains(int id) => (uint)id < (uint)nodes.Count && nodes[id].Name is not null;
+    public NodeHandle Handle(int id) => Contains(id) ? new(id, nodes[id].Generation) : default;
+    public bool Contains(NodeHandle handle) => handle.Generation != 0 && Contains(handle.Id) &&
+        nodes[handle.Id].Generation == handle.Generation;
+    public DirectoryIdentity? GetDirectoryIdentity(int id, bool backup)
+    {
+        var pair = directories.GetValueOrDefault(id);
+        return backup ? pair.Backup : pair.Original;
+    }
+
+    internal (DirectoryIdentity? Original, DirectoryIdentity? Backup) DirectoryIdentities(int id) =>
+        directories.GetValueOrDefault(id);
+
+    internal void SetDirectoryIdentities(int id, DirectoryIdentity? original, DirectoryIdentity? backup)
+    {
+        if (original.HasValue || backup.HasValue)
+            directories[id] = (original, backup);
+        else
+            directories.Remove(id);
+    }
     internal int FirstChild(int id) => nodes[id].First;
     internal int NextSibling(int id) => nodes[id].Next;
 
@@ -152,11 +175,12 @@ public sealed class ComparisonSession
         });
     }
 
-    public ComparisonSummary Summarize()
+    public ComparisonSummary Summarize(CancellationToken cancellationToken = default)
     {
         var counts = new long[Enum.GetValues<ComparisonStatus>().Length];
         foreach (var id in Traverse())
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var n = nodes[id];
             counts[(int)n.Result.Status]++;
             if (n.Scan is ScanState.Unscanned && n.Result.Status != ComparisonStatus.Unscanned)
@@ -204,7 +228,10 @@ public sealed class ComparisonSession
         if (id == 0)
             throw new ArgumentException("A comparison root cannot be excluded.");
         var relative = GetPath(id);
-        var rules = Options.Exclusions.Append(relative).ToArray();
+        if (Exclusions.IsReservedName(RelativePath.Name(relative)))
+            throw new SafetyException("Review the reserved storage name before excluding the entry.");
+        var rule = "/" + relative.Replace('\\', '/');
+        var rules = Options.Exclusions.Append(rule).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
         _ = new Exclusions(rules);
         Options = Options with { Exclusions = rules };
         var next = nodes[id].Next;
@@ -240,7 +267,8 @@ public sealed class ComparisonSession
         (n.Result.Action == ProposedAction.Review && (n.Flags & Approved) != 0);
 
     internal int Upsert(int id, int parent, string name, FileStamp? original, FileStamp? backup,
-        ComparisonResult result, ScanState scan, string? detail = null)
+        ComparisonResult result, ScanState scan, string? detail = null, bool retainDirectory = true,
+        bool replaceIdentity = false)
     {
         byte flags = 0;
         if (original.HasValue)
@@ -253,7 +281,7 @@ public sealed class ComparisonSession
             (original?.IsDirectory == true || backup?.IsDirectory == true) ==
             ((previous.Original.IsDirectory && (previous.Flags & HasOriginal) != 0) ||
              (previous.Backup.IsDirectory && (previous.Flags & HasBackup) != 0));
-        var unchanged = typeMatches && name == previous.Name && flags == (previous.Flags & (HasOriginal | HasBackup)) &&
+        var unchanged = !replaceIdentity && typeMatches && name == previous.Name && flags == (previous.Flags & (HasOriginal | HasBackup)) &&
             original.GetValueOrDefault() == previous.Original && backup.GetValueOrDefault() == previous.Backup &&
             result.Action == previous.Result.Action && result.Verification != VerificationState.Revalidate;
         if (unchanged)
@@ -261,13 +289,13 @@ public sealed class ComparisonSession
         if ((flags & HasSelection) == 0 && result.Action is (ProposedAction.Copy or ProposedAction.Update or ProposedAction.Prepare))
             flags |= Selected;
 
-        var sameDirectory = typeMatches && name == previous.Name &&
+        var sameDirectory = !replaceIdentity && retainDirectory && unchanged &&
+            (original?.IsDirectory == true || backup?.IsDirectory == true) &&
             (flags & (HasOriginal | HasBackup)) == (previous.Flags & (HasOriginal | HasBackup));
         var first = sameDirectory && scan is ScanState.Unscanned &&
             result.Action is not (ProposedAction.Block or ProposedAction.Report) ? previous.First : -1;
         if (id >= 0 && previous.First >= 0 && first < 0)
-            foreach (var child in Children(id).ToArray())
-                Drop(child);
+            ClearChildren(id);
         if (first >= 0 || (sameDirectory && previous.Scan == ScanState.Complete && scan == ScanState.Unscanned &&
             result.Action is not (ProposedAction.Block or ProposedAction.Report)))
             scan = previous.Scan;
@@ -285,9 +313,62 @@ public sealed class ComparisonSession
         {
             Name = name, Detail = detail, Original = original.GetValueOrDefault(), Backup = backup.GetValueOrDefault(),
             Parent = parent, First = first, Next = -1, Depth = parent < 0 ? 0 : nodes[parent].Depth + 1,
-            Result = result, Scan = scan, Flags = flags
+            Result = result, Scan = scan, Flags = flags,
+            Generation = previous.Name is not null && typeMatches && !replaceIdentity
+                ? previous.Generation : checked(++nextGeneration)
         };
+        if (!sameDirectory && (replaceIdentity || !typeMatches || scan is ScanState.Excluded ||
+            result.Action is ProposedAction.Block or ProposedAction.Report))
+            directories.Remove(id);
         return id;
+    }
+
+    internal void UpdateDirectory(int id, FileStamp? original, FileStamp? backup, ComparisonResult result,
+        ScanState scan, string? detail, DirectoryIdentity? originalIdentity, DirectoryIdentity? backupIdentity)
+    {
+        var previous = Get(id);
+        var prior = DirectoryIdentities(id);
+        var replaced = (prior.Original.HasValue && prior.Original != originalIdentity) ||
+            (prior.Backup.HasValue && prior.Backup != backupIdentity);
+        var next = NextSibling(id);
+        Upsert(id, previous.Parent, previous.Name, original, backup, result, scan, detail, replaceIdentity: replaced);
+        At(id).Next = next;
+        SetDirectoryIdentities(id, originalIdentity, backupIdentity);
+    }
+
+    internal void ClearChildren(int id)
+    {
+        var child = nodes[id].First;
+        At(id).First = -1;
+        while (child >= 0)
+        {
+            var next = nodes[child].Next;
+            Drop(child);
+            child = next;
+        }
+    }
+
+    internal void Remove(int id)
+    {
+        var parent = nodes[id].Parent;
+        var next = nodes[id].Next;
+        var first = nodes[parent].First;
+        if (first == id)
+            At(parent).First = next;
+        else
+        {
+            var sibling = first;
+            while (nodes[sibling].Next != id)
+                sibling = nodes[sibling].Next;
+            At(sibling).Next = next;
+        }
+        Drop(id);
+    }
+
+    internal void MarkDirectoryUnscanned(int id)
+    {
+        ClearChildren(id);
+        At(id).Scan = ScanState.Unscanned;
     }
 
     internal void ReplaceChildren(int directory, List<int> children)
@@ -314,6 +395,7 @@ public sealed class ComparisonSession
         n.Scan = ScanState.Failed;
         n.Detail = message;
         n.Flags &= HasOriginal | HasBackup;
+        directories.Remove(id);
     }
 
     internal void RestoreDirectoryStatus(int id)
@@ -351,6 +433,7 @@ public sealed class ComparisonSession
             foreach (var child in Children(id))
                 pending.Push(child);
             At(id) = default;
+            directories.Remove(id);
             free.Push(id);
         }
     }

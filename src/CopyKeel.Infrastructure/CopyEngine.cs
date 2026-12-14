@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Collections.Concurrent;
 using System.Collections.Immutable;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using CopyKeel.Core;
@@ -8,27 +9,42 @@ using Microsoft.Win32.SafeHandles;
 
 namespace CopyKeel.Infrastructure;
 
-public enum RunStatus : byte { Pending, Completed, Failed, Skipped }
+public enum RunStatus : byte { Pending, Completed, Failed, Skipped, IncompleteMetadata, CompletedRecoveryPending, RecoveryRequired }
 public sealed record RunIssue(string Path, OperationPhase Phase, string Message, bool Warning);
 public sealed record RunReport(SyncPlan Plan, ImmutableArray<RunStatus> Results, IReadOnlyList<RunIssue> Issues,
-    long OmittedIssues, bool Interrupted, bool DryRun)
+    long OmittedIssues, long ErrorCount, bool Interrupted, bool DryRun,
+    IReadOnlyDictionary<int, DirectoryIdentity> CreatedDirectories)
 {
     public bool Successful => !Interrupted && Results.All(result => result == RunStatus.Completed) &&
-        Issues.All(issue => issue.Warning);
+        ErrorCount == 0;
+
+    public bool IsRetryable(int index) => Results[index] is RunStatus.Pending or RunStatus.Failed or RunStatus.Skipped;
+
+    public string Outcome => Results.Any(status => status is RunStatus.CompletedRecoveryPending or RunStatus.RecoveryRequired)
+        ? "Recovery required" : Interrupted ? "Interrupted" : Successful ? "Completed" : "Completed with failures or incomplete metadata";
 }
 
-public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recovery)
+internal enum CopyCheckpoint
+{
+    DirectoryCreated, BeforeDirectoryMetadata, Reserved, StagingCreated, Copying, Verified, MetadataApplied,
+    Prepared, PreviousMoved, Renamed, InstalledRecorded, RollbackDeleted, BeforeRecordRemoval
+}
+
+public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recovery, CopyTimings? timings = null)
 {
     private const int IssueLimit = 10_000;
     private const uint WriteAttributes = 0x100;
+    internal Action<CopyCheckpoint, string>? Checkpoint { get; init; }
 
     public RunReport DryRun(SyncPlan plan, OperationControl control, ProgressTracker progress)
     {
+        using var worker = control.EnterWorker();
         var run = new Run(plan, progress, dryRun: true);
         var interrupted = false;
         try
         {
             CheckPlan(plan);
+            recovery.CheckCapacity(plan.Backup);
             for (var index = 0; index < plan.Operations.Length; index++)
             {
                 control.Checkpoint();
@@ -64,16 +80,15 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
             interrupted = true;
             run.Issue("", OperationPhase.Planning, failure.Message);
         }
-        progress.Finish(!interrupted);
-        return run.Report(interrupted);
+        return Finish(run, interrupted);
     }
 
     public RunReport Execute(ApprovedPlan approval, OperationControl control, ProgressTracker progress)
     {
+        using var worker = control.EnterWorker();
         var plan = approval.Consume();
         var run = new Run(plan, progress, dryRun: false);
-        var created = new Dictionary<int, (FileIdentity Identity, HandleInfo? Source)>();
-        var stop = 0;
+        var created = new Dictionary<int, (DirectoryIdentity Identity, HandleInfo? Source)>();
         var interrupted = false;
         try
         {
@@ -96,9 +111,10 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
                         continue;
                     }
                     var start = progress.ActiveSeconds;
-                    created.Add(index, CreateDirectory(plan, operation));
+                    created.Add(index, CreateDirectory(plan, BindParent(operation, created)));
                     progress.Record(OperationPhase.DirectoryCreation, 0, progress.ActiveSeconds - start);
                     run.End(index, RunStatus.Completed);
+                    Checkpoint?.Invoke(CopyCheckpoint.DirectoryCreated, operation.RelativePath);
                 }
                 catch (Exception failure) when (Expected(failure))
                 {
@@ -108,13 +124,14 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
                 }
             }
 
+            using (control.SuspendWorker())
             Parallel.For(0, plan.Operations.Length, new ParallelOptions
             {
                 CancellationToken = control.Token,
                 MaxDegreeOfParallelism = plan.Options.Workers
             }, (index, loop) =>
             {
-                if (Volatile.Read(ref stop) != 0)
+                if (run.Stopped)
                 {
                     loop.Stop();
                     return;
@@ -122,6 +139,7 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
                 var operation = plan.Operations[index];
                 if (operation.Type == OperationType.CreateDirectory)
                     return;
+                using var copyWorker = control.EnterWorker();
                 control.Checkpoint();
                 run.Start(index);
                 if (ParentFailed(operation, run))
@@ -135,15 +153,22 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
                     {
                         try
                         {
-                            CopyOne(plan, operation, index, control, run);
-                            run.End(index, RunStatus.Completed);
+                            var result = CopyOne(plan, BindParent(operation, created), index, control, run);
+                            run.End(index, result.Status, result.Message);
+                            if (result.Status is RunStatus.CompletedRecoveryPending or RunStatus.RecoveryRequired)
+                            {
+                                run.Stop();
+                                loop.Stop();
+                            }
                             break;
                         }
-                        catch (Exception failure) when (attempt < plan.Options.Retries && Transient(failure))
+                        catch (Exception failure) when (!run.Stopped && attempt < plan.Options.Retries && Transient(failure))
                         {
-                            progress.Retrying(index);
-                            if (control.Token.WaitHandle.WaitOne(TimeSpan.FromMilliseconds(150 * (1 << attempt))))
+                            var delay = TimeSpan.FromMilliseconds(150 * (1 << attempt));
+                            progress.Retrying(index, delay);
+                            if (control.Token.WaitHandle.WaitOne(delay))
                                 control.Token.ThrowIfCancellationRequested();
+                            control.Checkpoint();
                         }
                     }
                 }
@@ -157,13 +182,13 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
                     run.End(index, RunStatus.Failed, failure.Message);
                     if (Critical(failure))
                     {
-                        Interlocked.Exchange(ref stop, 1);
+                        run.Stop();
                         loop.Stop();
                     }
                 }
             });
 
-            interrupted = stop != 0;
+            interrupted = run.Stopped;
             if (!interrupted)
                 FinalizeDirectories(plan, created, run, control);
         }
@@ -176,8 +201,19 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
             interrupted = true;
             run.Issue("", OperationPhase.Finalizing, failure.Message);
         }
-        progress.Finish(!interrupted);
-        return run.Report(interrupted);
+        foreach (var (index, directory) in created)
+        {
+            if (directory.Source is not null && run.Results[index] == RunStatus.Completed)
+                run.Results[index] = RunStatus.IncompleteMetadata;
+        }
+        return Finish(run, interrupted, created.ToDictionary(pair => pair.Key, pair => pair.Value.Identity));
+    }
+
+    private static RunReport Finish(Run run, bool interrupted, IReadOnlyDictionary<int, DirectoryIdentity>? created = null)
+    {
+        var result = run.Report(interrupted, created);
+        run.Progress.Finish(result.Successful);
+        return result;
     }
 
     private void CheckPlan(SyncPlan plan)
@@ -187,6 +223,9 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
         if (!plan.IsArchiveTransfer)
             WindowsFileSystem.ValidateRoots(plan.Original, plan.Backup);
         using var source = WindowsFileSystem.Pin(plan.Original);
+        using var destination = WindowsFileSystem.Pin(plan.Backup);
+        if (WindowsNative.IsReadOnlyVolume(destination.Handle))
+            throw new SafetyException("The backup volume is read-only.");
         var details = fileSystem.Details(plan.Backup);
         if (details.AvailableBytes < plan.Summary.Space.Peak)
             throw new IOException($"The backup needs {plan.Summary.Space.Peak:N0} bytes at peak. {details.AvailableBytes:N0} bytes are available.");
@@ -195,39 +234,60 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
     private static bool ParentFailed(PlannedOperation operation, Run run) =>
         operation.ParentOperation >= 0 && run.Results[operation.ParentOperation] != RunStatus.Completed;
 
+    private static PlannedOperation BindParent(PlannedOperation operation,
+        IReadOnlyDictionary<int, (DirectoryIdentity Identity, HandleInfo? Source)> created) =>
+        operation.ParentOperation < 0 ? operation : operation with
+        {
+            BackupParent = created[operation.ParentOperation].Identity
+        };
+
     private static void ValidateReadOnly(SyncPlan plan, PlannedOperation operation)
     {
         CheckFileSize(plan, operation);
         if (operation.Type == OperationType.CreateDirectory && !plan.IsArchiveTransfer)
         {
+            using var originalParent = WindowsFileSystem.Pin(plan.Original, RelativePath.Parent(operation.InputPath));
+            PlannedPaths.Require(originalParent, operation.OriginalParent, operation.RelativePath);
             using var original = WindowsFileSystem.Pin(plan.Original, operation.InputPath);
+            PlannedPaths.Require(original, operation.OriginalDirectory, operation.RelativePath);
             WindowsNative.RequireOrdinary(WindowsNative.Inspect(original.Handle), directory: true);
         }
         else if (operation.Type != OperationType.CreateDirectory)
         {
             using var original = WindowsFileSystem.Pin(plan.Original, RelativePath.Parent(operation.InputPath));
+            PlannedPaths.Require(original, operation.OriginalParent, operation.RelativePath);
             using var handle = OpenSource(original, operation.InputPath);
             WindowsFileSystem.VerifyExpected(operation.RelativePath, operation.Original, WindowsNative.Inspect(handle).Stamp);
         }
         if (operation.ParentOperation >= 0)
             return; // Expected to be absent until the planned parent is created.
         using var dest = WindowsFileSystem.Pin(plan.Backup, RelativePath.Parent(operation.RelativePath));
-        using var current = WindowsNative.OpenChild(dest.Handle, RelativePath.Name(operation.RelativePath),
-            WindowsNative.ReadAttributes, FileShare.Read, exactCase: WindowsFileSystem.CheckCase(dest, RelativePath.Name(operation.RelativePath)));
-        var actual = current is null ? null : (FileStamp?)WindowsNative.Inspect(current).Stamp;
-        WindowsFileSystem.VerifyExpected(operation.RelativePath, operation.ExpectedBackup, actual);
+        PlannedPaths.Require(dest, operation.BackupParent, operation.RelativePath);
+        var name = RelativePath.Name(operation.RelativePath);
+        using var current = operation.Type == OperationType.CreateDirectory
+            ? WindowsNative.OpenChild(dest.Handle, name, WindowsNative.ReadAttributes, FileShare.Read,
+                exactCase: WindowsFileSystem.CheckCase(dest, name))
+            : WindowsFileSystem.OpenFile(dest, name, WindowsNative.GenericRead |
+                (operation.ExpectedBackup.HasValue ? WindowsNative.Delete : 0), FileShare.Read);
+        var actual = current is null ? null : (HandleInfo?)WindowsNative.Inspect(current);
+        WindowsFileSystem.VerifyExpected(operation.RelativePath, operation.ExpectedBackup, actual?.Stamp);
+        ValidateReplacement(plan, dest, name, actual);
     }
 
-    private static (FileIdentity Identity, HandleInfo? Source) CreateDirectory(SyncPlan plan, PlannedOperation operation)
+    private static (DirectoryIdentity Identity, HandleInfo? Source) CreateDirectory(SyncPlan plan, PlannedOperation operation)
     {
         HandleInfo? source = null;
         if (!plan.IsArchiveTransfer)
         {
+            using var sourceParent = WindowsFileSystem.Pin(plan.Original, RelativePath.Parent(operation.InputPath));
+            PlannedPaths.Require(sourceParent, operation.OriginalParent, operation.RelativePath);
             using var sourceDirectory = WindowsFileSystem.Pin(plan.Original, operation.InputPath);
+            PlannedPaths.Require(sourceDirectory, operation.OriginalDirectory, operation.RelativePath);
             source = WindowsNative.Inspect(sourceDirectory.Handle);
             WindowsNative.RequireOrdinary(source.Value, directory: true);
         }
         using var parent = WindowsFileSystem.Pin(plan.Backup, RelativePath.Parent(operation.RelativePath));
+        PlannedPaths.Require(parent, operation.BackupParent, operation.RelativePath);
         var name = RelativePath.Name(operation.RelativePath);
         var exact = WindowsFileSystem.CheckCase(parent, name);
         using var directory = WindowsNative.OpenChild(parent.Handle, name, WindowsFileSystem.DirectoryAccess,
@@ -235,10 +295,10 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
             throw new IOException("Could not create the planned directory.");
         var info = WindowsNative.Inspect(directory);
         WindowsNative.RequireOrdinary(info, directory: true);
-        return (info.Identity, source);
+        return (PlannedPaths.Capture(info), source);
     }
 
-    private static void FinalizeDirectories(SyncPlan plan, Dictionary<int, (FileIdentity Identity, HandleInfo? Source)> created,
+    private void FinalizeDirectories(SyncPlan plan, Dictionary<int, (DirectoryIdentity Identity, HandleInfo? Source)> created,
         Run run, OperationControl control)
     {
         for (var index = plan.Operations.Length - 1; index >= 0; index--)
@@ -246,12 +306,15 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
             if (!created.TryGetValue(index, out var info) || info.Source is not { } source)
                 continue;
             control.Checkpoint();
-            var operation = plan.Operations[index];
+            var operation = BindParent(plan.Operations[index], created);
             run.Progress.Observe(OperationPhase.Finalizing, operation.RelativePath);
             var started = run.Progress.ActiveSeconds;
+            var succeeded = false;
             try
             {
+                Checkpoint?.Invoke(CopyCheckpoint.BeforeDirectoryMetadata, operation.RelativePath);
                 using var parent = WindowsFileSystem.Pin(plan.Backup, RelativePath.Parent(operation.RelativePath));
+                PlannedPaths.Require(parent, operation.BackupParent, operation.RelativePath);
                 var name = RelativePath.Name(operation.RelativePath);
                 using var directory = WindowsNative.OpenChild(parent.Handle, name,
                     WindowsFileSystem.DirectoryAccess | WriteAttributes, FileShare.ReadWrite,
@@ -259,77 +322,118 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
                     throw new DirectoryNotFoundException(operation.RelativePath);
                 var actual = WindowsNative.Inspect(directory);
                 WindowsNative.RequireOrdinary(actual, directory: true);
-                if (actual.Identity != info.Identity)
+                if (PlannedPaths.Capture(actual) != info.Identity)
                     throw new SafetyException("The new backup directory changed before metadata application.");
-                WindowsNative.SetMetadata(directory, source, directory: true);
+                try
+                {
+                    WindowsNative.SetMetadata(directory, source, directory: true);
+                }
+                finally
+                {
+                    created[index] = (PlannedPaths.Capture(WindowsNative.Inspect(directory)), null);
+                }
+                succeeded = true;
                 run.Progress.Record(OperationPhase.Finalizing, 0, run.Progress.ActiveSeconds - started);
             }
             catch (Exception failure) when (Expected(failure))
             {
+                run.Results[index] = RunStatus.IncompleteMetadata;
                 run.Issue(operation.RelativePath, OperationPhase.Metadata, failure.Message);
                 if (Critical(failure))
                     throw;
             }
             finally
             {
-                run.Progress.CompleteDirectoryMetadata();
+                run.Progress.CompleteDirectoryMetadata(succeeded);
             }
         }
     }
 
-    private void CopyOne(SyncPlan plan, PlannedOperation operation, int index, OperationControl control, Run run)
+    private (RunStatus Status, string? Message) CopyOne(SyncPlan plan, PlannedOperation operation, int index,
+        OperationControl control, Run run)
     {
         ActiveMutation? record = null;
+        var installed = false;
         try
         {
-            StageAndInstall(plan, operation, index, control, run, state =>
-            {
-                recovery.Save(state);
-                record = state;
-            });
+            StageAndInstall(plan, operation, index, control, run, Save, state => record = state, () => installed = true);
             if (record is not null)
+            {
+                Checkpoint?.Invoke(CopyCheckpoint.BeforeRecordRemoval, operation.RelativePath);
+                var cleanup = StartTiming();
                 recovery.Forget(record.Id);
+                RecordTiming(CopyStage.RecoveryCleanup, cleanup);
+            }
+            return (RunStatus.Completed, null);
         }
         catch (Exception failure) when (Expected(failure) || failure is OperationCanceledException)
         {
+            if (Critical(failure))
+                run.Stop();
             if (record is not null)
             {
                 try
                 {
-                    recovery.ResolveOne(record);
+                    var cleanup = StartTiming();
+                    var recovered = recovery.ResolveOne(record);
+                    RecordTiming(CopyStage.RecoveryCleanup, cleanup);
+                    if (recovered == RecoveryDisposition.Installed)
+                    {
+                        run.Issue(operation.RelativePath, OperationPhase.Committing,
+                            $"Installation succeeded and cleanup was reconciled. {failure.Message}", warning: true);
+                        return (RunStatus.Completed, null);
+                    }
                 }
                 catch (Exception cleanup) when (Expected(cleanup))
                 {
-                    throw new SafetyException($"{failure.Message} Recovery record {record.Id:N} was retained. {cleanup.Message}");
+                    run.Stop();
+                    return (installed ? RunStatus.CompletedRecoveryPending : RunStatus.RecoveryRequired,
+                        $"{failure.Message} Recovery record {record.Id:N} was retained. {cleanup.Message}");
                 }
             }
+            if (installed)
+                return (RunStatus.CompletedRecoveryPending, failure.Message);
             throw;
+        }
+
+        void Save(ActiveMutation state)
+        {
+            var started = StartTiming();
+            recovery.Save(state);
+            record = state;
+            RecordTiming(CopyStage.RecoveryWrites, started);
         }
     }
 
-    private static void StageAndInstall(SyncPlan plan, PlannedOperation operation, int index, OperationControl control,
-        Run run, Action<ActiveMutation> save)
+    private void StageAndInstall(SyncPlan plan, PlannedOperation operation, int index, OperationControl control,
+        Run run, Action<ActiveMutation> save, Action<ActiveMutation> remember, Action onInstalled)
     {
         var progress = run.Progress;
         var started = SetPhase(OperationPhase.Setup);
         CheckFileSize(plan, operation);
+        var native = StartTiming();
         using var sourceParent = WindowsFileSystem.Pin(plan.Original, RelativePath.Parent(operation.InputPath));
-        using var source = OpenSource(sourceParent, operation.InputPath);
-        var original = WindowsNative.Inspect(source);
-        WindowsFileSystem.VerifyExpected(operation.RelativePath, operation.Original, original.Stamp);
+        var sourceParentInfo = WindowsNative.Inspect(sourceParent.Handle);
+        PlannedPaths.Require(sourceParentInfo, operation.OriginalParent, operation.RelativePath);
+        var expectedOriginalParent = PlannedPaths.Capture(sourceParentInfo);
         var name = RelativePath.Name(operation.RelativePath);
         using var parent = WindowsFileSystem.Pin(plan.Backup, RelativePath.Parent(operation.RelativePath));
-        var parentId = WindowsNative.Inspect(parent.Handle).Identity.Id;
-
+        var parentInfo = WindowsNative.Inspect(parent.Handle);
+        PlannedPaths.Require(parentInfo, operation.BackupParent, operation.RelativePath);
+        var parentIdentity = parentInfo.Identity;
+        var expectedBackupParent = PlannedPaths.Capture(parentInfo);
+        RecordTiming(CopyStage.Validation, native);
+        native = StartTiming();
+        using var source = OpenSource(sourceParent, operation.InputPath);
         using var prior = WindowsFileSystem.OpenFile(parent, name,
             WindowsNative.GenericRead | (operation.ExpectedBackup.HasValue ? WindowsNative.Delete : 0), FileShare.Read);
+        RecordTiming(CopyStage.Handles, native);
+        native = StartTiming();
+        var original = WindowsNative.Inspect(source);
+        WindowsFileSystem.VerifyExpected(operation.RelativePath, operation.Original, original.Stamp);
         var previous = prior is null ? null : (HandleInfo?)WindowsNative.Inspect(prior);
         WindowsFileSystem.VerifyExpected(operation.RelativePath, operation.ExpectedBackup, previous?.Stamp);
-        if (previous is { Links: > 1 })
-            throw new IOException("The backup file has multiple hard links. CopyKeel leaves linked backup files in place.");
-        if (previous.HasValue && !plan.Options.PreserveVersions && plan.Backup.Volume.FileSystem == "NTFS" &&
-            WindowsNative.HasNamedStreams(RelativePath.Join(parent.Canonical.TrimEnd('\\'), name)))
-            throw new IOException("The existing backup has alternate data streams. Enable version preservation to retain those streams before replacement.");
+        ValidateReplacement(plan, parent, name, previous);
         if (original.Links > 1 || (original.Stamp.Attributes &
             (FileAttributes.Encrypted | FileAttributes.Compressed | FileAttributes.SparseFile)) != 0 ||
             (plan.Original.Volume.FileSystem == "NTFS" &&
@@ -337,98 +441,201 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
             run.Issue(operation.RelativePath, OperationPhase.Setup,
                 "The original has filesystem-specific data such as streams, hard links, compression, encryption, or sparseness. CopyKeel copies ordinary file data.",
                 warning: true);
+        RecordTiming(CopyStage.Inspect, native);
+        native = StartTiming();
         CheckSpace(plan.Backup, operation.Size);
+        RecordTiming(CopyStage.Validation, native);
 
-        var record = new ActiveMutation(Guid.NewGuid(), plan.Backup, operation.RelativePath, parentId, null, previous?.Identity, null);
+        var record = new ActiveMutation(Guid.NewGuid(), plan.Backup, operation.RelativePath, parentIdentity,
+            previous is { } priorInfo ? RecoveryFile.Capture(priorInfo) : null);
+        run.RequireSafe();
         save(record);
+        Checkpoint?.Invoke(CopyCheckpoint.Reserved, operation.RelativePath);
+        native = StartTiming();
         using var staging = WindowsFileSystem.OpenFile(parent, record.TempName,
             WindowsNative.GenericRead | WindowsNative.GenericWrite | WindowsNative.Delete, FileShare.Read, WindowsNative.CreateNew)
             ?? throw new IOException("Cannot create a unique staging file.");
-        record = record with { Temporary = WindowsNative.Inspect(staging).Identity };
-        save(record);
-        using var input = new FileStream(source, FileAccess.Read, 1);
-        using var output = new FileStream(staging, FileAccess.ReadWrite, 1);
-        Measure(OperationPhase.Setup, started);
-
-        started = SetPhase(OperationPhase.Copying);
-        using var originalHash = plan.Options.Verification == VerificationMode.Sha256
-            ? IncrementalHash.CreateHash(HashAlgorithmName.SHA256) : null;
-        var copied = Transfer(input, output, originalHash, operation.Size, control, bytes => progress.Transfer(index, bytes),
-            remaining => Revalidate(plan.Backup, operation.RelativePath, parentId, remaining));
-        if (copied != operation.Size || input.Position != operation.Size || output.Position != copied)
-            throw new StaleDataException("The transfer length differs from the approved source length.");
-        Measure(OperationPhase.Copying, started, copied);
-
-        if (plan.Options.Verification != VerificationMode.Basic)
-        {
-            started = SetPhase(OperationPhase.Verifying);
-            if (output.Length != operation.Size)
-                throw new IOException("Staging file length verification failed.");
-            if (originalHash is not null)
-            {
-                using var independent = WindowsFileSystem.OpenFile(parent, record.TempName,
-                    WindowsNative.GenericRead, FileShare.ReadWrite | FileShare.Delete) ??
-                    throw new IOException("The staged file vanished before SHA-256 verification.");
-                using var reread = new FileStream(independent, FileAccess.Read, 1);
-                VerifyPayload(reread, operation.Size, originalHash.GetHashAndReset(), control, bytes => progress.VerifyBytes(index, bytes));
-            }
-            Measure(OperationPhase.Verifying, started, originalHash is not null ? copied : 0);
-        }
-
-        control.Checkpoint();
-        if (!WindowsFileSystem.Stable(original, WindowsNative.Inspect(source)))
-            throw new StaleDataException("The original file changed during transfer.");
-        Revalidate(plan.Backup, operation.RelativePath, parentId, 0);
-        if (prior is not null && !WindowsFileSystem.Stable(previous!.Value, WindowsNative.Inspect(prior)))
-            throw new StaleDataException("The backup file changed during transfer.");
-
-        started = SetPhase(OperationPhase.Metadata);
-        WindowsNative.SetMetadata(staging, original);
-        var prepared = WindowsNative.Inspect(staging);
-        if (prepared.Stamp.Size != operation.Size)
-            throw new IOException("The staged file size changed before installation.");
-        record = record with { Temporary = prepared.Identity };
-        save(record);
-        Measure(OperationPhase.Metadata, started);
-        started = SetPhase(OperationPhase.Flushing);
-        output.Flush(flushToDisk: true);
-        Measure(OperationPhase.Flushing, started);
-
+        record = record with { Stage = MutationStage.Staging, Temporary = RecoveryFile.Capture(WindowsNative.Inspect(staging)) };
+        RecordTiming(CopyStage.Staging, native);
+        var renamed = false;
         WindowsFileSystem.DirectoryLease? versionFolder = null;
         try
         {
-            control.Checkpoint();
-            if (prior is not null)
+            save(record);
+            Checkpoint?.Invoke(CopyCheckpoint.StagingCreated, operation.RelativePath);
+            using var input = new FileStream(source, FileAccess.Read, 1);
+            // Keep the original, write-denying staging handle live through error handling.
+            using var borrowedStage = new SafeFileHandle(staging.DangerousGetHandle(), ownsHandle: false);
+            using var output = new FileStream(borrowedStage, FileAccess.ReadWrite, 1);
+            Measure(OperationPhase.Setup, started);
+
+            started = SetPhase(OperationPhase.Copying);
+            native = StartTiming();
+            using var originalHash = plan.Options.Verification == VerificationMode.Sha256
+                ? IncrementalHash.CreateHash(HashAlgorithmName.SHA256) : null;
+            var copyCheckpoint = Checkpoint;
+            var reportedCopy = false;
+            var copied = Transfer(input, output, originalHash, operation.Size, control, bytes =>
             {
-                started = SetPhase(OperationPhase.PreservingVersion);
-                if (plan.Options.PreserveVersions)
+                progress.Transfer(index, bytes);
+                if (copyCheckpoint is not null && !reportedCopy)
                 {
-                    var version = VersionVault.Prepare(plan.Backup, plan.ProfileId, operation.RelativePath, record.Id);
-                    versionFolder = version.Parent;
-                    record = record with { Version = version.Key };
-                    save(record);
+                    reportedCopy = true;
+                    copyCheckpoint(CopyCheckpoint.Copying, operation.RelativePath);
                 }
-                // After the old name moves, finish the short commit or reconcile before observing cancellation.
-                WindowsNative.Rename(prior, (versionFolder ?? parent).Handle,
-                    versionFolder is null ? record.RollbackName : VersionVault.DataName);
-                Measure(OperationPhase.PreservingVersion, started);
+            }, remaining => Revalidate(remaining));
+            if (copied != operation.Size || input.Position != operation.Size || output.Position != copied)
+                throw new StaleDataException("The transfer length differs from the approved source length.");
+            Measure(OperationPhase.Copying, started, copied);
+            RecordTiming(CopyStage.Transfer, native, copied);
+
+            string? digest = null;
+            if (plan.Options.Verification != VerificationMode.Basic)
+            {
+                started = SetPhase(OperationPhase.Verifying);
+                native = StartTiming();
+                if (output.Length != operation.Size)
+                    throw new IOException("Staging file length verification failed.");
+                if (originalHash is not null)
+                {
+                    using var independent = WindowsFileSystem.OpenFile(parent, record.TempName,
+                        WindowsNative.GenericRead, FileShare.ReadWrite | FileShare.Delete) ??
+                        throw new IOException("The staged file vanished before SHA-256 verification.");
+                    using var reread = new FileStream(independent, FileAccess.Read, 1);
+                    var expectedDigest = originalHash.GetHashAndReset();
+                    VerifyPayload(reread, operation.Size, expectedDigest, control, bytes => progress.VerifyBytes(index, bytes));
+                    digest = Convert.ToHexString(expectedDigest);
+                }
+                Measure(OperationPhase.Verifying, started, originalHash is not null ? copied : 0);
+                RecordTiming(CopyStage.Verification, native, originalHash is not null ? copied : 0);
             }
+            Checkpoint?.Invoke(CopyCheckpoint.Verified, operation.RelativePath);
+
+            control.Checkpoint();
+            if (!WindowsFileSystem.Stable(original, WindowsNative.Inspect(source)))
+                throw new StaleDataException("The original file changed during transfer.");
+
+            started = SetPhase(OperationPhase.Metadata);
+            native = StartTiming();
+            WindowsNative.SetMetadata(staging, original);
+            Checkpoint?.Invoke(CopyCheckpoint.MetadataApplied, operation.RelativePath);
+            RecordTiming(CopyStage.Metadata, native);
+            Measure(OperationPhase.Metadata, started);
+
+            started = SetPhase(OperationPhase.Flushing);
+            native = StartTiming();
+            output.Flush(flushToDisk: true);
+            progress.MarkFlushed(index);
+            RecordTiming(CopyStage.Flush, native);
+            var prepared = WindowsNative.Inspect(staging);
+            if (prepared.Stamp.Size != operation.Size)
+                throw new IOException("The staged file size changed before installation.");
+            Measure(OperationPhase.Flushing, started);
+
+            if (prior is not null && plan.Options.PreserveVersions)
+            {
+                var versionStarted = SetPhase(OperationPhase.PreservingVersion);
+                native = StartTiming();
+                var version = VersionVault.Prepare(plan.Backup, plan.ProfileId, operation.RelativePath, record.Id);
+                versionFolder = version.Parent;
+                record = record with { Version = version.Key };
+                RecordTiming(CopyStage.Version, native);
+                Measure(OperationPhase.PreservingVersion, versionStarted);
+            }
+
             started = SetPhase(OperationPhase.Committing);
-            WindowsFileSystem.CheckCase(parent, name);
-            WindowsNative.Rename(staging, parent.Handle, name);
-            using var committed = WindowsFileSystem.OpenFile(parent, name,
-                WindowsNative.ReadAttributes, FileShare.ReadWrite | FileShare.Delete);
-            var installed = committed is null ? null : (HandleInfo?)WindowsNative.Inspect(committed);
-            if (installed is null || installed.Value.Identity != WindowsNative.Inspect(staging).Identity ||
-                installed.Value.Stamp != prepared.Stamp)
-                throw new SafetyException("The final backup name could not be verified after installation.");
+            record = record with { Stage = MutationStage.Prepared, Temporary = RecoveryFile.Capture(prepared), Sha256 = digest };
+            save(record);
+            Checkpoint?.Invoke(CopyCheckpoint.Prepared, operation.RelativePath);
+            control.Checkpoint();
+
+            // Short namespace change only. Do not observe a pause/cancel between moving the old name and installing the new one.
+            lock (run.CommitGate)
+            {
+                try
+                {
+                    run.RequireSafe();
+                    Revalidate(0);
+                    PlannedPaths.Require(sourceParent, expectedOriginalParent, operation.RelativePath);
+                    if (prior is not null)
+                    {
+                        if (!WindowsFileSystem.Stable(previous!.Value, WindowsNative.Inspect(prior)))
+                            throw new StaleDataException("The backup file changed during transfer.");
+                        native = StartTiming();
+                        WindowsNative.Rename(prior, (versionFolder ?? parent).Handle,
+                            versionFolder is null ? record.RollbackName : VersionVault.DataName);
+                        Checkpoint?.Invoke(CopyCheckpoint.PreviousMoved, operation.RelativePath);
+                        record = record with { Displaced = RecoveryFile.Capture(WindowsNative.Inspect(prior)) };
+                        RecordTiming(CopyStage.Version, native);
+                    }
+                    native = StartTiming();
+                    WindowsFileSystem.CheckCase(parent, name);
+                    WindowsNative.Rename(staging, parent.Handle, name);
+                    renamed = true;
+                    onInstalled();
+                    Checkpoint?.Invoke(CopyCheckpoint.Renamed, operation.RelativePath);
+                    using var committed = WindowsFileSystem.OpenFile(parent, name,
+                        WindowsNative.ReadAttributes, FileShare.ReadWrite | FileShare.Delete);
+                    var installed = committed is null ? null : (HandleInfo?)WindowsNative.Inspect(committed);
+                    if (installed is null || installed.Value.Identity != WindowsNative.Inspect(staging).Identity ||
+                        installed.Value.Stamp != prepared.Stamp || installed.Value.Links != prepared.Links)
+                        throw new SafetyException("The final backup name could not be verified after installation.");
+                    record = record with { Stage = MutationStage.Installed, Installed = RecoveryFile.Capture(installed.Value) };
+                    RecordTiming(CopyStage.Commit, native);
+                }
+                catch (Exception failure) when (Critical(failure))
+                {
+                    run.Stop();
+                    throw;
+                }
+            }
+
+            save(record);
+            Checkpoint?.Invoke(CopyCheckpoint.InstalledRecorded, operation.RelativePath);
             if (prior is not null && versionFolder is null)
+            {
+                native = StartTiming();
+                if (record.Displaced?.Matches(WindowsNative.Inspect(prior)) != true ||
+                    WindowsNative.HasNamedStreams(WindowsNative.CanonicalPath(prior)))
+                    throw new SafetyException("The previous backup changed after it was displaced. Recovery retained it.");
                 WindowsNative.DeleteOwned(prior);
+                Checkpoint?.Invoke(CopyCheckpoint.RollbackDeleted, operation.RelativePath);
+                RecordTiming(CopyStage.RecoveryCleanup, native);
+            }
             Measure(OperationPhase.Committing, started);
+        }
+        catch (Exception failure) when (Expected(failure) || failure is OperationCanceledException)
+        {
+            if (Critical(failure) || renamed)
+                run.Stop();
+            if (!renamed)
+            {
+                try
+                {
+                    // In-process cleanup owns the original handle continuously. Across a crash, arbitrary
+                    // edits since the last durable staging snapshot are instead left for inspection.
+                    remember(record with { Temporary = RecoveryFile.Capture(WindowsNative.Inspect(staging)) });
+                }
+                catch (Exception inspection) when (Expected(inspection))
+                {
+                    // The last durable record remains available on reconnect or restart.
+                }
+            }
+            throw;
         }
         finally
         {
             versionFolder?.Dispose();
+        }
+
+        void Revalidate(long remaining)
+        {
+            var validation = StartTiming();
+            run.RequireSafe();
+            // Parent leases deny replacement and volume GUID queries do not follow reused drive letters.
+            PlannedPaths.Require(parent, expectedBackupParent, operation.RelativePath);
+            CheckSpace(plan.Backup, remaining);
+            RecordTiming(CopyStage.Validation, validation);
         }
 
         double SetPhase(OperationPhase stage)
@@ -440,6 +647,11 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
         void Measure(OperationPhase stage, double from, long bytes = 0) =>
             progress.Record(stage, operation.Size, progress.ActiveSeconds - from, bytes);
     }
+
+    private long StartTiming() => timings is null ? 0 : Stopwatch.GetTimestamp();
+
+    private void RecordTiming(CopyStage stage, long started, long bytes = 0) =>
+        timings?.Record(stage, Stopwatch.GetElapsedTime(started).TotalSeconds, bytes);
 
     private static long Transfer(Stream input, Stream output, IncrementalHash? hash, long expected, OperationControl control,
         Action<int> progress, Action<long> validate)
@@ -487,18 +699,24 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
             throw new IOException("Staging SHA-256 verification failed.");
     }
 
-    private static void Revalidate(Endpoint backup, string path, ulong parentId, long remaining)
+    private static void ValidateReplacement(SyncPlan plan, WindowsFileSystem.DirectoryLease parent, string name,
+        HandleInfo? previous)
     {
-        using var current = WindowsFileSystem.Pin(backup, RelativePath.Parent(path));
-        if (WindowsNative.Inspect(current.Handle).Identity.Id != parentId)
-            throw new SafetyException("The backup directory changed during copying.");
-        CheckSpace(backup, remaining);
+        if (previous is not { } info)
+            return;
+        if (plan.Backup.Volume.FileSystem != "NTFS")
+            throw new IOException($"CopyKeel leaves existing files on {plan.Backup.Volume.FileSystem} intact because replacement recovery requires stable file identities across renames.");
+        if (info.Links != 1)
+            throw new IOException("The backup file has multiple or unknown hard links. CopyKeel leaves linked backup files in place.");
+        if (!plan.Options.PreserveVersions &&
+            WindowsNative.HasNamedStreams(RelativePath.Join(parent.Canonical.TrimEnd('\\'), name)))
+            throw new IOException("The existing backup has alternate data streams. Enable version preservation to retain those streams before replacement.");
     }
 
     private static void CheckSpace(Endpoint backup, long bytes)
     {
-        var space = WindowsNative.Space(backup.Volume.Id + "\\");
-        if (space.Free < checked(bytes + (4L << 20)))
+        var space = WindowsNative.FreeBytes(backup.Volume.Id + "\\");
+        if (space < checked(bytes + (4L << 20)))
             throw new IOException($"Insufficient free space on {backup.DisplayPath} for this transfer.");
     }
 
@@ -518,8 +736,20 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
     {
         private readonly ConcurrentQueue<RunIssue> issues = new();
         private long count;
+        private long errors;
+        private int stopped;
         public ProgressTracker Progress { get; } = progress;
         public RunStatus[] Results { get; } = new RunStatus[plan.Operations.Length];
+        public System.Threading.Lock CommitGate { get; } = new();
+        public bool Stopped => Volatile.Read(ref stopped) != 0;
+
+        public void Stop() => Interlocked.Exchange(ref stopped, 1);
+
+        public void RequireSafe()
+        {
+            if (Stopped)
+                throw new SafetyException("A safety-critical issue blocked further backup changes. Review the run report.");
+        }
 
         public void Start(int index)
         {
@@ -539,7 +769,8 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
                 Progress.Complete(index, status switch
                 {
                     RunStatus.Completed => OperationOutcome.Completed,
-                    RunStatus.Failed => OperationOutcome.Failed,
+                    RunStatus.CompletedRecoveryPending => OperationOutcome.CommittedWithIssues,
+                    RunStatus.Failed or RunStatus.RecoveryRequired => OperationOutcome.Failed,
                     _ => OperationOutcome.Skipped
                 });
             if (message is not null)
@@ -548,11 +779,15 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
 
         public void Issue(string path, OperationPhase phase, string message, bool warning = false)
         {
+            if (!warning)
+                Interlocked.Increment(ref errors);
             if (Interlocked.Increment(ref count) <= IssueLimit)
                 issues.Enqueue(new(path, phase, message, warning));
         }
 
-        public RunReport Report(bool interrupted) => new(plan, ImmutableCollectionsMarshal.AsImmutableArray(Results),
-            issues.ToArray(), Math.Max(0, count - IssueLimit), interrupted, dryRun);
+        public RunReport Report(bool interrupted, IReadOnlyDictionary<int, DirectoryIdentity>? created) =>
+            new(plan, ImmutableCollectionsMarshal.AsImmutableArray(Results), issues.ToArray(),
+                Math.Max(0, count - IssueLimit), errors, interrupted, dryRun,
+                created ?? ImmutableDictionary<int, DirectoryIdentity>.Empty);
     }
 }

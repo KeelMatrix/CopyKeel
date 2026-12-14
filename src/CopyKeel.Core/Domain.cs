@@ -91,13 +91,37 @@ public readonly record struct FileStamp(long Size, long LastWriteTicks, FileAttr
 }
 
 public readonly record struct DiskEntry(string Name, FileStamp Stamp);
-public sealed record DirectoryListing(List<DiskEntry> Entries, bool CaseSensitive);
+public readonly record struct DirectoryIdentity(ulong FileId, long CreationTime);
+public sealed record DirectoryListing(List<DiskEntry> Entries, bool CaseSensitive, DirectoryIdentity? Identity = null);
+public readonly record struct PathObservation(FileStamp Stamp, DirectoryIdentity? Directory = null);
 
 public interface IScanFileSystem
 {
     DirectoryListing List(Endpoint root, string relative, CancellationToken cancellationToken);
+    DirectoryListing List(Endpoint root, string relative, OperationControl control, Action<int> discovered)
+    {
+        control.Checkpoint();
+        var listing = List(root, relative, control.Token);
+        discovered(listing.Entries.Count);
+        return listing;
+    }
+
+    PathObservation? Probe(Endpoint root, string relative, OperationControl control)
+    {
+        var entries = List(root, RelativePath.Parent(relative), control.Token);
+        var name = RelativePath.Name(relative);
+        var matches = entries.Entries.Where(item => StringComparer.OrdinalIgnoreCase.Equals(item.Name, name)).Take(2).ToArray();
+        if (matches.Length > 1 || (entries.CaseSensitive && matches.Length == 1 && matches[0].Name != name))
+            throw new SafetyException($"The directory contains a colliding name: {relative}");
+        return matches.Length == 0 ? null : new(matches[0].Stamp);
+    }
+
+    bool IsManagedArtifact(Endpoint root, string relative, FileStamp stamp) => false;
     FileStamp ReadStamp(Endpoint root, string relative);
+    FileStamp ReadStamp(Endpoint root, string relative, DirectoryIdentity? parent) => ReadStamp(root, relative);
     byte[] Hash(Endpoint root, string relative, FileStamp expected, OperationControl control, Action<int>? bytes = null);
+    byte[] Hash(Endpoint root, string relative, FileStamp expected, DirectoryIdentity? parent, OperationControl control,
+        Action<int>? bytes = null) => Hash(root, relative, expected, control, bytes);
 }
 
 public sealed class StaleDataException(string message) : IOException(message);
@@ -154,35 +178,135 @@ public static class RelativePath
 public sealed class OperationControl(CancellationToken cancellationToken)
 {
     private readonly System.Threading.Lock sync = new();
-    private volatile TaskCompletionSource? paused;
+    private readonly Dictionary<int, int> workers = [];
+    private readonly HashSet<int> waitingWorkers = [];
+    private TaskCompletionSource? pause;
+    private volatile PauseState state;
 
     [JsonIgnore]
     public CancellationToken Token { get; } = cancellationToken;
-    public bool IsPaused => paused is not null;
+    public bool IsPaused => state != PauseState.Running;
+    internal event Action<PauseState>? PauseChanged;
+
+    public WorkerScope EnterWorker()
+    {
+        var thread = Environment.CurrentManagedThreadId;
+        lock (sync)
+        {
+            workers[thread] = workers.GetValueOrDefault(thread) + 1;
+            UpdatePauseState();
+        }
+        return new(this, thread, 0);
+    }
+
+    // The calling thread performs no work while a parallel group owns the operation.
+    public WorkerScope SuspendWorker()
+    {
+        var thread = Environment.CurrentManagedThreadId;
+        lock (sync)
+        {
+            if (!workers.Remove(thread, out var count))
+                return default;
+            UpdatePauseState();
+            return new(this, thread, count);
+        }
+    }
+
+    public readonly struct WorkerScope : IDisposable
+    {
+        private readonly OperationControl? control;
+        private readonly int thread;
+        private readonly int suspended;
+
+        internal WorkerScope(OperationControl control, int thread, int suspended) =>
+            (this.control, this.thread, this.suspended) = (control, thread, suspended);
+
+        public void Dispose() => control?.LeaveWorker(thread, suspended);
+    }
 
     public void Pause()
     {
         lock (sync)
-            paused ??= new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        {
+            pause ??= new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            UpdatePauseState();
+        }
     }
 
     public void Resume()
     {
         lock (sync)
         {
-            var previous = paused;
-            paused = null;
+            var previous = pause;
+            pause = null;
+            waitingWorkers.Clear();
+            UpdatePauseState();
             previous?.TrySetResult();
         }
     }
 
     public void Checkpoint()
     {
-        Token.ThrowIfCancellationRequested();
-        var waiting = paused;
-        waiting?.Task.Wait(Token);
+        var thread = Environment.CurrentManagedThreadId;
+        while (true)
+        {
+            Token.ThrowIfCancellationRequested();
+            if (state == PauseState.Running)
+                return;
+            TaskCompletionSource? requested;
+            lock (sync)
+            {
+                requested = pause;
+                if (requested is null)
+                    return;
+                if (workers.ContainsKey(thread))
+                    waitingWorkers.Add(thread);
+                UpdatePauseState();
+            }
+            try
+            {
+                requested.Task.Wait(Token);
+            }
+            finally
+            {
+                lock (sync)
+                {
+                    if (ReferenceEquals(requested, pause))
+                    {
+                        waitingWorkers.Remove(thread);
+                        UpdatePauseState();
+                    }
+                }
+            }
+        }
+    }
+
+    private void LeaveWorker(int thread, int suspended)
+    {
+        lock (sync)
+        {
+            if (suspended != 0)
+                workers[thread] = workers.GetValueOrDefault(thread) + suspended;
+            else if (workers[thread] == 1)
+                workers.Remove(thread);
+            else
+                workers[thread]--;
+            UpdatePauseState();
+        }
+    }
+
+    private void UpdatePauseState()
+    {
+        var next = pause is null ? PauseState.Running :
+            workers.Count != 0 && waitingWorkers.Count == workers.Count ? PauseState.Paused : PauseState.Requested;
+        if (state == next)
+            return;
+        state = next;
+        PauseChanged?.Invoke(next);
     }
 }
+
+internal enum PauseState { Running, Requested, Paused }
 
 public readonly record struct ComparisonResult(ComparisonStatus Status, ProposedAction Action, VerificationState Verification = VerificationState.None)
 {

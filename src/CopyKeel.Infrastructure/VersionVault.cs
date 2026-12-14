@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using CopyKeel.Core;
+using Microsoft.Win32.SafeHandles;
 
 namespace CopyKeel.Infrastructure;
 
@@ -9,7 +10,9 @@ internal sealed record VersionKey(Guid Profile, string Digest, string Stamp, boo
 public sealed record SavedVersion(string RelativePath, DateTimeOffset SavedUtc, long Bytes)
 {
     internal VersionKey Key { get; init; } = null!;
-    internal FileIdentity Identity { get; init; }
+    internal RecoveryFile Data { get; init; }
+    internal RecoveryFile Metadata { get; init; }
+    internal DirectoryIdentity Folder { get; init; }
 }
 
 public sealed record VersionInventory(IReadOnlyList<SavedVersion> Versions, IReadOnlyList<string> Warnings);
@@ -95,13 +98,18 @@ public sealed class VersionVault
                             using var data = WindowsFileSystem.OpenFile(folder, DataName, WindowsNative.GenericRead, FileShare.Read);
                             if (data is null)
                                 continue;
-                            var meta = Read<Metadata>(folder, MetadataName);
+                            using var metaFile = WindowsFileSystem.OpenFile(folder, MetadataName, WindowsNative.GenericRead, FileShare.Read) ??
+                                throw new SafetyException("The saved version metadata is missing.");
+                            var meta = Read<Metadata>(metaFile);
                             Validate(key, meta.RelativePath);
                             if (meta.Schema != 1)
                                 throw new SafetyException("Unknown version metadata schema.");
                             var info = WindowsNative.Inspect(data);
                             versions.Add(new SavedVersion(meta.RelativePath, meta.SavedUtc, info.Stamp.Size)
-                                { Key = key, Identity = info.Identity });
+                            {
+                                Key = key, Data = RecoveryFile.Capture(info), Folder = PlannedPaths.Capture(folder),
+                                Metadata = RecoveryFile.Capture(WindowsNative.Inspect(metaFile))
+                            });
                         }
                         catch (Exception failure) when (failure is IOException or UnauthorizedAccessException or JsonException or ArgumentException)
                         {
@@ -127,15 +135,16 @@ public sealed class VersionVault
     {
         Validate(version.Key, version.RelativePath);
         using var folder = PinExisting(backup, version.Key);
+        PlannedPaths.Require(folder, version.Folder, version.RelativePath);
         using var file = WindowsFileSystem.OpenFile(folder, DataName,
             WindowsNative.GenericRead | WindowsNative.Delete, FileShare.Read);
-        if (file is null || WindowsNative.Inspect(file).Identity != version.Identity)
-            throw new StaleDataException("The saved version has changed. Refresh the version browser.");
-        WindowsNative.DeleteOwned(file);
         using var metadata = WindowsFileSystem.OpenFile(folder, MetadataName,
             WindowsNative.GenericRead | WindowsNative.Delete, FileShare.Read);
-        if (metadata is not null)
-            WindowsNative.DeleteOwned(metadata);
+        if (file is null || metadata is null || !version.Data.Matches(WindowsNative.Inspect(file)) ||
+            !version.Metadata.Matches(WindowsNative.Inspect(metadata)))
+            throw new StaleDataException("The saved version or its metadata has changed. Refresh the version browser.");
+        WindowsNative.DeleteOwned(file);
+        WindowsNative.DeleteOwned(metadata);
     }
 
     public SyncPlan PrepareTransfer(Endpoint backup, SavedVersion version, Endpoint target, string relativeTarget,
@@ -146,14 +155,16 @@ public sealed class VersionVault
         if (restore && (target.Volume != backup.Volume || target.RootId != backup.RootId ||
             !string.Equals(relativeTarget, version.RelativePath, StringComparison.Ordinal)))
             throw new SafetyException("A version can only be restored to its relative path in the approved backup.");
-        if (relativeTarget.Split('\\').Any(Exclusions.IsOwned))
+        if (relativeTarget.Split('\\').Any(Exclusions.IsReservedName))
             throw new SafetyException("Version transfers cannot target CopyKeel-managed storage.");
         using var folder = PinExisting(backup, version.Key);
+        PlannedPaths.Require(folder, version.Folder, version.RelativePath);
         using var file = WindowsFileSystem.OpenFile(folder, DataName, WindowsNative.GenericRead, FileShare.Read);
-        if (file is null)
-            throw new StaleDataException("The selected version is no longer present.");
+        using var metadata = WindowsFileSystem.OpenFile(folder, MetadataName, WindowsNative.GenericRead, FileShare.Read);
+        if (file is null || metadata is null || !version.Metadata.Matches(WindowsNative.Inspect(metadata)))
+            throw new StaleDataException("The selected version or its metadata is missing or changed.");
         var stamp = WindowsNative.Inspect(file);
-        if (stamp.Identity != version.Identity)
+        if (!version.Data.Matches(stamp))
             throw new StaleDataException("The selected version changed. Refresh the version browser.");
         var canonical = folder.Canonical;
         var input = new Endpoint(canonical, canonical, backup.Volume, canonical[(backup.Volume.Id.Length + 1)..],
@@ -162,11 +173,13 @@ public sealed class VersionVault
         var missing = new List<string>();
         var parent = RelativePath.Parent(relativeTarget);
         FileStamp? expected = null;
+        DirectoryIdentity existingTargetParent;
         while (true)
         {
             try
             {
                 using var directory = WindowsFileSystem.Pin(target, parent);
+                existingTargetParent = PlannedPaths.Capture(directory);
                 if (missing.Count == 0)
                 {
                     using var existing = WindowsFileSystem.OpenFile(directory, RelativePath.Name(relativeTarget),
@@ -187,7 +200,8 @@ public sealed class VersionVault
         missing.Reverse();
         var allocation = new WindowsFileSystem().Details(target).AllocationUnit;
         return PlanBuilder.ArchiveTransfer(input, target, version.Key.Profile, DataName, relativeTarget,
-            stamp.Stamp, expected, missing, options with { PreserveVersions = restore && expected.HasValue }, allocation);
+            stamp.Stamp, expected, missing, options with { PreserveVersions = restore && expected.HasValue }, allocation,
+            existingTargetParent);
     }
 
     internal static WindowsFileSystem.DirectoryLease PinExisting(Endpoint backup, VersionKey key)
@@ -228,9 +242,11 @@ public sealed class VersionVault
                 handle = WindowsNative.OpenChild(lease.Handle, Managed, WindowsFileSystem.DirectoryAccess, FileShare.ReadWrite,
                     WindowsNative.CreateNew, directory: true);
             lease.Push(handle ?? throw new DirectoryNotFoundException("No managed version directory."));
-            WindowsNative.RequireOrdinary(WindowsNative.Inspect(lease.Handle), directory: true);
+            var folder = WindowsNative.Inspect(lease.Handle);
+            WindowsNative.RequireOrdinary(folder, directory: true);
+            var expected = new MarkerDocument(2, "CopyKeel", backup.Volume, PlannedPaths.Capture(folder));
             if (made)
-                Write(lease, Marker, new MarkerDocument(1, "CopyKeel"));
+                Write(lease, Marker, expected);
             MarkerDocument description;
             try
             {
@@ -240,8 +256,8 @@ public sealed class VersionVault
             {
                 throw new SafetyException("The existing .CopyKeel directory has no valid ownership marker.");
             }
-            if (description != new MarkerDocument(1, "CopyKeel"))
-                throw new SafetyException("The existing .CopyKeel directory belongs to another application or schema.");
+            if (description != expected)
+                throw new SafetyException("The existing .CopyKeel ownership marker cannot authenticate this directory.");
             WindowsFileSystem.Walk(lease, Versions, create);
             return lease;
         }
@@ -252,13 +268,44 @@ public sealed class VersionVault
         }
     }
 
-    private sealed record MarkerDocument(int Schema, string Owner);
+    internal static bool IsOwnedDirectory(WindowsFileSystem.DirectoryLease parent, string name,
+        DirectoryIdentity expected, VolumeKey volume)
+    {
+        try
+        {
+            using var directory = WindowsNative.OpenChild(parent.Handle, name, WindowsFileSystem.DirectoryAccess,
+                FileShare.ReadWrite, directory: true, exactCase: WindowsFileSystem.CheckCase(parent, name));
+            if (directory is null)
+                return false;
+            var info = WindowsNative.Inspect(directory);
+            if (info.Stamp.Reparse || PlannedPaths.Capture(info) != expected)
+                return false;
+            using var marker = WindowsNative.OpenChild(directory, Marker, WindowsNative.GenericRead, FileShare.Read,
+                directory: false);
+            if (marker is null)
+                return false;
+            WindowsNative.RequireOrdinary(WindowsNative.Inspect(marker), directory: false);
+            return Read<MarkerDocument>(marker) == new MarkerDocument(2, "CopyKeel", volume, expected);
+        }
+        catch (Exception failure) when (failure is IOException or UnauthorizedAccessException or JsonException)
+        {
+            return false;
+        }
+    }
+
+    private sealed record MarkerDocument(int Schema, string Owner, VolumeKey Volume, DirectoryIdentity Folder);
 
     private static T Read<T>(WindowsFileSystem.DirectoryLease directory, string name)
     {
         using var file = WindowsFileSystem.OpenFile(directory, name, WindowsNative.GenericRead, FileShare.Read)
             ?? throw new FileNotFoundException($"Missing version metadata: {name}");
-        using var stream = new FileStream(file, FileAccess.Read, 4096);
+        return Read<T>(file);
+    }
+
+    private static T Read<T>(SafeFileHandle file)
+    {
+        using var borrowed = new SafeFileHandle(file.DangerousGetHandle(), ownsHandle: false);
+        using var stream = new FileStream(borrowed, FileAccess.Read, 4096);
         if (stream.Length > 262_144)
             throw new SafetyException("The version metadata exceeds the size limit.");
         return JsonSerializer.Deserialize<T>(stream, LocalState.Json) ?? throw new JsonException("Missing version metadata.");

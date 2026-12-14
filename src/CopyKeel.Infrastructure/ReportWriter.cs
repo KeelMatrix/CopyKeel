@@ -11,6 +11,7 @@ public static class ReportWriter
 {
     public static void Comparison(Endpoint folder, string name, ReportFormat format, ComparisonSession session, CancellationToken token)
     {
+        PlannedPaths.RequireExportOutside(folder, session.Original);
         WriteNew(folder, name, output => WriteRows(output, format,
             ["Path", "Status", "Scan", "Action", "Verification", "Original bytes", "Backup bytes", "Original UTC", "Backup UTC", "Detail"],
             session.Traverse().Select(id =>
@@ -27,6 +28,8 @@ public static class ReportWriter
 
     public static void Run(Endpoint folder, string name, ReportFormat format, RunReport report, CancellationToken token)
     {
+        if (!report.Plan.IsArchiveTransfer)
+            PlannedPaths.RequireExportOutside(folder, report.Plan.Original);
         var issueMap = report.Issues.ToLookup(issue => issue.Path, StringComparer.Ordinal);
         WriteNew(folder, name, output => WriteRows(output, format, ["Path", "Action", "Result", "Bytes", "Detail"],
             report.Plan.Operations.Select((operation, index) => new string?[]
@@ -34,19 +37,20 @@ public static class ReportWriter
                 operation.RelativePath, operation.Type.ToString(), report.Results[index].ToString(),
                 Number(operation.Size), string.Join(" | ", issueMap[operation.RelativePath].Select(issue => issue.Message))
             }).Concat(issueMap[""].Select(issue => new string?[] { "", "", "Run issue", "", issue.Message })),
-            $"{(report.DryRun ? "Dry run" : "Backup run")} · {(report.Interrupted ? "Interrupted" : "Finished")}" +
+            $"{(report.DryRun ? "Dry run" : "Backup run")} · {report.Outcome} · {report.ErrorCount:N0} errors" +
             (report.OmittedIssues > 0 ? $" · {report.OmittedIssues:N0} additional messages omitted" : ""), token));
     }
 
     public static void Profile(Endpoint folder, string name, Profile profile)
     {
         profile.Validate();
+        PlannedPaths.RequireExportOutside(folder, new WindowsFileSystem().Identify(profile.OriginalPath));
         WriteNew(folder, name, output => JsonSerializer.Serialize(output, new { Schema = 1, Profile = profile }, LocalState.Json));
     }
 
     internal static void WriteNew(Endpoint folder, string name, Action<Stream> write)
     {
-        if (!RelativePath.IsSafeName(name) || Exclusions.IsOwned(name))
+        if (!RelativePath.IsSafeName(name) || Exclusions.IsReservedName(name))
             throw new SafetyException("Choose a regular report filename.");
         using var destination = WindowsFileSystem.Pin(folder);
         var temporary = $".copykeel-tmp-{Guid.NewGuid():N}";

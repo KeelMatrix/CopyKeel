@@ -135,6 +135,18 @@ internal static unsafe class WindowsNative
         return (checked((long)free), checked((int)(sectors * bytes)));
     }
 
+    public static long FreeBytes(string volumePath) =>
+        GetDiskFreeSpaceExW(volumePath, out var free, out _, out _)
+            ? checked((long)free)
+            : throw Failure("Cannot query volume free space");
+
+    public static bool IsReadOnlyVolume(SafeFileHandle handle)
+    {
+        if (!GetVolumeInformationByHandleW(handle, null, 0, out _, out _, out var flags, null, 0))
+            throw Failure("Cannot query volume write capabilities");
+        return (flags & 0x80000) != 0;
+    }
+
     public static bool CaseSensitive(SafeFileHandle directory)
     {
         if (GetFileInformationByHandleEx(directory, CaseSensitiveInfo, out uint flags, sizeof(uint)))
@@ -281,8 +293,8 @@ internal static unsafe class WindowsNative
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
     private static extern uint GetFinalPathNameByHandleW(SafeFileHandle handle, StringBuilder path, uint length, uint flags);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
-    private static extern bool GetVolumeInformationByHandleW(SafeFileHandle handle, StringBuilder label, uint length,
-        out uint serial, out uint maxComponent, out uint flags, StringBuilder system, uint systemLength);
+    private static extern bool GetVolumeInformationByHandleW(SafeFileHandle handle, StringBuilder? label, uint length,
+        out uint serial, out uint maxComponent, out uint flags, StringBuilder? system, uint systemLength);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
     private static extern bool GetDiskFreeSpaceExW(string path, out ulong available, out ulong total, out ulong free);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]

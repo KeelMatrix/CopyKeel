@@ -4,7 +4,9 @@ namespace CopyKeel.Core;
 
 public readonly record struct PlannedOperation(
     OperationType Type, string RelativePath, FileStamp Original, FileStamp? ExpectedBackup,
-    bool ConflictApproved, int ParentOperation, bool Implicit, string? ArchiveSource = null)
+    bool ConflictApproved, int ParentOperation, bool Implicit, string? ArchiveSource = null,
+    DirectoryIdentity? OriginalParent = null, DirectoryIdentity? BackupParent = null,
+    DirectoryIdentity? OriginalDirectory = null)
 {
     public long Size => Type == OperationType.CreateDirectory ? 0 : Original.Size;
     public string InputPath => ArchiveSource ?? RelativePath;
@@ -93,15 +95,20 @@ public static class PlanBuilder
             var relative = session.GetPath(id);
             RelativePath.Validate(relative);
             var dependency = dependencies.TryGetValue(entry.Parent, out var parent) ? parent : -1;
+            var sourceParent = session.GetDirectoryIdentity(entry.Parent, backup: false);
+            var backupParent = session.GetDirectoryIdentity(entry.Parent, backup: true);
             if (entry.IsDirectory)
             {
                 dependencies.Add(id, operations.Count);
-                operations.Add(new(OperationType.CreateDirectory, relative, original, null, false, dependency, !entry.Selected));
+                operations.Add(new(OperationType.CreateDirectory, relative, original, null, false, dependency, !entry.Selected,
+                    OriginalParent: sourceParent, BackupParent: backupParent,
+                    OriginalDirectory: session.GetDirectoryIdentity(id, backup: false)));
                 continue;
             }
 
             operations.Add(new(entry.Backup is null ? OperationType.CopyFile : OperationType.UpdateFile,
-                relative, original, entry.Backup, entry.Approved, dependency, false));
+                relative, original, entry.Backup, entry.Approved, dependency, false,
+                OriginalParent: sourceParent, BackupParent: backupParent));
         }
 
         var partial = session.Get(0).Scan != ScanState.Complete;
@@ -111,7 +118,8 @@ public static class PlanBuilder
     }
 
     internal static SyncPlan ArchiveTransfer(Endpoint source, Endpoint destination, Guid profileId, string sourceName,
-        string target, FileStamp sourceStamp, FileStamp? expected, IEnumerable<string> parents, CopyOptions options, int allocationUnit)
+        string target, FileStamp sourceStamp, FileStamp? expected, IEnumerable<string> parents, CopyOptions options, int allocationUnit,
+        DirectoryIdentity? existingTargetParent = null)
     {
         if (profileId == Guid.Empty || !RelativePath.IsSafeName(sourceName) || sourceStamp.IsDirectory ||
             sourceStamp.Reparse || expected is { IsDirectory: true } or { Reparse: true })
@@ -125,16 +133,19 @@ public static class PlanBuilder
             if (!target.StartsWith(parent + "\\", StringComparison.Ordinal))
                 throw new SafetyException("Archive transfer directory escapes the planned parents.");
             operations.Add(new(OperationType.CreateDirectory, parent, new(0, 0, FileAttributes.Directory), null,
-                false, operations.Count - 1, true));
+                false, operations.Count - 1, true,
+                BackupParent: operations.Count == 0 ? existingTargetParent : null));
         }
         operations.Add(new(expected.HasValue ? OperationType.UpdateFile : OperationType.CopyFile, target, sourceStamp,
-            expected, expected.HasValue, operations.Count - 1, false, sourceName));
+            expected, expected.HasValue, operations.Count - 1, false, sourceName,
+            BackupParent: operations.Count == 0 ? existingTargetParent : null));
         var list = operations.ToImmutable();
         return new(Guid.Empty, 0, profileId, source, destination, options, list,
             Summarize(destination, options, list, partial: false, allocationUnit), archiveTransfer: true);
     }
 
-    public static SyncPlan Retry(SyncPlan plan, IReadOnlySet<int> retryIndices, int allocationUnit)
+    public static SyncPlan Retry(SyncPlan plan, IReadOnlySet<int> retryIndices, int allocationUnit,
+        IReadOnlyDictionary<int, DirectoryIdentity>? createdDirectories = null)
     {
         var operations = ImmutableArray.CreateBuilder<PlannedOperation>();
         var indices = new Dictionary<int, int>();
@@ -144,8 +155,15 @@ public static class PlanBuilder
                 continue;
             var operation = plan.Operations[index];
             var parent = indices.TryGetValue(operation.ParentOperation, out var previous) ? previous : -1;
+            var backupParent = operation.BackupParent;
+            if (operation.ParentOperation >= 0 && parent < 0)
+            {
+                if (createdDirectories is null || !createdDirectories.TryGetValue(operation.ParentOperation, out var created))
+                    throw new StaleDataException("A retry cannot establish the identity of a required backup directory. Compare again.");
+                backupParent = created;
+            }
             indices[index] = operations.Count;
-            operations.Add(operation with { ParentOperation = parent });
+            operations.Add(operation with { ParentOperation = parent, BackupParent = backupParent });
         }
         var list = operations.ToImmutable();
         return new(plan.SessionIdentity, plan.Revision, plan.ProfileId, plan.Original, plan.Backup, plan.Options, list,
@@ -200,6 +218,8 @@ public static class PlanBuilder
             warnings.Add("New backup files inherit destination security. CopyKeel does not transfer original ACLs or ownership.");
         if (fatLimit)
             warnings.Add("FAT32 cannot store a file larger than 4 GiB minus one byte. Those operations will fail safely.");
+        if (backup.Volume.FileSystem is "FAT32" or "exFAT" && operations.Any(operation => operation.Type == OperationType.UpdateFile))
+            warnings.Add("This backup filesystem allows new files only. Existing files will be kept because replacement recovery is unverified.");
         var directorySpace = checked(directories * allocationUnit);
         peak = checked(peak + directorySpace + largest.UnorderedItems.Sum(item => item.Element));
         var margin = operations.IsEmpty ? 0 : Math.Max(16L << 20, peak / 100);

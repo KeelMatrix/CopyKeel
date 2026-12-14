@@ -6,7 +6,7 @@ using Microsoft.Win32.SafeHandles;
 
 namespace CopyKeel.Infrastructure;
 
-public sealed class WindowsFileSystem : IScanFileSystem
+public sealed class WindowsFileSystem(RecoveryStore? recovery = null) : IScanFileSystem
 {
     internal const int BufferSize = 1 << 20;
     internal const uint DirectoryAccess = WindowsNative.ReadData | WindowsNative.ReadAttributes;
@@ -23,7 +23,7 @@ public sealed class WindowsFileSystem : IScanFileSystem
             throw new SafetyException("Choose a local internal or removable drive path.");
         var relative = absolute[drive.Length..];
         RelativePath.Validate(relative, allowEmpty: true);
-        if (relative.Split('\\').Any(Exclusions.IsOwned))
+        if (relative.Split('\\').Any(Exclusions.IsReservedName))
             throw new SafetyException("A backup or original root cannot be inside CopyKeel-managed storage.");
 
         using var directory = OpenVolume(drive, expected: null);
@@ -37,7 +37,7 @@ public sealed class WindowsFileSystem : IScanFileSystem
             throw new SafetyException("The selected root is outside the directly mounted volume.");
         var normalizedRelative = canonical[volumePath.Length..];
         RelativePath.Validate(normalizedRelative, allowEmpty: true);
-        if (normalizedRelative.Split('\\').Any(Exclusions.IsOwned))
+        if (normalizedRelative.Split('\\').Any(Exclusions.IsReservedName))
             throw new SafetyException("A backup or original root cannot be inside CopyKeel-managed storage.");
         return new(absolute, canonical, volume, normalizedRelative, WindowsNative.Inspect(directory.Handle).Identity.Id);
     }
@@ -91,24 +91,81 @@ public sealed class WindowsFileSystem : IScanFileSystem
         return new(volume.Key, volume.Label, space.Free, space.Cluster);
     }
 
-    public DirectoryListing List(Endpoint root, string relative, CancellationToken cancellationToken)
+    public DirectoryListing List(Endpoint root, string relative, CancellationToken cancellationToken) =>
+        List(root, relative, new OperationControl(cancellationToken), _ => { });
+
+    public DirectoryListing List(Endpoint root, string relative, OperationControl control, Action<int> discovered)
     {
         using var directory = Pin(root, relative);
         var started = WindowsNative.Inspect(directory.Handle);
         var caseSensitive = WindowsNative.CaseSensitive(directory.Handle);
         var entries = new List<DiskEntry>();
         var enumeration = Enumerate(directory.Canonical);
-        var seen = 0;
+        var batch = 0;
+        control.Checkpoint();
         foreach (var item in enumeration)
         {
-            if ((++seen & 255) == 0)
-                cancellationToken.ThrowIfCancellationRequested();
             entries.Add(item);
+            if (++batch == 512)
+            {
+                discovered(batch);
+                batch = 0;
+                control.Checkpoint();
+            }
         }
+        if (batch != 0)
+            discovered(batch);
+        control.Checkpoint();
         var ended = WindowsNative.Inspect(directory.Handle);
         if (started.Identity != ended.Identity || started.Stamp.LastWriteTicks != ended.Stamp.LastWriteTicks)
             throw new StaleDataException("The directory changed while it was being enumerated. Compare it again.");
-        return new(entries, caseSensitive);
+        return new(entries, caseSensitive, IdentityOf(started));
+    }
+
+    public PathObservation? Probe(Endpoint root, string relative, OperationControl control)
+    {
+        control.Checkpoint();
+        try
+        {
+            using var parent = Pin(root, RelativePath.Parent(relative));
+            var name = RelativePath.Name(relative);
+            using var child = WindowsNative.OpenChild(parent.Handle, name, WindowsNative.ReadAttributes, FileShare.ReadWrite,
+                exactCase: CheckCase(parent, name));
+            if (child is null)
+                return null;
+            var info = WindowsNative.Inspect(child);
+            return new(info.Stamp, info.Stamp.IsDirectory && !info.Stamp.Reparse ? IdentityOf(info) : null);
+        }
+        catch (DirectoryNotFoundException)
+        {
+            return null;
+        }
+    }
+
+    private static DirectoryIdentity IdentityOf(HandleInfo info) => new(info.Identity.Id, info.Identity.Created);
+
+    public bool IsManagedArtifact(Endpoint root, string relative, FileStamp stamp)
+    {
+        var name = RelativePath.Name(relative);
+        var versionStore = stamp.IsDirectory && name.Equals(".CopyKeel", StringComparison.OrdinalIgnoreCase);
+        if (stamp.Reparse || (!versionStore && (stamp.IsDirectory || recovery is null)))
+            return false;
+        try
+        {
+            using var parent = Pin(root, RelativePath.Parent(relative));
+            using var child = WindowsNative.OpenChild(parent.Handle, name, WindowsNative.ReadAttributes,
+                FileShare.ReadWrite, directory: stamp.IsDirectory, exactCase: CheckCase(parent, name));
+            if (child is null)
+                return false;
+            var current = WindowsNative.Inspect(child);
+            return !current.Stamp.Reparse && (versionStore
+                ? VersionVault.IsOwnedDirectory(parent, name, IdentityOf(current), root.Volume)
+                : recovery!.IsOwnedArtifact(root, relative, IdentityOf(WindowsNative.Inspect(parent.Handle)), current));
+        }
+        catch (Exception failure) when (failure is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            return false;
+        }
     }
 
     internal static FileSystemEnumerable<DiskEntry> Enumerate(string canonical) => new(canonical,
@@ -116,18 +173,26 @@ public sealed class WindowsFileSystem : IScanFileSystem
             new FileStamp(entry.IsDirectory ? 0 : entry.Length, entry.LastWriteTimeUtc.UtcTicks, entry.Attributes)),
         new EnumerationOptions { AttributesToSkip = 0, IgnoreInaccessible = false, BufferSize = 65_536 });
 
-    public FileStamp ReadStamp(Endpoint root, string relative)
+    public FileStamp ReadStamp(Endpoint root, string relative) => ReadStamp(root, relative, null);
+
+    public FileStamp ReadStamp(Endpoint root, string relative, DirectoryIdentity? expectedParent)
     {
         using var parent = Pin(root, RelativePath.Parent(relative));
+        RequireScannedParent(parent, expectedParent);
         using var handle = OpenFile(parent, RelativePath.Name(relative), WindowsNative.GenericRead, FileShare.Read)
             ?? throw new FileNotFoundException("The file is no longer present.", relative);
         return WindowsNative.Inspect(handle).Stamp;
     }
 
-    public byte[] Hash(Endpoint root, string relative, FileStamp expected, OperationControl control, Action<int>? bytes = null)
+    public byte[] Hash(Endpoint root, string relative, FileStamp expected, OperationControl control, Action<int>? bytes = null) =>
+        Hash(root, relative, expected, null, control, bytes);
+
+    public byte[] Hash(Endpoint root, string relative, FileStamp expected, DirectoryIdentity? expectedParent,
+        OperationControl control, Action<int>? bytes = null)
     {
         control.Checkpoint();
         using var parent = Pin(root, RelativePath.Parent(relative));
+        RequireScannedParent(parent, expectedParent);
         using var file = OpenFile(parent, RelativePath.Name(relative), WindowsNative.GenericRead, FileShare.Read)
             ?? throw new FileNotFoundException("The file is no longer present.", relative);
         var before = WindowsNative.Inspect(file);
@@ -137,6 +202,12 @@ public sealed class WindowsFileSystem : IScanFileSystem
         if (length != expected.Size || !Stable(before, WindowsNative.Inspect(file)))
             throw new StaleDataException($"The file changed during verification: {relative}");
         return digest;
+    }
+
+    private static void RequireScannedParent(DirectoryLease parent, DirectoryIdentity? expected)
+    {
+        if (expected is { } identity && IdentityOf(WindowsNative.Inspect(parent.Handle)) != identity)
+            throw new StaleDataException("The containing directory changed since comparison. Compare the folder again.");
     }
 
     internal static byte[] HashStream(Stream stream, OperationControl control, Action<int>? bytes, out long length)

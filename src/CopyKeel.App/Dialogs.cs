@@ -86,7 +86,7 @@ internal sealed class Dialogs(Window owner)
     public string[]? Exclusions(string[] initial)
     {
         var (window, body, buttons) = Layout("Exclusions", 560, 470);
-        var rules = Field(body, "One relative path, name, extension glob, or glob pattern per line", string.Join('\n', initial));
+        var rules = Field(body, "One rule per line. Start an exact root-relative path with /", string.Join('\n', initial));
         rules.AcceptsReturn = true;
         rules.Height = 180;
         rules.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;

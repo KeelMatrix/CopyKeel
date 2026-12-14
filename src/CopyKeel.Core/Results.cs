@@ -25,15 +25,45 @@ public sealed record ResultQuery(string Search, ComparisonStatus? Status, bool F
             }
             if (Sort == ResultField.Path)
             {
-                var ordered = results.Select(id => (Id: id, Path: session.GetPath(id)));
-                return (Descending ? ordered.OrderByDescending(item => item.Path, StringComparer.OrdinalIgnoreCase) :
-                    ordered.OrderBy(item => item.Path, StringComparer.OrdinalIgnoreCase)).Select(item => item.Id).ToArray();
+                var keyed = new List<(int Id, string Path)>(results.Count);
+                foreach (var id in results)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    keyed.Add((id, session.GetPath(id)));
+                }
+                SortWork.Sort(keyed, (left, right) =>
+                {
+                    var order = StringComparer.OrdinalIgnoreCase.Compare(left.Path, right.Path);
+                    return order == 0 ? left.Id.CompareTo(right.Id) : Descending ? -Math.Sign(order) : order;
+                }, cancellationToken.ThrowIfCancellationRequested);
+                return keyed.Select(item => item.Id).ToArray();
             }
-            results.Sort((left, right) => Compare(session, left, right));
+            SortWork.Sort(results, (left, right) => Compare(session, left, right), cancellationToken.ThrowIfCancellationRequested);
             return results.ToArray();
         }
 
         var visible = new List<int>();
+        if (Sort == ResultField.Name && !Descending)
+        {
+            var continuations = new Stack<int>();
+            var current = session.FirstChild(0);
+            while (current >= 0)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                visible.Add(current);
+                var next = session.NextSibling(current);
+                var child = expanded.Contains(current) ? session.FirstChild(current) : -1;
+                if (child >= 0)
+                {
+                    if (next >= 0)
+                        continuations.Push(next);
+                    current = child;
+                }
+                else
+                    current = next >= 0 ? next : continuations.TryPop(out var sibling) ? sibling : -1;
+            }
+            return visible.ToArray();
+        }
         var pending = new Stack<int>();
         AddChildren(0);
         while (pending.TryPop(out var id))
@@ -47,10 +77,14 @@ public sealed record ResultQuery(string Search, ComparisonStatus? Status, bool F
 
         void AddChildren(int parent)
         {
-            var children = session.Children(parent).ToArray();
-            if (children.Length > 1 && (Sort != ResultField.Name || Descending))
-                Array.Sort(children, (left, right) => Compare(session, left, right));
-            for (var index = children.Length - 1; index >= 0; index--)
+            var children = new List<int>();
+            foreach (var child in session.Children(parent))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                children.Add(child);
+            }
+            SortWork.Sort(children, (left, right) => Compare(session, left, right), cancellationToken.ThrowIfCancellationRequested);
+            for (var index = children.Count - 1; index >= 0; index--)
                 pending.Push(children[index]);
         }
     }
@@ -99,6 +133,7 @@ public sealed class FileAdvisories(IScanFileSystem fileSystem)
             control.Checkpoint();
             var item = session.Get(id);
             if (item.Scan != ScanState.Complete || item.IsDirectory ||
+                item.Result.Status == ComparisonStatus.Excluded ||
                 item.Result.Action is ProposedAction.Block or ProposedAction.Report)
                 continue;
             if ((duplicates || item.Result.Status == ComparisonStatus.New) && item.Original is { } original)
@@ -148,7 +183,8 @@ public sealed class FileAdvisories(IScanFileSystem fileSystem)
                         {
                             var root = candidate.Backup ? session.Backup : session.Original;
                             var stamp = (candidate.Backup ? item.Backup : item.Original)!.Value;
-                            var hash = fileSystem.Hash(root, path, stamp, control, progress.AddVerified);
+                            var parentIdentity = session.GetDirectoryIdentity(item.Parent, candidate.Backup);
+                            var hash = fileSystem.Hash(root, path, stamp, parentIdentity, control, progress.AddVerified);
                             var key = Convert.ToHexString(hash);
                             if (!byDigest.TryGetValue(key, out var group))
                                 byDigest.Add(key, group = new Group());

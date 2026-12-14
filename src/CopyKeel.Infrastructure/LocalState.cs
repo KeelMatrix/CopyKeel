@@ -99,8 +99,9 @@ public sealed class LocalState
 
     public static void Export(string path, Profile profile)
     {
-        profile.Validate();
-        WriteAtomic(path, new ProfileFile(Schema, profile), overwrite: false);
+        var file = Path.GetFullPath(path);
+        var folder = new WindowsFileSystem().Identify(Path.GetDirectoryName(file)!);
+        ReportWriter.Profile(folder, Path.GetFileName(file), profile);
     }
 
     public void Log(string message)
@@ -134,10 +135,12 @@ public sealed class LocalState
     {
         var directory = Path.GetDirectoryName(Path.GetFullPath(path))!;
         var temporary = Path.Combine(directory, $".copykeel-tmp-{Guid.NewGuid():N}");
+        var created = false;
         try
         {
             using (var output = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
+                created = true;
                 JsonSerializer.Serialize(output, value, Json);
                 if (output.Length > SmallDocumentLimit)
                     throw new ArgumentException("The configuration exceeds its size limit.");
@@ -147,7 +150,7 @@ public sealed class LocalState
         }
         finally
         {
-            if (File.Exists(temporary))
+            if (created && File.Exists(temporary))
                 File.Delete(temporary);
         }
     }

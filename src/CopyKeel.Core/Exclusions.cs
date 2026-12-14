@@ -6,6 +6,7 @@ namespace CopyKeel.Core;
 public sealed class Exclusions
 {
     private readonly Regex[] patterns;
+    private readonly HashSet<string> exact = new(StringComparer.OrdinalIgnoreCase);
 
     public Exclusions(IEnumerable<string> rules)
     {
@@ -13,17 +14,23 @@ public sealed class Exclusions
             .Distinct(StringComparer.OrdinalIgnoreCase).Take(513).ToArray();
         if (distinct.Length > 512)
             throw new ArgumentException("Use at most 512 distinct exclusion rules.");
-        patterns = distinct.Select(Compile).ToArray();
+        foreach (var rule in distinct.Where(rule => rule.StartsWith('/')))
+        {
+            var relative = rule[1..].Replace('/', '\\');
+            RelativePath.Validate(relative);
+            exact.Add(relative);
+        }
+        patterns = distinct.Where(rule => !rule.StartsWith('/')).Select(Compile).ToArray();
     }
 
-    public static bool IsOwned(string name) =>
+    public static bool IsReservedName(string name) =>
         name.Equals(".CopyKeel", StringComparison.OrdinalIgnoreCase) ||
         name.StartsWith(".copykeel-tmp-", StringComparison.OrdinalIgnoreCase) ||
         name.StartsWith(".copykeel-rollback-", StringComparison.OrdinalIgnoreCase);
 
     public bool Matches(string relative, FileAttributes attributes)
     {
-        if (IsOwned(RelativePath.Name(relative)))
+        if (exact.Contains(relative.Replace('/', '\\')))
             return true;
         if (patterns.Length == 0)
             return false;
@@ -34,9 +41,7 @@ public sealed class Exclusions
 
     internal bool Matches(string parent, string name, FileAttributes attributes)
     {
-        if (IsOwned(name))
-            return true;
-        return patterns.Length > 0 && Matches(RelativePath.Join(parent, name), attributes);
+        return (exact.Count > 0 || patterns.Length > 0) && Matches(RelativePath.Join(parent, name), attributes);
     }
 
     private static Regex Compile(string input)

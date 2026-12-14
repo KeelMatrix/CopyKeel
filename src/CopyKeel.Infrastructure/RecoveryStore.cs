@@ -1,12 +1,26 @@
+using System.Security.Cryptography;
 using System.Text.Json;
 using CopyKeel.Core;
 using Microsoft.Win32.SafeHandles;
 
 namespace CopyKeel.Infrastructure;
 
+internal enum MutationStage { Reserved, Staging, Prepared, Installed }
+internal enum RecoveryDisposition { Aborted, Installed }
+
+internal readonly record struct RecoveryFile(FileIdentity Identity, FileStamp Stamp, long Changed, uint Links)
+{
+    public static RecoveryFile Capture(HandleInfo info) => new(info.Identity, info.Stamp, info.Changed, info.Links);
+
+    public bool Matches(HandleInfo info, bool allowRename = false) =>
+        Identity == info.Identity && Stamp == info.Stamp && Links == info.Links &&
+        (allowRename || Changed == info.Changed);
+}
+
 internal sealed record ActiveMutation(
-    Guid Id, Endpoint Backup, string RelativePath, ulong ParentId, FileIdentity? Temporary,
-    FileIdentity? Prior, VersionKey? Version)
+    Guid Id, Endpoint Backup, string RelativePath, FileIdentity Parent, RecoveryFile? Prior,
+    MutationStage Stage = MutationStage.Reserved, RecoveryFile? Temporary = null, VersionKey? Version = null,
+    string? Sha256 = null, RecoveryFile? Installed = null, RecoveryFile? Displaced = null)
 {
     public string TempName => $".copykeel-tmp-{Id:N}";
     public string RollbackName => $".copykeel-rollback-{Id:N}";
@@ -77,6 +91,7 @@ public sealed class RecoveryStore
         }
 
         static bool Covers(string ancestor, string path) => ancestor.Length == 0 ||
+            string.Equals(ancestor, path, StringComparison.OrdinalIgnoreCase) ||
             path.StartsWith(ancestor + "\\", StringComparison.OrdinalIgnoreCase);
     }
 
@@ -92,6 +107,35 @@ public sealed class RecoveryStore
             File.Delete(PathFor(id));
     }
 
+    internal bool IsOwnedArtifact(Endpoint root, string relative, DirectoryIdentity parent, HandleInfo info)
+    {
+        const string staging = ".copykeel-tmp-";
+        const string rollback = ".copykeel-rollback-";
+        var name = RelativePath.Name(relative);
+        var temporary = name.StartsWith(staging, StringComparison.OrdinalIgnoreCase);
+        if (!temporary && !name.StartsWith(rollback, StringComparison.OrdinalIgnoreCase))
+            return false;
+        var prefix = temporary ? staging : rollback;
+        if (!Guid.TryParseExact(name.AsSpan(prefix.Length), "N", out var id))
+            return false;
+
+        try
+        {
+            var record = LocalState.ReadJson<ActiveMutation>(PathFor(id));
+            Validate(record);
+            var expectedName = temporary ? record.TempName : record.RollbackName;
+            var expectedFile = temporary ? record.Temporary : record.Displaced;
+            return record.Id == id && record.Backup.Volume == root.Volume && record.Backup.RootId == root.RootId &&
+                record.Parent == new FileIdentity(parent.FileId, parent.CreationTime) &&
+                string.Equals(relative, RelativePath.Join(RelativePath.Parent(record.RelativePath), expectedName),
+                    StringComparison.OrdinalIgnoreCase) && expectedFile?.Matches(info) == true;
+        }
+        catch (Exception failure) when (failure is IOException or UnauthorizedAccessException or JsonException or ArgumentException)
+        {
+            return false;
+        }
+    }
+
     public RecoveryResult Reconcile(CancellationToken cancellationToken = default)
     {
         using var exclusive = Lock();
@@ -105,7 +149,7 @@ public sealed class RecoveryStore
                 var record = LocalState.ReadJson<ActiveMutation>(path);
                 if (!string.Equals(PathFor(record.Id), path, StringComparison.OrdinalIgnoreCase))
                     throw new SafetyException("The active recovery record name is invalid.");
-                ResolveOne(record);
+                ResolveOne(record, cancellationToken);
                 resolved++;
             }
             catch (Exception failure) when (failure is IOException or UnauthorizedAccessException or ArgumentException or JsonException)
@@ -116,57 +160,101 @@ public sealed class RecoveryStore
         return new(resolved, warnings);
     }
 
-    internal void ResolveOne(ActiveMutation record)
+    internal RecoveryDisposition ResolveOne(ActiveMutation record, CancellationToken cancellationToken = default)
     {
         Validate(record);
         var relativeParent = RelativePath.Parent(record.RelativePath);
         var name = RelativePath.Name(record.RelativePath);
         using var parent = WindowsFileSystem.Pin(record.Backup, relativeParent);
-        if (WindowsNative.Inspect(parent.Handle).Identity.Id != record.ParentId)
+        if (WindowsNative.Inspect(parent.Handle).Identity != record.Parent)
             throw new SafetyException($"Recovery needs the original backup directory for {record.RelativePath}.");
 
         using var final = WindowsFileSystem.OpenFile(parent, name, WindowsNative.GenericRead, FileShare.Read);
-        using var temp = OpenArtifact(parent, record.TempName, record.Temporary);
+        using var temp = OpenArtifact(parent, record.TempName, record.Temporary, allowRename: false);
         using var versionParent = record.Version is null ? null : VersionVault.PinExisting(record.Backup, record.Version);
         using var previous = record.Version is null
-            ? OpenArtifact(parent, record.RollbackName, record.Prior)
-            : OpenArtifact(versionParent!, VersionVault.DataName, record.Prior);
+            ? OpenArtifact(parent, record.RollbackName, record.Displaced ?? record.Prior, record.Displaced is null)
+            : OpenArtifact(versionParent!, VersionVault.DataName, record.Displaced ?? record.Prior, record.Displaced is null);
 
-        var finalIdentity = final is null ? null : (FileIdentity?)WindowsNative.Inspect(final).Identity;
+        var disposition = RecoveryDisposition.Aborted;
+        var finalInfo = final is null ? null : (HandleInfo?)WindowsNative.Inspect(final);
         if (previous is not null)
         {
-            if (finalIdentity is null)
+            if (finalInfo is null)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 WindowsNative.Rename(previous, parent.Handle, name);
-            }
-            else if (finalIdentity == record.Temporary)
-            {
-                if (record.Version is null)
-                    WindowsNative.DeleteOwned(previous);
             }
             else
             {
-                throw new SafetyException($"Recovery retained the previous backup and staging files for {record.RelativePath}. The destination now contains another file.");
+                RequireInstalled(final!, finalInfo.Value, record, cancellationToken);
+                if (temp is not null)
+                    throw new SafetyException($"Recovery retained an unexpected staging file for {record.RelativePath}.");
+                if (record.Version is null)
+                {
+                    // A valid-looking identity and file length cannot prove payload integrity after an interruption.
+                    // Only strong evidence for both copies authorizes destructive rollback cleanup.
+                    if (record.Sha256 is null || record.Displaced is null)
+                        throw new SafetyException($"Recovery retained the previous backup for {record.RelativePath}. The record cannot establish the safety of deleting it.");
+                    if (WindowsNative.HasNamedStreams(WindowsNative.CanonicalPath(previous)))
+                        throw new SafetyException($"Recovery retained previous backup streams for {record.RelativePath}.");
+                    cancellationToken.ThrowIfCancellationRequested();
+                    WindowsNative.DeleteOwned(previous);
+                    previous.Dispose();
+                }
+                disposition = RecoveryDisposition.Installed;
             }
         }
-        else if (record.Prior.HasValue && finalIdentity != record.Prior && finalIdentity != record.Temporary)
+        else if (finalInfo is { } info && record.Prior?.Matches(info, allowRename: true) != true)
+        {
+            if (record.Prior.HasValue && (record.Stage != MutationStage.Installed || record.Version is not null))
+                throw new SafetyException($"Recovery could not identify the previous backup for {record.RelativePath}.");
+            RequireInstalled(final!, info, record, cancellationToken);
+            disposition = RecoveryDisposition.Installed;
+        }
+        else if (record.Prior.HasValue && finalInfo is null)
         {
             throw new SafetyException($"Recovery could not identify the previous backup for {record.RelativePath}.");
         }
+        if (disposition == RecoveryDisposition.Installed && temp is not null)
+            throw new SafetyException($"Recovery retained an unexpected staging file for {record.RelativePath}.");
         if (temp is not null)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
             WindowsNative.DeleteOwned(temp);
+            temp.Dispose();
+        }
         Forget(record.Id);
+        return disposition;
     }
 
-    private static SafeFileHandle? OpenArtifact(WindowsFileSystem.DirectoryLease directory, string name, FileIdentity? expected)
+    private static void RequireInstalled(SafeFileHandle final, HandleInfo info, ActiveMutation record, CancellationToken token)
+    {
+        if (record.Stage < MutationStage.Prepared ||
+            !(record.Installed?.Matches(info) ??
+              (record.Sha256 is not null && record.Temporary?.Matches(info, allowRename: true) == true)))
+            throw new SafetyException($"Recovery retained backup data for {record.RelativePath}. The installed file is changed, unidentified, or lacks verification evidence.");
+        if (record.Sha256 is { } hex)
+        {
+            using var borrowed = new SafeFileHandle(final.DangerousGetHandle(), ownsHandle: false);
+            using var input = new FileStream(borrowed, FileAccess.Read, 1);
+            var digest = WindowsFileSystem.HashStream(input, new OperationControl(token), null, out var length);
+            if (length != info.Stamp.Size || !CryptographicOperations.FixedTimeEquals(digest, Convert.FromHexString(hex)) ||
+                !RecoveryFile.Capture(info).Matches(WindowsNative.Inspect(final)))
+                throw new SafetyException($"Recovery retained backup data for {record.RelativePath}. The installed file failed its recorded SHA-256 verification.");
+        }
+    }
+
+    private static SafeFileHandle? OpenArtifact(WindowsFileSystem.DirectoryLease directory, string name,
+        RecoveryFile? expected, bool allowRename)
     {
         var handle = WindowsFileSystem.OpenFile(directory, name, WindowsNative.GenericRead | WindowsNative.Delete, FileShare.Read);
         if (handle is null)
             return null;
         try
         {
-            if (!expected.HasValue || WindowsNative.Inspect(handle).Identity != expected)
-                throw new SafetyException($"Recovery retained an unidentified artifact: {name}");
+            if (expected?.Matches(WindowsNative.Inspect(handle), allowRename) != true)
+                throw new SafetyException($"Recovery retained a changed or unidentified artifact: {name}");
             return handle;
         }
         catch
@@ -178,14 +266,19 @@ public sealed class RecoveryStore
 
     private static void Validate(ActiveMutation record)
     {
-        if (record.Id == Guid.Empty || record.Backup is null || record.Backup.Volume?.Id is null ||
+        if (record.Id == Guid.Empty || record.Parent.Id == 0 || record.Backup is null || record.Backup.Volume?.Id is null ||
             !record.Backup.Volume.Id.StartsWith(@"\\?\VOLUME{", StringComparison.OrdinalIgnoreCase) ||
             !record.Backup.Volume.Id.EndsWith('}') ||
             !Guid.TryParse(record.Backup.Volume.Id[10..], out _))
             throw new SafetyException("The recovery record has an invalid volume or operation ID.");
         RelativePath.Validate(record.RelativePath);
-        if (record.RelativePath.Split('\\').Any(Exclusions.IsOwned))
+        if (record.RelativePath.Split('\\').Any(Exclusions.IsReservedName))
             throw new SafetyException("An approved recovery target cannot be a CopyKeel artifact.");
+        if (!Enum.IsDefined(record.Stage) ||
+            (record.Stage >= MutationStage.Staging && record.Temporary is null) ||
+            (record.Stage == MutationStage.Installed && record.Installed is null) ||
+            (record.Sha256 is { } hex && (hex.Length != 64 || !hex.All(char.IsAsciiHexDigit))))
+            throw new SafetyException("The recovery record has invalid stage or verification evidence.");
         if (record.Version is { } version)
             VersionVault.Validate(version, record.RelativePath);
     }

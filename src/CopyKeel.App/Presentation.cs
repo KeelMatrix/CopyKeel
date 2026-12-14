@@ -58,18 +58,25 @@ internal sealed record DepthChoice(string Label, int? Depth, bool Custom = false
 internal sealed class ResultRow
 {
     private readonly bool? selected;
-    private readonly Action<int, bool> change;
-    public ResultRow(ComparisonEntry item, string path, bool expanded, bool flat, Action<int, bool> change)
+    private readonly Action<bool> change;
+    public ResultRow(ComparisonEntry item, string path, Guid session, NodeHandle handle, long revision,
+        bool expanded, bool flat, Action<bool> change)
     {
         Entry = item;
         RelativePath = path;
         this.change = change;
+        Session = session;
+        Handle = handle;
+        Revision = revision;
         Expanded = expanded;
         Indent = new Thickness(flat ? 0 : Math.Min(item.Depth - 1, 22) * 12, 0, 0, 0);
         selected = item.SelectedCount == 0 ? false : item.SelectedCount == item.CandidateCount ? true : null;
     }
 
     public ComparisonEntry Entry { get; }
+    public Guid Session { get; }
+    public NodeHandle Handle { get; }
+    public long Revision { get; }
     public int Id => Entry.Id;
     public string Name => Entry.Name;
     public string RelativePath { get; }
@@ -95,7 +102,7 @@ internal sealed class ResultRow
         {
             var next = value ?? false;
             if (next != selected)
-                change(Id, next);
+                change(next);
         }
     }
 }
