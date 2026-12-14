@@ -16,6 +16,7 @@ internal static class Program
         if (args.Contains("--help"))
         {
             Console.WriteLine("CopyKeel benchmark\n--count N --shape mixed|deep|wide --changed N --real --payload-kib N --large-mib N --copy");
+            Console.WriteLine("--copy-kind mixed|new|replace --verification basic|size|sha256 --versions --workers N");
             return 0;
         }
 
@@ -135,14 +136,22 @@ internal static class Program
             }
             if (options.Copy)
             {
-                var plan = PlanBuilder.Build(session, Guid.NewGuid(), new() { Verification = VerificationMode.Sha256 }, 4096);
-                var tracker = new ProgressTracker(plan);
+                var plan = PlanBuilder.Build(session, Guid.NewGuid(), new()
+                {
+                    Verification = options.Verification, PreserveVersions = options.Versions, Workers = options.Workers
+                }, windows.Details(backup).AllocationUnit);
+                var tracker = new ProgressTracker(plan, control: control);
+                var timings = new CopyTimings();
+                Console.WriteLine($"copy configuration: {options.CopyKind}, {options.Verification}, versions {options.Versions}, {options.Workers} workers");
                 watch.Restart();
-                var result = new CopyEngine(windows, state.Recovery).Execute(plan.Approve(session), control, tracker);
+                var result = new CopyEngine(windows, state.Recovery, timings).Execute(plan.Approve(session), control, tracker);
                 var copy = watch.Elapsed;
                 var final = tracker.Snapshot();
-                Console.WriteLine($"copy + SHA-256 + durable staging: {final.CommittedFiles:N0} files, {final.CommittedBytes:N0} bytes in " +
-                    $"{copy.TotalSeconds:N2} s ({final.CommittedBytes / Math.Max(copy.TotalSeconds, 0.0001) / 1_048_576:N2} MiB/s), errors {final.Failed:N0}");
+                Console.WriteLine($"copy + durable staging: {final.CommittedFiles:N0} files, {final.CommittedBytes:N0} bytes in " +
+                    $"{copy.TotalSeconds:N2} s ({final.CommittedFiles / Math.Max(copy.TotalSeconds, 0.0001):N0} files/s, " +
+                    $"{final.CommittedBytes / Math.Max(copy.TotalSeconds, 0.0001) / 1_048_576:N2} MiB/s), errors {final.Failed:N0}");
+                foreach (var sample in timings.Snapshot().Where(sample => sample.Count > 0))
+                    Console.WriteLine($"  {sample.Stage,-17} {sample.Count,7:N0} calls {sample.WorkerTime.TotalMilliseconds,9:N1} worker ms");
                 if (!result.Successful)
                     throw new IOException(string.Join("\n", result.Issues.Take(3).Select(issue => issue.Message)));
             }

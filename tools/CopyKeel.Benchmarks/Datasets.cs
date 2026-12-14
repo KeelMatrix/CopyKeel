@@ -4,7 +4,8 @@ using CopyKeel.Infrastructure;
 
 namespace CopyKeel.Benchmarks;
 
-internal sealed record Options(int Count, string Shape, int Changed, bool Real, int PayloadKiB, int LargeMiB, bool Copy)
+internal sealed record Options(int Count, string Shape, int Changed, bool Real, int PayloadKiB, int LargeMiB, bool Copy,
+    string CopyKind, VerificationMode Verification, bool Versions, int Workers)
 {
     public static Options Parse(string[] args)
     {
@@ -15,6 +16,10 @@ internal sealed record Options(int Count, string Shape, int Changed, bool Real, 
         var large = 0;
         var real = false;
         var copy = false;
+        var copyKind = "mixed";
+        var verification = VerificationMode.Sha256;
+        var versions = false;
+        var workers = 1;
         for (var index = 0; index < args.Length; index++)
         {
             var arg = args[index];
@@ -27,6 +32,18 @@ internal sealed record Options(int Count, string Shape, int Changed, bool Real, 
                 case "--large-mib": large = Number(0, 20_480); break;
                 case "--real": real = true; break;
                 case "--copy": copy = true; break;
+                case "--copy-kind": copyKind = Value(); break;
+                case "--verification":
+                    verification = Value() switch
+                    {
+                        "basic" => VerificationMode.Basic,
+                        "size" => VerificationMode.Size,
+                        "sha256" => VerificationMode.Sha256,
+                        _ => throw new ArgumentException("Use basic, size or sha256 for verification.")
+                    };
+                    break;
+                case "--versions": versions = true; break;
+                case "--workers": workers = Number(1, 8); break;
                 default: throw new ArgumentException($"Unknown argument {arg}. Use --help.");
             }
             string Value() => ++index < args.Length ? args[index] : throw new ArgumentException($"Missing value for {arg}.");
@@ -35,7 +52,9 @@ internal sealed record Options(int Count, string Shape, int Changed, bool Real, 
         }
         if (shape is not ("mixed" or "deep" or "wide") || (!real && (copy || payload > 0 || large > 0)))
             throw new ArgumentException("Use shape mixed, deep, or wide. Physical payloads and copies require --real.");
-        return new(count, shape, changed, real, payload, large, copy);
+        if (copyKind is not ("mixed" or "new" or "replace") || (!copy && (versions || workers != 1 || copyKind != "mixed")))
+            throw new ArgumentException("Use mixed, new or replace for copy kind. Copy settings require --copy.");
+        return new(count, shape, changed, real, payload, large, copy, copyKind, verification, versions, workers);
     }
 }
 
@@ -54,7 +73,12 @@ internal static class Shape
     public static string DeepPath(int depth) => string.Join('\\', Enumerable.Range(0, depth).Select(level => $"d{level:D3}"));
     public static int DeepBatch(Options options) => (options.Count + DeepLevels - 1) / DeepLevels;
     public static string Name(int index) => $"file-{index:D8}.dat";
-    public static bool BackupMissing(int index, int changed) => index % 100 < (changed + 1) / 2;
+    public static bool BackupMissing(int index, Options options) => options.CopyKind switch
+    {
+        "new" => BackupOlder(index, options.Changed),
+        "replace" => false,
+        _ => index % 100 < (options.Changed + 1) / 2
+    };
     public static bool BackupOlder(int index, int changed) => index % 100 < changed;
 }
 
@@ -100,7 +124,7 @@ internal sealed class SyntheticData(Options options) : IScanFileSystem
         {
             if ((index & 255) == 0)
                 cancellationToken.ThrowIfCancellationRequested();
-            if (root == Backup && Shape.BackupMissing(index, options.Changed))
+            if (root == Backup && Shape.BackupMissing(index, options))
                 continue;
             results.Add(new(Shape.Name(index), Stamp(root, index)));
         }
@@ -168,7 +192,7 @@ internal sealed class PhysicalData : IDisposable
                 var length = data.Length * (index % 8) / 7;
                 File.WriteAllBytes(left, data.AsSpan(0, length));
                 File.SetLastWriteTimeUtc(left, reference);
-                if (!Shape.BackupMissing(index, options.Changed))
+                if (!Shape.BackupMissing(index, options))
                 {
                     File.WriteAllBytes(right, Shape.BackupOlder(index, options.Changed) ? data.AsSpan(0, length / 2) : data.AsSpan(0, length));
                     File.SetLastWriteTimeUtc(right, Shape.BackupOlder(index, options.Changed) ? reference.AddDays(-2) : reference);
@@ -181,6 +205,12 @@ internal sealed class PhysicalData : IDisposable
                 using var stream = File.Create(System.IO.Path.Combine(original, "large.bin"));
                 for (var index = 0; index < options.LargeMiB; index++)
                     stream.Write(blocks);
+                if (options.CopyKind == "replace")
+                {
+                    var prior = System.IO.Path.Combine(target, "large.bin");
+                    File.WriteAllText(prior, "previous");
+                    File.SetLastWriteTimeUtc(prior, reference);
+                }
             }
             var disk = new WindowsFileSystem();
             return new(root, disk, disk.Identify(original), disk.Identify(target), new LocalState(System.IO.Path.Combine(root, "State")));

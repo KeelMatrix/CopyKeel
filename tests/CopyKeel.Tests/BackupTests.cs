@@ -347,11 +347,11 @@ public sealed class BackupTests : IDisposable
     {
         using var parent = WindowsFileSystem.Pin(backup);
         using var prior = WindowsFileSystem.OpenFile(parent, "data", WindowsNative.GenericRead | WindowsNative.Delete, FileShare.Read)!;
-        var record = new ActiveMutation(operation, backup, "data", WindowsNative.Inspect(parent.Handle).Identity.Id,
-            null, WindowsNative.Inspect(prior).Identity, null);
+        var record = new ActiveMutation(operation, backup, "data", WindowsNative.Inspect(parent.Handle).Identity,
+            RecoveryFile.Capture(WindowsNative.Inspect(prior)));
         File.WriteAllText(Path.Combine(backup.DisplayPath, record.TempName), "staged");
         using var temp = WindowsFileSystem.OpenFile(parent, record.TempName, WindowsNative.GenericRead, FileShare.Read)!;
-        record = record with { Temporary = WindowsNative.Inspect(temp).Identity };
+        record = record with { Stage = MutationStage.Prepared, Temporary = RecoveryFile.Capture(WindowsNative.Inspect(temp)) };
         state.Recovery.Save(record);
         WindowsNative.Rename(prior, parent.Handle, record.RollbackName);
         return record;

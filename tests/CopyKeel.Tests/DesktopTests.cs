@@ -41,6 +41,32 @@ public sealed class DesktopTests
                     model.RunCommand("DryRun");
                     await WaitFor(() => model.ReportSummary.Contains("1 validated", StringComparison.Ordinal));
                     Assert.Empty(Directory.EnumerateFileSystemEntries(target));
+
+                    var stale = Assert.Single(model.Rows);
+                    File.Delete(Path.Combine(source, "ui-test.txt"));
+                    model.ResultTab = 0;
+                    model.Highlight([stale]);
+                    model.Search = "obsolete";
+                    model.RunCommand("Rescan");
+                    await WaitFor(() => model.Idle && model.Rows.Count == 0);
+                    File.WriteAllText(Path.Combine(source, "replacement.txt"), "replacement");
+                    File.WriteAllText(Path.Combine(source, "another.txt"), "another");
+                    model.Highlight([]);
+                    model.Search = "another";
+                    model.RunCommand("Rescan");
+                    model.Search = "any unneeded name";
+                    model.Search = "replacement";
+                    await WaitFor(() => model.Idle && model.Rows.Count == 1 &&
+                        model.Rows[0].Name == "replacement.txt");
+
+                    stale.Picked = false;
+                    await Task.Delay(100);
+                    Assert.True(Assert.Single(model.Rows).Picked);
+                    var current = Assert.Single(model.Rows);
+                    current.Picked = false;
+                    await WaitFor(() => model.Idle && model.Rows.Count == 1 && model.Rows[0].Picked == false);
+                    model.Rows[0].Picked = true;
+                    await WaitFor(() => model.Idle && model.Rows.Count == 1 && model.Rows[0].Picked == true);
                     app.ApplyTheme(AppTheme.Light);
                     window.Close();
                     complete.TrySetResult();

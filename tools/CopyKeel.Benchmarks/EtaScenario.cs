@@ -87,6 +87,75 @@ internal static class EtaScenario
         if (observations.Count > 0)
             Console.WriteLine($"ETA simulated cache slowdown: first estimate {first:N1} s; stabilized {stabilized:N1} s after slowdown; median absolute midpoint error " +
                 $"{observations[observations.Count / 2]:P1}; range coverage {(double)hit / observations.Count:P1}; {observations.Count} observations");
+        RunInFlightSlowdown();
+    }
+
+    private static void RunInFlightSlowdown()
+    {
+        const int history = 24;
+        const long finalSize = 8_000_000_000;
+        const long earlierSize = 1_500_000_000;
+        const int fast = 500_000_000;
+        const int slow = 80_000_000;
+        const int fastSeconds = 8;
+        var operations = Enumerable.Range(0, history + 1).Select(index =>
+            new PlannedOperation(OperationType.CopyFile, "fixture",
+                new(index == history ? finalSize : earlierSize, 0, FileAttributes.Normal), null, false, -1, false))
+            .ToImmutableArray();
+        var volume = new SpaceEstimate(finalSize + history * earlierSize, 0, 0, 0);
+        var plan = new SyncPlan(Guid.Empty, 0, Guid.Empty, SyntheticData.Original, SyntheticData.Backup,
+            new() { Verification = VerificationMode.Basic }, operations, new(history + 1, 0, 0, volume, false, []));
+        var clock = new ManualClock();
+        var tracker = new ProgressTracker(plan, clock);
+        for (var index = 0; index < history; index++)
+        {
+            tracker.Begin(index, operations[index]);
+            clock.Seconds += 0.01;
+            tracker.Record(OperationPhase.Setup, earlierSize, 0.01);
+            tracker.Stage(index, OperationPhase.Copying);
+            clock.Seconds += (double)earlierSize / fast;
+            tracker.Transfer(index, (int)earlierSize);
+            tracker.Record(OperationPhase.Copying, earlierSize, (double)earlierSize / fast, earlierSize);
+            tracker.Complete(index, OperationOutcome.Completed);
+            _ = tracker.Snapshot();
+        }
+        tracker.Begin(history, operations[history]);
+        tracker.Stage(history, OperationPhase.Copying);
+        for (var second = 0; second < fastSeconds; second++)
+        {
+            clock.Seconds++;
+            tracker.Transfer(history, fast);
+            _ = tracker.Snapshot();
+        }
+        var errors = new List<double>();
+        var inside = 0;
+        var stable = 0;
+        int? stableAfter = null;
+        double? afterTen = null;
+        var slowSeconds = (finalSize - (long)fast * fastSeconds) / slow;
+        for (var second = 1; second < slowSeconds; second++)
+        {
+            clock.Seconds++;
+            tracker.Transfer(history, slow);
+            var estimate = tracker.Snapshot().Eta;
+            if (estimate is not { Minimum: { } low, Maximum: { } high })
+                continue;
+            var actual = slowSeconds - second;
+            var midpoint = (low.TotalSeconds + high.TotalSeconds) / 2;
+            var error = Math.Abs(midpoint - actual) / actual;
+            errors.Add(error);
+            if (second == 10)
+                afterTen = error;
+            if (actual >= low.TotalSeconds && actual <= high.TotalSeconds)
+                inside++;
+            stable = error < 0.20 ? stable + 1 : 0;
+            if (stable == 3)
+                stableAfter ??= second;
+        }
+        errors.Sort();
+        if (errors.Count > 0)
+            Console.WriteLine($"ETA simulated in-file slowdown after {history} fast files: stabilized {stableAfter?.ToString() ?? "outside trace"} s; " +
+                $"error at 10 s {afterTen:P1}; median midpoint error {errors[errors.Count / 2]:P1}; range coverage {(double)inside / errors.Count:P1}");
     }
 
     private static double Throughput(int index) => index < 1500 ? 320d * 1_048_576 : 54d * 1_048_576;
