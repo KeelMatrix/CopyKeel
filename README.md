@@ -23,32 +23,35 @@ CopyKeel is a Windows x64 desktop application for manual Original → Backup syn
 
 **Probably identical** means the size and timestamp matched within the configured tolerance. **Content identical** means the SHA-256 digests matched during the comparison. Verification detects changes observed while reading or revalidating files. Fast mode cannot recognize a change that leaves the observed metadata intact.
 
-**Partial** totals cover discovered entries only. Unscanned or failed branches propagate an incomplete state. Expanding an unscanned folder compares its immediate contents. The context menu can extend the discovered boundary by one level, rescan a selection, compare recursively, or exclude a path. Exclusion rules apply to both sides. Examples include '*.tmp', '**/node_modules/**', and 'Temp/**'. The editor tests a rule against a relative file or folder path. Hidden and system exclusions are optional. There are no default broad user exclusions. CopyKeel-owned temporary, rollback, and version storage is excluded.
+**Partial** totals cover discovered entries only. Unscanned or failed branches propagate an incomplete state. Expanding an unscanned folder compares its immediate contents. The context menu can extend the discovered boundary by one level, rescan a selection, compare recursively, or exclude a path. Exclusion rules apply to both sides. Examples include '*.tmp', '**/node_modules/**', and 'Temp/**'. A leading slash denotes one exact relative path, such as '/Pictures/cache'. The context menu creates exact rules. The editor tests a rule against a relative file or folder path. Hidden and system exclusions are optional. There are no default broad user exclusions. Proven CopyKeel artifacts are excluded. Unknown reserved names are reported as conflicts.
 
-Comparison results, selections, and hashes live in memory. A new application session starts with fresh enumeration. Directory timestamps are never used to infer descendant changes.
+Comparison results, selections, and hashes live in memory. A new application session starts with fresh enumeration. On-demand refresh verifies the current sides and discards stale descendants at its scan boundary. Directory timestamps are never used to infer descendant changes. The scanner records directory identities from directory handles and checks them during guarded verification and execution. Fast mode still observes file metadata. A same-size, same-timestamp edit or substitution can escape Fast comparison, so use SHA-256 when content equality matters.
 
 ## File safety and recovery
 
 - Comparison and integrity actions are read-only. Backup-only files stay in place. Each backup plan is immutable, uses selection from one comparison revision, and requires confirmation.
-- CopyKeel pins the approved volume, roots, and parent directories during mutation. It skips reparse points, rejects overlapping roots and unsafe names, and uses non-overwriting, handle-relative renames on the destination volume. The program checks source and backup metadata again before installing each file.
+- CopyKeel pins the approved volume, roots, and parent directories during mutation. Planned children use the actual identity returned by directory creation. Replaced ordinary directories, reparse points, overlapping roots, and unsafe names block writes. Installs use non-overwriting, handle-relative renames.
 - Incoming bytes go into a unique temporary file. Source stability and transfer length are mandatory checks. **Size** also inspects the staged file length. **SHA-256** independently rereads the staged file and verifies its digest against the source bytes before committing. CopyKeel applies supported metadata and flushes the staging file before changing the destination name.
 - For replacements, the previous backup moves to an owned rollback name or its version directory once the staging file is ready. A separate rename installs the new file. An interruption between those renames can briefly leave the final name absent. Recovery restores the identified old file when the final name is free, or retains it if another file occupies the name. It never resumes an old plan.
-- Recovery automatically runs at startup. Use **Tools → Reconcile interrupted changes** after reconnecting the expected volume. Pending records, unknown artifacts, or external edits that prevent safe reconciliation are reported. CopyKeel leaves unidentified files in place. An interruption in the narrow window between creating a temporary file and recording its identity can require manual inspection.
-- Available space is checked before execution and during large copies. Plan estimates distinguish incoming bytes, permanent growth, and peak space for staging, allocation, concurrent writes, and a reserve. FAT32 files are limited to 4 GiB minus one byte.
+- Recovery automatically runs at startup. Use **Tools → Reconcile interrupted changes** after reconnecting the expected volume. Bounded active records distinguish staging, preparation, and confirmed installation. Recovery checks identity, file length and metadata, and any recorded SHA-256 digest. It retains an old rollback when evidence is insufficient to authorize removal. Unknown artifacts and external edits are reported and kept for inspection. Confirmed installations with cleanup pending stay out of ordinary retries.
+- Available space is checked before execution and during large copies. Plan estimates distinguish incoming bytes, permanent growth, and peak space for staging, allocation, concurrent writes, and a reserve. FAT32 files are limited to 4 GiB minus one byte. FAT32 and exFAT allow planned installs at unused names only. Replacements are blocked until recovery identity behavior is verified on those filesystems. [Windows file identity and file times](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/ns-fileapi-by_handle_file_information)
 - Timestamps, ordinary attributes, file contents, and empty directories are preserved where the filesystem supports them. New files inherit destination security. NTFS ACLs, ownership, alternate streams, hard-link relationships, compression, encryption, and sparse representation are outside the ordinary copy format. Unsupported source properties generate warnings when detected. CopyKeel blocks replacement of a multiply linked backup and requires version preservation before replacing a backup with named NTFS streams.
+- Dry run checks current plan, identity, space, and known replacement constraints without creating probe files. Later permission changes, locks, and device errors can still prevent a write.
 - Cancellation is cooperative. A blocked Windows storage request may delay it. File flushes and same-volume renames reduce interruption risk. Device firmware, write caching, power loss, and filesystem damage still affect durability.
 
 ### Previous versions
 
 Enable **Preserve previous backup versions** in **Settings** and save a profile. The default is off. CopyKeel prefers a sibling '.CopyKeel\Versions' directory on the backup volume, with an in-backup fallback when permissions prevent that location. Versions include a profile ID, path digest, UTC time, and restorable relative path. **Browse saved versions** can restore to the bound backup, export a copy, or remove an explicitly selected version after confirmation. Restoring over an existing backup preserves the current file as another version.
 
-Versions consume storage for as long as they are kept. CopyKeel never automatically purges versions. Writable version storage is not ransomware-proof.
+Versions consume storage for as long as they are kept. CopyKeel never automatically purges versions. A vault with an older or unrecognized ownership marker remains in place and requires inspection before reuse. Writable version storage is not ransomware-proof.
 
 ## Progress and ETA
 
 Discovery and comparison show exact discovered and compared counts with unknown total work. Copying shows exact physical bytes transferred, committed backup bytes, verified bytes, file counts, and per-file progress. Transferred bytes can exceed planned bytes after retries. Expand **Progress details** for active, wall, and paused times, rates, ETA confidence, and estimated finish range.
 
 ETA estimates setup, data movement, verification reads, metadata, flushes, prior-file handling, commits, and directory work separately. Eight non-overlapping size buckets cover empty files through files above 1 GiB. A time-weighted average and a rolling robust sample window adapt to measured changes. The model discounts sparse samples, accounts for observed overlap under bounded copy concurrency, and widens the range during stalls or unstable throughput. Intentional pauses are excluded from active time. A warm-up period precedes estimates, and overall progress stays below 100% until finalization ends. No historical ETA data is persisted.
+
+Copy and verification readings are modeled separately. Transfer counters measure bytes accepted by Windows. Flush and commit are separate work, and storage firmware controls persistence. A pause request remains active time until all participating workers acknowledge it or finish. Timing freezes at the terminal outcome.
 
 ## Development and distribution
 
@@ -102,6 +105,20 @@ One Release run on the development machine produced the following results. Mixed
 The NTFS fixture installed 2,001 files and 69.2 MB in 29.76 seconds with SHA-256 and zero copy errors. The simulated cache slowdown stabilized in 6.7 seconds. Median absolute ETA midpoint error was 0.6%, with 87.8% of sampled outcomes inside the displayed range. These figures describe the measured fixtures. Hardware, size distributions, cache behavior, and contention affect other workloads.
 
 Regression targets on the same development machine are under 3 seconds and 350 MiB peak for the million-entry mixed scenario, first-page projection under 500 ms on that shape, and no premature 100% progress. The deterministic slowdown trace targets a midpoint within 20% of the known remainder for three consecutive samples within 15 simulated seconds of the slowdown.
+
+The review added a separate deterministic in-flight slowdown trace. After 24 fast files, a large file drops from 500 MB/s to 80 MB/s. The baseline still underestimated time remaining by 83.6% ten seconds after the slowdown. The revised estimator stabilized in five simulated seconds, with 0.4% error at ten seconds and 95.9% range coverage across sampled results. These errors are for the defined trace.
+
+The safety review also reran the copy fixture against the baseline and instrumented build on the same NTFS host. The matching 2,001-file SHA-256 run took 30.04 seconds before and 44.60–51.10 seconds in two runs with stronger recovery evidence. Recovery record writes took 21.18–23.23 worker seconds and cleanup took 12.55–15.37 worker seconds. Parent, volume, and space validation took 1.88–2.08 worker seconds. The reviewed copy path reuses the pinned parent during a file's commit and avoids re-querying allocation geometry for free-space checks. The extra durable recovery work remains enabled.
+
+| Generated NTFS copy fixture | Verification | Workers | Versions | Wall time |
+| --- | --- | ---: | --- | ---: |
+| 100 new empty files | Basic | 1 | Off | 1.99 s |
+| 100 small replacements | Size | 1 | On | 3.64 s |
+| 100 small replacements | SHA-256 | 1 | Off | 2.25 s |
+| 100 small replacements | SHA-256 | 4 | Off | 1.39 s |
+| One new 256 MiB file | SHA-256 | 1 | Off | 0.71 s |
+
+Use '--copy-kind new', '--copy-kind replace', or '--copy-kind mixed' with '--verification basic', '--verification size', or '--verification sha256'. '--versions' enables preservation and '--workers' sets copying concurrency. Benchmarks retain sequential copying as the default. Worker durations can overlap when measured with multiple workers.
 
 ## Disposable-device checklist
 
