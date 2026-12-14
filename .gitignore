@@ -1,0 +1,66 @@
+# .NET and desktop build output
+[Bb]in/
+[Oo]bj/
+artifacts/
+publish/
+*.nupkg
+*.snupkg
+*.appx
+*.msix
+*.msi
+*.exe
+*.dll
+*.pdb
+*.cache
+*.binlog
+
+# Local tooling
+.vs/
+.idea/
+.vscode/
+*.suo
+*.user
+*.userosscache
+*.sln.docstates
+*.DotSettings.user
+_ReSharper*/
+*.rsuser
+
+# Tests and benchmarks
+TestResults/
+coverage*/
+*.trx
+*.coverage*
+BenchmarkDotNet.Artifacts/
+benchmark-data/
+datasets/
+.generated/
+
+# CopyKeel data, output, and local configuration
+.CopyKeel/
+.copykeel-tmp-*
+.copykeel-rollback-*
+backups/
+backup-data/
+reports/
+*.log
+*.log.*
+*.tmp
+*.temp
+*.bak
+*.dmp
+*.local.json
+appsettings.Local.json
+.env
+.env.*
+!.env.example
+secrets/
+secrets.json
+*.pfx
+*.p12
+*.snk
+
+# OS
+Thumbs.db
+Desktop.ini
+.DS_Store

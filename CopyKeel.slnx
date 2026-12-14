@@ -1,0 +1,13 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/CopyKeel.App/CopyKeel.App.csproj" />
+    <Project Path="src/CopyKeel.Core/CopyKeel.Core.csproj" />
+    <Project Path="src/CopyKeel.Infrastructure/CopyKeel.Infrastructure.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/CopyKeel.Tests/CopyKeel.Tests.csproj" />
+  </Folder>
+  <Folder Name="/tools/">
+    <Project Path="tools/CopyKeel.Benchmarks/CopyKeel.Benchmarks.csproj" />
+  </Folder>
+</Solution>

@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <AssemblyName>CopyKeel</AssemblyName>
+    <RootNamespace>CopyKeel.App</RootNamespace>
+    <Platforms>x64</Platforms>
+    <PlatformTarget>x64</PlatformTarget>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <Description>Manual, one-way incremental file backup</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../CopyKeel.Infrastructure/CopyKeel.Infrastructure.csproj" />
+  </ItemGroup>
+</Project>
