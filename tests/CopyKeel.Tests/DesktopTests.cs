@@ -196,6 +196,32 @@ public sealed class DesktopTests
                     Assert.Equal("Comparison failed", bannerTitle.Text);
                     Assert.Same(app.Resources["ComparisonRedSurface"], banner.Background);
 
+                    var explorerSource = Path.Combine(root, "Explorer original");
+                    var explorerTarget = Path.Combine(root, "Explorer backup");
+                    var relativeFile = Path.Combine("New folder", "Photos", "image, café.txt");
+                    var originalFile = Path.Combine(explorerSource, relativeFile);
+                    var backupFile = Path.Combine(explorerTarget, relativeFile);
+                    var existingParent = Path.Combine(explorerTarget, "New folder");
+                    Directory.CreateDirectory(Path.GetDirectoryName(originalFile)!);
+                    Directory.CreateDirectory(existingParent);
+                    File.WriteAllText(originalFile, "Explorer selection");
+
+                    model.OriginalPath = explorerSource;
+                    model.BackupPath = explorerTarget;
+                    model.Search = "";
+                    model.Flat = true;
+                    model.RunCommand("Compare");
+                    await WaitFor(() => model.Idle && model.Rows.Any(row => row.Name == Path.GetFileName(originalFile)));
+                    model.Highlight([Assert.Single(model.Rows, row => row.Name == Path.GetFileName(originalFile))]);
+                    Assert.Equal((originalFile, true), model.GetExplorerTarget(backup: false));
+                    Assert.Equal((existingParent, false), model.GetExplorerTarget(backup: true));
+
+                    Directory.Delete(existingParent);
+                    Assert.Equal((explorerTarget, false), model.GetExplorerTarget(backup: true));
+                    Directory.CreateDirectory(Path.GetDirectoryName(backupFile)!);
+                    File.Copy(originalFile, backupFile);
+                    Assert.Equal((backupFile, true), model.GetExplorerTarget(backup: true));
+
                     app.ApplyTheme(AppTheme.Light);
                     window.Close();
                     complete.TrySetResult();

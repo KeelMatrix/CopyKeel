@@ -1282,6 +1282,13 @@ internal sealed class MainViewModel : Observable
 
     private Task Explorer(bool backup)
     {
+        var (path, selectFile) = GetExplorerTarget(backup);
+        ExplorerNavigation.Open(path, selectFile);
+        return Task.CompletedTask;
+    }
+
+    internal (string Path, bool SelectFile) GetExplorerTarget(bool backup)
+    {
         var current = session!;
         var handle = highlighted.Length == 0 ? current.Handle(0) : highlighted[0];
         if (!current.Contains(handle))
@@ -1289,13 +1296,33 @@ internal sealed class MainViewModel : Observable
         var entry = current.Get(handle.Id);
         var endpoint = backup ? current.Backup : current.Original;
         var stamp = backup ? entry.Backup : entry.Original;
-        if (stamp is null || stamp.Value.Reparse)
-            throw new ArgumentException("This side has no accessible ordinary item at the selected path.");
-        var path = Path.Combine(endpoint.DisplayPath, current.GetPath(entry.Id));
-        var start = new ProcessStartInfo("explorer.exe") { UseShellExecute = true };
-        start.ArgumentList.Add(entry.IsDirectory ? path : "/select," + path);
-        Process.Start(start);
-        return Task.CompletedTask;
+        if (stamp is { Reparse: true })
+            throw new SafetyException("The selected item is a link or reparse point.");
+
+        var mounted = disk.Identify(endpoint.DisplayPath);
+        if (mounted.Volume != endpoint.Volume || mounted.RootId != endpoint.RootId)
+            throw new SafetyException("The selected root changed. Compare the folders again.");
+
+        var relative = current.GetPath(entry.Id);
+        var parent = "";
+        var operation = new OperationControl(CancellationToken.None);
+        foreach (var name in relative.Split('\\', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var candidate = RelativePath.Join(parent, name);
+            var observed = disk.Probe(endpoint, candidate, operation)?.Stamp;
+            if (observed is { Reparse: true })
+                throw new SafetyException("The selected path contains a link or reparse point.");
+            if (observed is null || (!observed.Value.IsDirectory && candidate != relative))
+            {
+                if (backup)
+                    return (Path.Combine(endpoint.DisplayPath, parent), false);
+                throw new FileNotFoundException("The original item is no longer available. Compare the folders again.");
+            }
+            if (candidate == relative)
+                return (Path.Combine(endpoint.DisplayPath, candidate), !observed.Value.IsDirectory);
+            parent = candidate;
+        }
+        return (endpoint.DisplayPath, false);
     }
 
     private async Task<T> Track<T>(Func<OperationControl, ProgressTracker, T> work, SyncPlan? plan = null)
