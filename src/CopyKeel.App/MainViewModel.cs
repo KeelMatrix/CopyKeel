@@ -1313,11 +1313,7 @@ internal sealed class MainViewModel : Observable
             if (observed is { Reparse: true })
                 throw new SafetyException("The selected path contains a link or reparse point.");
             if (observed is null || (!observed.Value.IsDirectory && candidate != relative))
-            {
-                if (backup)
-                    return (Path.Combine(endpoint.DisplayPath, parent), false);
-                throw new FileNotFoundException("The original item is no longer available. Compare the folders again.");
-            }
+                return (Path.Combine(endpoint.DisplayPath, parent), false);
             if (candidate == relative)
                 return (Path.Combine(endpoint.DisplayPath, candidate), !observed.Value.IsDirectory);
             parent = candidate;

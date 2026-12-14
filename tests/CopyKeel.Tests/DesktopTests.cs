@@ -222,6 +222,17 @@ public sealed class DesktopTests
                     File.Copy(originalFile, backupFile);
                     Assert.Equal((backupFile, true), model.GetExplorerTarget(backup: true));
 
+                    File.Delete(originalFile);
+                    model.RunCommand("Compare");
+                    await WaitFor(() => model.Idle && model.Banner?.Tone == ComparisonTone.Green);
+                    model.Highlight([Assert.Single(model.Rows, row => row.Name == Path.GetFileName(backupFile))]);
+                    var originalParent = Path.GetDirectoryName(originalFile)!;
+                    Assert.Equal((originalParent, false), model.GetExplorerTarget(backup: false));
+                    Directory.Delete(originalParent);
+                    Directory.Delete(Path.GetDirectoryName(originalParent)!);
+                    Assert.Equal((explorerSource, false), model.GetExplorerTarget(backup: false));
+                    Assert.Equal((backupFile, true), model.GetExplorerTarget(backup: true));
+
                     app.ApplyTheme(AppTheme.Light);
                     window.Close();
                     complete.TrySetResult();
