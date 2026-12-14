@@ -1,0 +1,66 @@
+using System.Windows;
+using System.Windows.Media;
+using CopyKeel.Core;
+
+namespace CopyKeel.App;
+
+public partial class App : Application
+{
+    private AppTheme theme;
+
+    protected override void OnStartup(StartupEventArgs e)
+    {
+        ApplyTheme(AppTheme.System);
+        SystemParameters.StaticPropertyChanged += (_, _) =>
+        {
+            if (theme == AppTheme.System || SystemParameters.HighContrast)
+                ApplyColors();
+        };
+        base.OnStartup(e);
+    }
+
+    internal void ApplyTheme(AppTheme value)
+    {
+        theme = value;
+#pragma warning disable WPF0001 // CopyKeel targets the .NET 10 WPF Fluent theme API.
+        ThemeMode = value switch
+        {
+            AppTheme.Dark => ThemeMode.Dark,
+            AppTheme.Light => ThemeMode.Light,
+            _ => ThemeMode.System
+        };
+#pragma warning restore WPF0001
+        ApplyColors();
+    }
+
+    private void ApplyColors()
+    {
+        var dark = theme == AppTheme.Dark || (theme == AppTheme.System && UsesDarkApps());
+        if (SystemParameters.HighContrast)
+        {
+            Resources["WindowSurface"] = SystemColors.WindowBrush;
+            Resources["CardBackground"] = SystemColors.WindowBrush;
+            Resources["SubtleBorder"] = SystemColors.WindowTextBrush;
+            Resources["MutedText"] = SystemColors.WindowTextBrush;
+            Resources["KeelAccent"] = SystemColors.HighlightBrush;
+            return;
+        }
+        Resources["WindowSurface"] = Brush(dark ? "#FF14181D" : "#FFF3F5F7");
+        Resources["CardBackground"] = Brush(dark ? "#FF1D242A" : "#FFFFFFFF");
+        Resources["SubtleBorder"] = Brush(dark ? "#FF3A454D" : "#FFD8E0E6");
+        Resources["MutedText"] = Brush(dark ? "#FFB9C5CB" : "#FF465864");
+        Resources["KeelAccent"] = Brush(dark ? "#FF197C71" : "#FF12665E");
+
+        static SolidColorBrush Brush(string color)
+        {
+            var brush = new SolidColorBrush((Color)ColorConverter.ConvertFromString(color));
+            brush.Freeze();
+            return brush;
+        }
+    }
+
+    private static bool UsesDarkApps() =>
+        Microsoft.Win32.Registry.GetValue(
+            @"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+            "AppsUseLightTheme", 1) is 0;
+}

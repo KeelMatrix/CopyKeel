@@ -1,0 +1,1165 @@
+using System.Collections.ObjectModel;
+using System.Diagnostics;
+using System.IO;
+using System.Windows;
+using System.Windows.Input;
+using System.Windows.Threading;
+using CopyKeel.Core;
+using CopyKeel.Infrastructure;
+
+namespace CopyKeel.App;
+
+internal sealed class MainViewModel : Observable
+{
+    private readonly LocalState store = new();
+    private readonly WindowsFileSystem disk = new();
+    private readonly VersionVault versions = new();
+    private readonly ComparisonService comparisonService;
+    private readonly CopyEngine engine;
+    private readonly Dialogs dialogs;
+    private readonly Dispatcher dispatcher;
+    private readonly DispatcherTimer progressTimer;
+    private readonly DispatcherTimer filterTimer;
+    private readonly DispatcherTimer volumeTimer;
+    private readonly Guid adhoc = Guid.NewGuid();
+    private readonly HashSet<int> expanded = [];
+    private readonly System.Threading.Lock modelGate = new();
+    private CancellationTokenSource? cancel;
+    private OperationControl? control;
+    private ProgressTracker? progress;
+    private ComparisonSession? session;
+    private RunReport? lastReport;
+    private Profile? activeProfile;
+    private ComparisonOptions comparison = new();
+    private CopyOptions copy = new();
+    private AppSettings settings;
+    private int[] resultIds = [];
+    private int[] highlighted = [];
+    private IReadOnlyList<ResultRow> rows = [];
+    private int page;
+    private bool busy;
+    private bool sessionApplied;
+    private bool loadingProfile;
+    private int projection;
+    private int resultTab;
+    private bool hasProgress;
+    private bool indeterminate;
+    private double progressValue;
+    private string status;
+    private string progressHeading = "";
+    private string progressDetails = "";
+    private string volumeText = "Choose a backup folder to identify its volume.";
+    private string summary = "Choose folders and compare to review proposed changes.";
+    private string selection = "No changes selected";
+    private string originalPath = "";
+    private string backupPath = "";
+    private string search = "";
+    private string customDepth = "20";
+    private FilterChoice filter;
+    private DepthChoice depth;
+    private ComparisonMode mode;
+    private ResultField sort;
+    private bool descending;
+    private bool flat;
+
+    public MainViewModel(Window owner)
+    {
+        dispatcher = owner.Dispatcher;
+        dialogs = new(owner);
+        comparisonService = new(disk);
+        engine = new(disk, store.Recovery);
+        var savedSettings = store.LoadSettings();
+        var savedProfiles = store.LoadProfiles();
+        settings = savedSettings.Value;
+        Profiles = new(savedProfiles.Value.OrderBy(profile => profile.Name, StringComparer.CurrentCultureIgnoreCase));
+        depth = Depths[1];
+        filter = Filters[0];
+        flat = settings.FlatResults;
+        status = savedSettings.Warning ?? savedProfiles.Warning ?? "Ready";
+        progressTimer = new DispatcherTimer(TimeSpan.FromMilliseconds(125), DispatcherPriority.Background,
+            (_, _) => RefreshProgress(), dispatcher);
+        progressTimer.Stop();
+        filterTimer = new DispatcherTimer(TimeSpan.FromMilliseconds(250), DispatcherPriority.Background,
+            async (_, _) =>
+            {
+                filterTimer!.Stop();
+                if (Idle)
+                    await Safe(RefreshRows(resetPage: true));
+            }, dispatcher);
+        filterTimer.Stop();
+        volumeTimer = new DispatcherTimer(TimeSpan.FromMilliseconds(450), DispatcherPriority.Background,
+            async (_, _) =>
+            {
+                volumeTimer!.Stop();
+                await RefreshVolume();
+            }, dispatcher);
+        volumeTimer.Stop();
+        ((App)Application.Current).ApplyTheme(settings.Theme);
+
+        var commands = new Dictionary<string, ICommand>();
+        Add("Compare", _ => Compare());
+        Add("CompareAll", _ => CompareAll(), () => Idle && Profiles.Count > 0);
+        Add("BrowseOriginal", _ => Browse(false));
+        Add("BrowseBackup", _ => Browse(true));
+        Add("Settings", _ => EditSettings());
+        Add("Exclusions", _ => EditExclusions());
+        Add("SaveProfile", _ => SaveProfile(false));
+        Add("NewProfile", _ => SaveProfile(true));
+        Add("DuplicateProfile", _ => DuplicateProfile(), () => Idle && ActiveProfile is not null);
+        Add("DeleteProfile", _ => DeleteProfile(), () => Idle && ActiveProfile is not null);
+        Add("Rebind", _ => SaveProfile(false, rebind: true), () => Idle && ActiveProfile is not null);
+        Add("Import", _ => Import());
+        Add("ExportProfile", _ => ExportProfile(), () => Idle && ActiveProfile is not null);
+        Add("ToggleFolder", item => ToggleFolder(item as ResultRow));
+        Add("Previous", async _ => { page--; await RefreshRows(); }, () => Idle && page > 0);
+        Add("Next", async _ => { page++; await RefreshRows(); }, () => Idle && page + 1 < PageCount);
+        Add("SelectFiltered", _ => SelectFiltered(true), HasSession);
+        Add("ClearFiltered", _ => SelectFiltered(false), HasSession);
+        Add("Invert", _ => SelectFiltered(null), HasSession);
+        Add("SelectStatus", _ => SelectStatus(), HasSession);
+        Add("SelectRows", _ => SelectHighlighted(true), HasSession);
+        Add("ClearRows", _ => SelectHighlighted(false), HasSession);
+        Add("ToggleRows", _ => SelectHighlighted(null), HasSession);
+        Add("Immediate", _ => OnDemand("immediate"), HasSession);
+        Add("Extend", _ => OnDemand("extend"), HasSession);
+        Add("Recursive", _ => OnDemand("recursive"), HasSession);
+        Add("Rescan", _ => OnDemand("rescan"), HasSession);
+        Add("Verify", _ => OnDemand("verify"), HasSession);
+        Add("VerifyProfile", _ => Compare(integrity: true));
+        Add("Prepare", _ => OnDemand("prepare"), HasSession);
+        Add("Exclude", _ => ExcludeRows(), HasSession);
+        Add("Review", _ => ApproveRows(), HasSession);
+        Add("OriginalExplorer", _ => Explorer(false), HasSession);
+        Add("BackupExplorer", _ => Explorer(true), HasSession);
+        Add("DryRun", _ => Apply(dry: true), CanApply);
+        Add("Apply", _ => Apply(dry: false), CanApply);
+        Add("Pause", _ => Pause(), () => Busy && control is not null && cancel?.IsCancellationRequested == false);
+        Add("Cancel", _ => Cancel(), () => Busy && cancel?.IsCancellationRequested == false);
+        Add("Retry", _ => Apply(dry: false, retry: true), () => HasSession() && lastReport is { DryRun: false, Successful: false });
+        Add("Report", _ => ExportReport(), () => Idle && (session is not null || lastReport is not null));
+        Add("Versions", _ => ViewVersions(), () => Idle && ActiveProfile is not null);
+        Add("Recovery", _ => Recover(show: true));
+        Add("Rename", _ => Advisory(duplicates: false), HasSession);
+        Add("Duplicates", _ => Advisory(duplicates: true), HasSession);
+        Commands = commands;
+
+        void Add(string name, Func<object?, Task> action, Func<bool>? allowed = null) =>
+            commands.Add(name, new UiCommand(action, allowed ?? (() => Idle), Error));
+    }
+
+    public IReadOnlyDictionary<string, ICommand> Commands { get; }
+    public ObservableCollection<Profile> Profiles { get; }
+    public IReadOnlyList<ComparisonMode> Modes { get; } = Enum.GetValues<ComparisonMode>();
+    public IReadOnlyList<DepthChoice> Depths { get; } =
+        [new("1 level", 1), new("2 levels", 2), new("3 levels", 3), new("5 levels", 5),
+         new("10 levels", 10), new("Unlimited", null), new("Custom", null, Custom: true)];
+    public IReadOnlyList<FilterChoice> Filters { get; } = new[] { new FilterChoice("All statuses", null) }
+        .Concat(Enum.GetValues<ComparisonStatus>().Select(value => new FilterChoice(Text.Label(value), value))).ToArray();
+
+    public Profile? ActiveProfile
+    {
+        get => activeProfile;
+        set
+        {
+            if (!Set(ref activeProfile, value) || loadingProfile)
+                return;
+            loadingProfile = true;
+            try
+            {
+                ClearSession();
+                comparison = value?.Comparison ?? new();
+                copy = value?.Copy ?? new();
+                OriginalPath = value?.OriginalPath ?? OriginalPath;
+                BackupPath = value is null ? BackupPath : "";
+                Mode = comparison.Mode;
+                Depth = Depths.FirstOrDefault(item => !item.Custom && item.Depth == comparison.Depth) ?? Depths[^1];
+                if (Depth.Custom)
+                    CustomDepth = comparison.Depth?.ToString() ?? "20";
+            }
+            finally
+            {
+                loadingProfile = false;
+            }
+            ScheduleVolume();
+            Notify(nameof(OptionsText));
+            CommandManager.InvalidateRequerySuggested();
+        }
+    }
+
+    public ComparisonMode Mode { get => mode; set { if (Set(ref mode, value)) ConfigurationChanged(); } }
+    public string OriginalPath { get => originalPath; set { if (Set(ref originalPath, value)) ConfigurationChanged(); } }
+    public string BackupPath
+    {
+        get => backupPath;
+        set
+        {
+            if (Set(ref backupPath, value))
+            {
+                ConfigurationChanged();
+                ScheduleVolume();
+            }
+        }
+    }
+    public DepthChoice Depth
+    {
+        get => depth;
+        set
+        {
+            if (value is not null && Set(ref depth, value))
+            {
+                Notify(nameof(IsCustomDepth));
+                ConfigurationChanged();
+            }
+        }
+    }
+    public bool IsCustomDepth => Depth.Custom;
+    public string CustomDepth { get => customDepth; set { if (Set(ref customDepth, value)) ConfigurationChanged(); } }
+    public bool Flat
+    {
+        get => flat;
+        set
+        {
+            if (Set(ref flat, value))
+            {
+                settings = settings with { FlatResults = value };
+                ScheduleFilter();
+            }
+        }
+    }
+    public string Search { get => search; set { if (Set(ref search, value)) ScheduleFilter(); } }
+    public FilterChoice Filter { get => filter; set { if (value is not null && Set(ref filter, value)) ScheduleFilter(); } }
+    public string Status { get => status; private set => Set(ref status, value); }
+    public string VolumeText { get => volumeText; private set => Set(ref volumeText, value); }
+    public string Summary { get => summary; private set => Set(ref summary, value); }
+    public string Selection { get => selection; private set => Set(ref selection, value); }
+    public string OptionsText => $"{Text.Label(copy.Verification)} validation · Versions {(copy.PreserveVersions ? "on" : "off")} · {comparison.Exclusions.Length:N0} exclusion rules";
+    public bool Busy { get => busy; private set { if (Set(ref busy, value)) { Notify(nameof(Idle)); CommandManager.InvalidateRequerySuggested(); } } }
+    public bool Idle => !Busy;
+    public bool HasProgress { get => hasProgress; private set => Set(ref hasProgress, value); }
+    public bool Indeterminate { get => indeterminate; private set => Set(ref indeterminate, value); }
+    public double ProgressValue { get => progressValue; private set => Set(ref progressValue, value); }
+    public string ProgressHeading { get => progressHeading; private set => Set(ref progressHeading, value); }
+    public string ProgressDetails { get => progressDetails; private set => Set(ref progressDetails, value); }
+    public string PauseLabel => control?.IsPaused == true ? "Resume" : "Pause";
+    public string PageLabel => $"{(resultIds.Length == 0 ? 0 : page + 1):N0} / {PageCount:N0} · {resultIds.LongLength:N0} rows";
+    public IReadOnlyList<ResultRow> Rows { get => rows; private set => Set(ref rows, value); }
+    public IReadOnlyList<RunIssue> Issues => lastReport?.Issues ?? [];
+    public string ReportSummary { get; private set; } = "Run a dry run or backup to see its results.";
+    public int ResultTab { get => resultTab; set => Set(ref resultTab, value); }
+    public AppSettings Settings => settings;
+
+    private int PageCount => (int)((resultIds.LongLength + settings.PageSize - 1) / settings.PageSize);
+    private bool HasSession() => Idle && session is not null;
+    private bool CanApply() => HasSession() && !sessionApplied && session!.Get(0).SelectedCount > 0;
+    public void Highlight(IEnumerable<ResultRow> items) => highlighted = items.Select(item => item.Id).ToArray();
+    public void RunCommand(string key, object? parameter = null) => Commands[key].Execute(parameter);
+
+    public void SortBy(ResultField field, bool reverse)
+    {
+        sort = field;
+        descending = reverse;
+        ScheduleFilter();
+    }
+
+    public void SaveWindow(WindowPlacement placement, string[] hidden)
+    {
+        settings = settings with { Window = placement, HiddenColumns = hidden };
+        store.SaveSettings(settings);
+    }
+
+    public async Task Start()
+    {
+        await Safe(Recover(show: false));
+        if (Profiles.Count == 1 && ActiveProfile is null)
+            ActiveProfile = Profiles[0];
+    }
+
+    private void ConfigurationChanged()
+    {
+        if (!loadingProfile)
+            ClearSession();
+    }
+
+    private void ClearSession()
+    {
+        session = null;
+        sessionApplied = false;
+        expanded.Clear();
+        resultIds = [];
+        Rows = [];
+        highlighted = [];
+        Summary = "Compare the selected folders to review proposed changes.";
+        Selection = "No changes selected";
+        Notify(nameof(PageLabel));
+        CommandManager.InvalidateRequerySuggested();
+    }
+
+    private void ScheduleFilter()
+    {
+        filterTimer.Stop();
+        filterTimer.Start();
+    }
+
+    private void ScheduleVolume()
+    {
+        volumeTimer.Stop();
+        volumeTimer.Start();
+    }
+
+    private async Task RefreshVolume()
+    {
+        if (Busy)
+            return;
+        var text = BackupPath;
+        var saved = ActiveProfile;
+        try
+        {
+            var result = await Task.Run(() =>
+            {
+                if (string.IsNullOrWhiteSpace(text) && saved?.Destination is null)
+                    return ((Endpoint?)null, (VolumeDetails?)null);
+                var endpoint = string.IsNullOrWhiteSpace(text) ? disk.Resolve(saved!.Destination!) : disk.Identify(text.Trim());
+                return (endpoint, disk.Details(endpoint));
+            });
+            if (text != BackupPath || saved != ActiveProfile || Busy)
+                return;
+            if (result.Item1 is { } target && result.Item2 is { } details)
+            {
+                if (string.IsNullOrWhiteSpace(text))
+                    ShowBackupPath(target.DisplayPath);
+                VolumeText = VolumeLabel(details) + (saved?.Destination is { } binding && binding != target.Binding ? " · Rebind required" : "");
+            }
+            else
+                VolumeText = "Choose a backup folder to identify its volume.";
+        }
+        catch (Exception failure) when (failure is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            if (text == BackupPath && saved == ActiveProfile && Idle)
+                VolumeText = failure.Message;
+        }
+    }
+
+    private static string VolumeLabel(VolumeDetails details) =>
+        $"{(string.IsNullOrWhiteSpace(details.Label) ? "Backup volume" : details.Label)} · {details.Key.FileSystem} · " +
+        $"{details.Key.Serial:X8} · {Text.Bytes(details.AvailableBytes)} free";
+
+    private void ShowBackupPath(string path)
+    {
+        backupPath = path;
+        Notify(nameof(BackupPath));
+    }
+
+    private ComparisonOptions CurrentComparison()
+    {
+        int? limit = Depth.Depth;
+        if (Depth.Custom)
+        {
+            if (!int.TryParse(CustomDepth, out var value) || value < 1)
+                throw new ArgumentException("Enter a custom depth from 1 to 32,767.");
+            limit = value;
+        }
+        var options = comparison with { Mode = Mode, Depth = limit };
+        options.Validate();
+        return options;
+    }
+
+    private Endpoint ResolveBackup(string input, Profile? profile)
+    {
+        if (profile?.Destination is not { } binding)
+            return disk.Identify(input.Trim());
+        var resolved = disk.Resolve(binding);
+        if (!string.IsNullOrWhiteSpace(input) && !string.Equals(input.Trim(), resolved.DisplayPath, StringComparison.OrdinalIgnoreCase))
+        {
+            // A stale drive letter may belong to a different disk. Follow only the saved physical binding.
+            var oldDrive = Path.GetPathRoot(input.Trim());
+            var relative = oldDrive is null ? "" : input.Trim()[oldDrive.Length..].TrimEnd('\\');
+            if (!string.Equals(relative, binding.RelativeRoot, StringComparison.OrdinalIgnoreCase))
+                throw new SafetyException("The edited backup location requires explicit profile rebinding.");
+        }
+        return resolved;
+    }
+
+    private async Task Compare(bool integrity = false)
+    {
+        var options = CurrentComparison();
+        if (integrity)
+            options = options with { Mode = ComparisonMode.Strict, Depth = null };
+        var original = OriginalPath;
+        var backup = BackupPath;
+        var profile = ActiveProfile;
+        ClearSession();
+        ResultTab = 0;
+        ComparisonSession? scanned = null;
+        VolumeDetails? volume = null;
+        var interrupted = false;
+        try
+        {
+            await Track((operation, tracker) =>
+            {
+                tracker.Observe(OperationPhase.Discovering, original);
+                var source = disk.Identify(original.Trim());
+                var target = ResolveBackup(backup, profile);
+                WindowsFileSystem.ValidateRoots(source, target);
+                volume = disk.Details(target);
+                scanned = new(source, target, options);
+                comparisonService.Scan(scanned, 0, options.Depth ?? int.MaxValue, operation, tracker, partial =>
+                {
+                    var preview = partial.Children(0).Take(100).Select(id =>
+                        new ResultRow(partial.Get(id), partial.GetPath(id), false, false, (_, _) => { })).ToArray();
+                    _ = dispatcher.BeginInvoke(DispatcherPriority.Background, () =>
+                    {
+                        if (Busy && session is null)
+                            Rows = preview;
+                    });
+                });
+                return true;
+            });
+        }
+        catch (OperationCanceledException)
+        {
+            interrupted = true;
+        }
+        if (scanned is not null)
+        {
+            session = scanned;
+            ShowBackupPath(scanned.Backup.DisplayPath);
+            if (volume is not null)
+                VolumeText = VolumeLabel(volume);
+            await RefreshRows(resetPage: true, counts: true);
+            if (!interrupted && profile is not null)
+                UpdateProfile(profile with { LastCompared = DateTimeOffset.UtcNow });
+        }
+        Status = interrupted ? "Comparison cancelled. Discovered results are partial." :
+            integrity ? "SHA-256 integrity comparison finished." : "Comparison finished.";
+    }
+
+    private async Task CompareAll()
+    {
+        var profiles = Profiles.ToArray();
+        var summaries = new List<string>();
+        var succeeded = new List<Guid>();
+        ComparisonSession? retained = null;
+        Profile? retainedProfile = null;
+        var current = ActiveProfile;
+        try
+        {
+            await Track((operation, tracker) =>
+            {
+                foreach (var profile in profiles)
+                {
+                    operation.Checkpoint();
+                    try
+                    {
+                        tracker.Observe(OperationPhase.Discovering, profile.Name);
+                        var source = disk.Identify(profile.OriginalPath);
+                        var backup = disk.Resolve(profile.Destination!);
+                        WindowsFileSystem.ValidateRoots(source, backup);
+                        var compared = comparisonService.Compare(source, backup, profile.Comparison, operation, tracker);
+                        var counts = compared.Summarize();
+                        summaries.Add($"{profile.Name} · {(counts.Complete ? "Complete" : "Partial")} · " +
+                            $"{counts[ComparisonStatus.New]:N0} new · {counts[ComparisonStatus.Modified]:N0} modified · " +
+                            $"{counts[ComparisonStatus.Error]:N0} errors");
+                        succeeded.Add(profile.Id);
+                        if (retained is null || profile.Id == current?.Id)
+                        {
+                            retained = compared;
+                            retainedProfile = profile;
+                        }
+                    }
+                    catch (Exception failure) when (failure is IOException or ArgumentException or UnauthorizedAccessException)
+                    {
+                        summaries.Add($"{profile.Name} · {failure.Message}");
+                    }
+                }
+                return true;
+            });
+        }
+        catch (OperationCanceledException)
+        {
+            summaries.Add("Remaining comparisons cancelled.");
+        }
+        if (retained is not null)
+        {
+            ActiveProfile = retainedProfile;
+            ClearSession();
+            session = retained;
+            ShowBackupPath(retained.Backup.DisplayPath);
+            ScheduleVolume();
+            await RefreshRows(true, true);
+        }
+        foreach (var profile in profiles.Where(item => succeeded.Contains(item.Id)))
+            UpdateProfile(profile with { LastCompared = DateTimeOffset.UtcNow }, persist: false);
+        store.SaveProfiles(Profiles);
+        Status = $"Compared {succeeded.Count:N0} of {profiles.Length:N0} profiles.";
+        dialogs.Read("Profile comparison results", string.Join("\n", summaries));
+    }
+
+    private async Task RefreshRows(bool resetPage = false, bool counts = false)
+    {
+        if (session is not { } current)
+            return;
+        var query = new ResultQuery(Search.Trim(), Filter.Status, Flat, sort, descending);
+        var folders = expanded.ToHashSet();
+        var request = ++projection;
+        var revision = current.Revision;
+        var index = await Task.Run(() =>
+        {
+            lock (modelGate)
+                return query.Build(current, folders);
+        });
+        if (request != projection || current != session || revision != current.Revision || Busy)
+            return;
+        resultIds = index;
+        if (resetPage)
+            page = 0;
+        page = Math.Clamp(page, 0, Math.Max(0, PageCount - 1));
+        var pageItems = index.Skip(page * settings.PageSize).Take(settings.PageSize).ToArray();
+        var flatView = query.Flat || query.Status.HasValue || query.Search.Length != 0;
+        Rows = pageItems.Select(id => new ResultRow(current.Get(id), current.GetPath(id), folders.Contains(id), flatView,
+            (item, pick) => _ = Safe(Select([item], pick, subtree: true)))).ToArray();
+        if (counts)
+        {
+            var stats = await Task.Run(() =>
+            {
+                lock (modelGate)
+                    return (current.Summarize(), SelectionDetails(current));
+            });
+            if (request == projection && current == session && revision == current.Revision)
+            {
+                var totals = stats.Item1;
+                Summary = $"{(totals.Complete ? "Complete" : "Partial")} totals  ·  " +
+                    $"New {totals[ComparisonStatus.New] + totals[ComparisonStatus.NewDirectory]:N0}  ·  " +
+                    $"Modified {totals[ComparisonStatus.Modified]:N0}  ·  Different {totals[ComparisonStatus.Different]:N0}  ·  " +
+                    $"Unchanged {totals.Unchanged:N0}  ·  Backup only {totals[ComparisonStatus.BackupOnly]:N0}\n" +
+                    $"Conflicts {totals[ComparisonStatus.Conflict]:N0}  ·  Inaccessible {totals[ComparisonStatus.Error]:N0}  ·  " +
+                    $"Excluded {totals[ComparisonStatus.Excluded]:N0}  ·  Unscanned {totals[ComparisonStatus.Unscanned]:N0}";
+                Selection = stats.Item2;
+            }
+        }
+        Notify(nameof(PageLabel));
+        CommandManager.InvalidateRequerySuggested();
+    }
+
+    private static string SelectionDetails(ComparisonSession current)
+    {
+        long files = 0, folders = 0, bytes = 0;
+        foreach (var id in current.Traverse())
+        {
+            var entry = current.Get(id);
+            if (entry.Original is not { } original || !entry.Eligible)
+                continue;
+            if (original.IsDirectory)
+            {
+                if (entry.SelectedCount > 0)
+                    folders++;
+            }
+            else if (entry.Selected)
+            {
+                files++;
+                bytes = checked(bytes + original.Size);
+            }
+        }
+        return files + folders == 0 ? "No changes selected" :
+            $"{files:N0} files · {folders:N0} folders · {Text.Bytes(bytes)} incoming · " +
+            $"Space to budget approximately {Text.Bytes(checked(bytes + (folders * 4096) + (16L << 20)))}";
+    }
+
+    private async Task Select(int[] ids, bool? value, bool subtree)
+    {
+        if (Busy || session is not { } current || ids.Length == 0)
+            return;
+        Busy = true;
+        try
+        {
+            await Task.Run(() =>
+            {
+                lock (modelGate)
+                    current.Select(ids.Where(current.Contains), value, subtree);
+            });
+        }
+        finally
+        {
+            Busy = false;
+        }
+        await RefreshRows(counts: true);
+    }
+
+    private async Task SelectFiltered(bool? value)
+    {
+        var current = session!;
+        var candidates = new ResultQuery(Search.Trim(), Filter.Status, true, ResultField.Name, false);
+        await Track((operation, tracker) =>
+        {
+            tracker.Observe(OperationPhase.Planning, "Filtered results");
+            var ids = candidates.Build(current, expanded, operation.Token);
+            current.SelectAll(ids, value);
+            return true;
+        });
+        await RefreshRows(counts: true);
+    }
+
+    private async Task SelectStatus()
+    {
+        if (Filter.Status is null)
+            throw new ArgumentException("Choose a status before selecting by status.");
+        await SelectFiltered(true);
+    }
+
+    private Task SelectHighlighted(bool? value) => Select([.. highlighted], value, subtree: true);
+
+    private async Task ToggleFolder(ResultRow? item)
+    {
+        if (item is null || !item.CanExpand || session is not { } current || !current.Contains(item.Id))
+            return;
+        if (!expanded.Add(item.Id))
+        {
+            expanded.Remove(item.Id);
+            await RefreshRows();
+            return;
+        }
+        highlighted = [item.Id];
+        if (item.Entry.Scan is ScanState.Unscanned or ScanState.Failed)
+            await OnDemand("immediate");
+        else
+            await RefreshRows();
+    }
+
+    private async Task OnDemand(string action)
+    {
+        var current = session!;
+        var items = highlighted.Length == 0 ? new[] { 0 } : highlighted.Where(current.Contains).ToArray();
+        var interrupted = false;
+        try
+        {
+            await Track((operation, tracker) =>
+            {
+                var verifyTargets = new HashSet<int>();
+                foreach (var id in items)
+                {
+                    operation.Checkpoint();
+                    if (!current.Contains(id))
+                        continue;
+                    var item = current.Get(id);
+                    if (action == "rescan")
+                        comparisonService.Rescan(current, id, operation, tracker);
+                    else if (item.IsDirectory && item.Result.Action is not ProposedAction.Block && item.Scan != ScanState.Excluded)
+                    {
+                        if (action == "extend")
+                            comparisonService.Extend(current, id, operation, tracker);
+                        else
+                            comparisonService.Scan(current, id, action == "immediate" ? 1 : int.MaxValue, operation, tracker);
+                        if (action == "prepare")
+                            current.Select([id], include: true, subtree: true);
+                        if (action == "verify")
+                            verifyTargets.UnionWith(current.Traverse(id));
+                    }
+                    else if (action == "verify")
+                        verifyTargets.Add(id);
+                }
+                if (verifyTargets.Count > 0)
+                    comparisonService.Verify(current, verifyTargets, operation, tracker);
+                return true;
+            });
+        }
+        catch (OperationCanceledException)
+        {
+            interrupted = true;
+        }
+        sessionApplied = false;
+        if (action is "immediate" or "extend" or "recursive" or "prepare")
+            foreach (var id in items)
+                expanded.Add(id);
+        Status = interrupted ? "Operation cancelled. Review partial results." : "Comparison results updated.";
+        await RefreshRows(counts: true);
+    }
+
+    private async Task ExcludeRows()
+    {
+        var current = session!;
+        foreach (var item in highlighted.Where(current.Contains))
+            current.Exclude(item);
+        comparison = current.Options;
+        Notify(nameof(OptionsText));
+        await RefreshRows(counts: true);
+    }
+
+    private async Task ApproveRows()
+    {
+        var current = session!;
+        var ids = highlighted.Where(id => current.Contains(id) && current.Get(id).Result.Action == ProposedAction.Review).ToArray();
+        if (ids.Length == 0)
+            throw new ArgumentException("Select a file marked Review.");
+        if (!dialogs.Confirm("Review backup conflicts",
+            $"Allow replacing {ids.Length:N0} reviewed backup files? Review entries can include newer backup copies. Application still requires a separate approval.", "Select reviewed files"))
+            return;
+        foreach (var id in ids)
+            current.ApproveReview(id);
+        await RefreshRows(counts: true);
+    }
+
+    private async Task Apply(bool dry, bool retry = false)
+    {
+        var current = session!;
+        if (copy.PreserveVersions && ActiveProfile is null)
+            throw new ArgumentException("Save a named profile before using version preservation.");
+        var options = copy;
+        var profile = ActiveProfile;
+        var previous = lastReport;
+        var plan = await Track((operation, tracker) =>
+        {
+            tracker.Observe(OperationPhase.Planning, current.Backup.DisplayPath);
+            var cluster = disk.Details(current.Backup).AllocationUnit;
+            if (retry && previous is not null)
+            {
+                var indices = Enumerable.Range(0, previous.Results.Length)
+                    .Where(index => previous.Results[index] != RunStatus.Completed).ToHashSet();
+                return PlanBuilder.Retry(previous.Plan, indices, cluster);
+            }
+            return PlanBuilder.Build(current, profile?.Id ?? adhoc, options, cluster, operation.Token);
+        });
+        if (plan.Operations.IsDefaultOrEmpty)
+            throw new ArgumentException("Choose approved changes first.");
+        if (dry)
+        {
+            SetReport(await Track((operation, tracker) => engine.DryRun(plan, operation, tracker)));
+            return;
+        }
+        if (!dialogs.ConfirmPlan(plan, retry))
+            return;
+        var approval = plan.Approve(current);
+        var report = await Track((operation, tracker) => engine.Execute(approval, operation, tracker), plan);
+        sessionApplied = true;
+        SetReport(report);
+        if (report.Successful && !plan.Summary.Partial && profile is not null)
+            UpdateProfile(profile with { LastSynchronized = DateTimeOffset.UtcNow });
+    }
+
+    private void SetReport(RunReport report)
+    {
+        lastReport = report;
+        var counts = report.Results.GroupBy(result => result).ToDictionary(group => group.Key, group => group.LongCount());
+        ReportSummary = $"{(report.DryRun ? "Dry run" : "Backup")} · {(report.Interrupted ? "Interrupted" : "Finished")} · " +
+            $"{counts.GetValueOrDefault(RunStatus.Completed):N0} {(report.DryRun ? "validated" : "completed")} · " +
+            $"{counts.GetValueOrDefault(RunStatus.Failed):N0} failed · {counts.GetValueOrDefault(RunStatus.Skipped):N0} skipped · " +
+            $"{counts.GetValueOrDefault(RunStatus.Pending):N0} pending" +
+            (report.Plan.Summary.Partial ? " · Partial comparison" : "") +
+            (report.OmittedIssues > 0 ? $" · {report.OmittedIssues:N0} additional messages omitted" : "");
+        Notify(nameof(ReportSummary));
+        Notify(nameof(Issues));
+        ResultTab = 1;
+        Status = ReportSummary;
+        CommandManager.InvalidateRequerySuggested();
+    }
+
+    private async Task SaveProfile(bool create, bool rebind = false)
+    {
+        var existing = create ? null : ActiveProfile;
+        var name = rebind ? existing?.Name : dialogs.Name(existing is null ? "Save new profile" : "Edit profile", existing?.Name ?? "Backup");
+        if (name is null)
+            return;
+        var paths = (OriginalPath, BackupPath);
+        var options = CurrentComparison();
+        var target = await Track((operation, tracker) =>
+        {
+            var original = disk.Identify(paths.OriginalPath.Trim());
+            var backup = string.IsNullOrWhiteSpace(paths.BackupPath) && existing?.Destination is { } bound ?
+                disk.Resolve(bound) : disk.Identify(paths.BackupPath.Trim());
+            WindowsFileSystem.ValidateRoots(original, backup);
+            return (original, backup, disk.Details(backup));
+        });
+        if (existing?.Destination is { } prior && target.backup.Binding != prior && !dialogs.Confirm("Rebind backup volume",
+            $"Profile {name}\n\nReplacement location  {target.backup.DisplayPath}\n{VolumeLabel(target.Item3)}\n\nFuture comparisons will use this volume and folder.",
+            "Rebind profile"))
+            return;
+        var profile = (existing ?? new Profile()) with
+        {
+            Name = name, OriginalPath = target.original.DisplayPath, Destination = target.backup.Binding,
+            Comparison = options, Copy = copy
+        };
+        UpdateProfile(profile);
+        if (existing is null)
+            ActiveProfile = profile;
+        if (rebind || (existing is not null && existing.Destination != profile.Destination))
+            ClearSession();
+        ShowBackupPath(target.backup.DisplayPath);
+        VolumeText = VolumeLabel(target.Item3);
+        Status = $"Saved profile {name}.";
+    }
+
+    private void UpdateProfile(Profile value, bool persist = true)
+    {
+        var wasActive = ActiveProfile?.Id == value.Id;
+        loadingProfile = true;
+        try
+        {
+            var previous = Profiles.FirstOrDefault(item => item.Id == value.Id);
+            if (previous is not null)
+                Profiles[Profiles.IndexOf(previous)] = value;
+            else
+                Profiles.Add(value);
+            if (wasActive)
+            {
+                activeProfile = value;
+                Notify(nameof(ActiveProfile));
+            }
+            if (persist)
+                store.SaveProfiles(Profiles);
+        }
+        finally
+        {
+            loadingProfile = false;
+        }
+    }
+
+    private Task DuplicateProfile()
+    {
+        var current = ActiveProfile!;
+        var name = dialogs.Name("Duplicate profile", current.Name + " copy");
+        if (name is not null)
+        {
+            var duplicate = current with { Id = Guid.NewGuid(), Name = name, LastCompared = null, LastSynchronized = null };
+            UpdateProfile(duplicate);
+            ActiveProfile = duplicate;
+            Status = $"Created profile {name}.";
+        }
+        return Task.CompletedTask;
+    }
+
+    private Task DeleteProfile()
+    {
+        var profile = ActiveProfile!;
+        if (dialogs.Confirm("Delete profile", $"Delete {profile.Name} from CopyKeel? Its backup files and versions stay on disk.", "Delete profile"))
+        {
+            Profiles.Remove(profile);
+            ActiveProfile = null;
+            store.SaveProfiles(Profiles);
+            Status = $"Deleted profile {profile.Name}.";
+        }
+        return Task.CompletedTask;
+    }
+
+    private async Task Import()
+    {
+        if (dialogs.OpenProfile() is not { } file)
+            return;
+        var imported = await Track((operation, tracker) => LocalState.Import(file));
+        UpdateProfile(imported);
+        ActiveProfile = imported;
+        Status = $"Imported profile {imported.Name}.";
+    }
+
+    private async Task ExportProfile()
+    {
+        var profile = ActiveProfile!;
+        if (dialogs.Save("Export profile", "CopyKeel-profile.json", "JSON (*.json)|*.json") is not { } file)
+            return;
+        var target = ExportTarget(file);
+        await Track((operation, tracker) => { ReportWriter.Profile(target.Folder, target.Name, profile); return true; });
+        Status = $"Profile exported to {file}.";
+    }
+
+    private async Task ExportReport()
+    {
+        if (dialogs.Save("Export current report", "CopyKeel-report.csv", "CSV (*.csv)|*.csv|JSON (*.json)|*.json|Text (*.txt)|*.txt") is not { } file)
+            return;
+        var target = ExportTarget(file);
+        var format = Path.GetExtension(file).ToLowerInvariant() switch
+        {
+            ".json" => ReportFormat.Json, ".txt" => ReportFormat.Text, _ => ReportFormat.Csv
+        };
+        var report = ResultTab == 1 ? lastReport : null;
+        var current = session;
+        await Track((operation, tracker) =>
+        {
+            if (report is not null)
+                ReportWriter.Run(target.Folder, target.Name, format, report, operation.Token);
+            else if (current is not null)
+                ReportWriter.Comparison(target.Folder, target.Name, format, current, operation.Token);
+            return true;
+        });
+        Status = $"Report exported to {file}.";
+    }
+
+    private (Endpoint Folder, string Name) ExportTarget(string file)
+    {
+        var directory = disk.Identify(Path.GetDirectoryName(Path.GetFullPath(file))!);
+        foreach (var source in Profiles.Select(profile => profile.OriginalPath).Append(OriginalPath)
+            .Where(path => !string.IsNullOrWhiteSpace(path)).Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            Endpoint identity;
+            try
+            {
+                identity = disk.Identify(source);
+            }
+            catch (Exception failure) when (failure is IOException or ArgumentException or UnauthorizedAccessException)
+            {
+                continue;
+            }
+            if (directory.Volume == identity.Volume && (identity.RelativeRoot.Length == 0 ||
+                identity.RelativeRoot.Equals(directory.RelativeRoot, StringComparison.OrdinalIgnoreCase) ||
+                directory.RelativeRoot.StartsWith(identity.RelativeRoot + "\\", StringComparison.OrdinalIgnoreCase)))
+                throw new SafetyException("Choose an export destination outside original data.");
+        }
+        return (directory, Path.GetFileName(file));
+    }
+
+    private async Task ViewVersions()
+    {
+        var profile = ActiveProfile!;
+        var backup = await Track((operation, tracker) =>
+        {
+            var target = disk.Resolve(profile.Destination!);
+            WindowsFileSystem.ValidateRoots(disk.Identify(profile.OriginalPath), target);
+            return target;
+        });
+        var inventory = await Track((operation, tracker) => versions.List(backup, profile.Id, operation.Token));
+        while (dialogs.Versions(inventory) is { } choice)
+        {
+            if (choice.Action == "Remove")
+            {
+                if (dialogs.Confirm("Remove saved version", $"Permanently remove the saved version of {choice.Item.RelativePath} from {choice.Item.SavedUtc:g} UTC?",
+                    "Remove version"))
+                {
+                    await Track((operation, tracker) =>
+                    {
+                        using var exclusive = store.Recovery.LockForUserAction(backup);
+                        versions.Remove(backup, choice.Item);
+                        return true;
+                    });
+                }
+            }
+            else
+            {
+                var restore = choice.Action == "Restore";
+                var target = backup;
+                var relative = choice.Item.RelativePath;
+                if (!restore)
+                {
+                    if (dialogs.Save("Export saved version", Path.GetFileName(relative), "All files (*.*)|*.*") is not { } file)
+                        continue;
+                    (target, relative) = ExportTarget(file);
+                }
+                var plan = await Track((operation, tracker) => versions.PrepareTransfer(backup, choice.Item, target, relative, restore, copy));
+                if (dialogs.ConfirmPlan(plan))
+                {
+                    var approval = plan.ApproveArchiveTransfer();
+                    SetReport(await Track((operation, tracker) => engine.Execute(approval, operation, tracker), plan));
+                    if (restore)
+                        ClearSession();
+                }
+            }
+            inventory = await Track((operation, tracker) => versions.List(backup, profile.Id, operation.Token));
+        }
+    }
+
+    private async Task Advisory(bool duplicates)
+    {
+        var current = session!;
+        var hash = !duplicates && (current.Options.Mode != ComparisonMode.Fast ||
+            dialogs.Confirm("Detect renames and moves", "Hash equal-sized original-only and backup-only candidates to confirm content matches?",
+                "Confirm with SHA-256"));
+        var result = await Track((operation, tracker) =>
+            new FileAdvisories(disk).Analyze(current, duplicates, hash, operation, tracker));
+        var body = new System.Text.StringBuilder($"{result.Groups.Count:N0} groups · {(current.Get(0).Scan == ScanState.Complete ? "Complete" : "Partial")} comparison\n\n");
+        foreach (var group in result.Groups.Take(500))
+        {
+            body.AppendLine($"{group.Kind} · {Text.Bytes(group.Size)} · {group.OriginalCount:N0} original · {group.BackupCount:N0} backup");
+            foreach (var path in group.Examples)
+                body.AppendLine("  " + path);
+        }
+        if (result.Groups.Count > 500 || result.Omitted > 0)
+            body.AppendLine($"\nShowing first {Math.Min(500, result.Groups.Count):N0} groups. {result.Omitted:N0} additional entries exceeded the analysis limit.");
+        if (result.Errors.Count > 0)
+            body.AppendLine(string.Join("\n", result.Errors));
+        dialogs.Read(duplicates ? "Duplicate files" : "Rename and move candidates", body.ToString());
+    }
+
+    private async Task Recover(bool show)
+    {
+        var result = await Track((operation, tracker) => store.Recovery.Reconcile(operation.Token));
+        if (result.Warnings.Count > 0)
+        {
+            Status = $"Recovery retained {result.Warnings.Count:N0} entries that need attention.";
+            foreach (var warning in result.Warnings)
+                store.Log(warning);
+            dialogs.Read("Backup recovery", Status + "\n\n" + string.Join("\n", result.Warnings));
+        }
+        else if (show || result.Resolved > 0)
+        {
+            Status = $"Recovery reconciled {result.Resolved:N0} interrupted changes.";
+            if (show)
+                dialogs.Read("Backup recovery", Status);
+        }
+    }
+
+    private Task Browse(bool isBackup)
+    {
+        if (dialogs.Folder(isBackup ? "Choose backup folder" : "Choose original folder", isBackup ? BackupPath : OriginalPath) is { } path)
+        {
+            if (isBackup)
+                BackupPath = path;
+            else
+                OriginalPath = path;
+        }
+        return Task.CompletedTask;
+    }
+
+    private Task EditSettings()
+    {
+        if (dialogs.Settings(settings, CurrentComparison(), copy) is { } result)
+        {
+            if (result.Comparison != comparison && result.Comparison != CurrentComparison())
+                ClearSession();
+            settings = result.Settings;
+            comparison = result.Comparison;
+            copy = result.Copy;
+            store.SaveSettings(settings);
+            ((App)Application.Current).ApplyTheme(settings.Theme);
+            Notify(nameof(OptionsText));
+            ScheduleFilter();
+        }
+        return Task.CompletedTask;
+    }
+
+    private Task EditExclusions()
+    {
+        if (dialogs.Exclusions(comparison.Exclusions) is { } rules)
+        {
+            comparison = comparison with { Exclusions = rules };
+            ClearSession();
+            Notify(nameof(OptionsText));
+        }
+        return Task.CompletedTask;
+    }
+
+    private Task Explorer(bool backup)
+    {
+        var current = session!;
+        var id = highlighted.FirstOrDefault();
+        var entry = current.Get(current.Contains(id) ? id : 0);
+        var endpoint = backup ? current.Backup : current.Original;
+        var stamp = backup ? entry.Backup : entry.Original;
+        if (stamp is null || stamp.Value.Reparse)
+            throw new ArgumentException("This side has no accessible ordinary item at the selected path.");
+        var path = Path.Combine(endpoint.DisplayPath, current.GetPath(entry.Id));
+        var start = new ProcessStartInfo("explorer.exe") { UseShellExecute = true };
+        start.ArgumentList.Add(entry.IsDirectory ? path : "/select," + path);
+        Process.Start(start);
+        return Task.CompletedTask;
+    }
+
+    private async Task<T> Track<T>(Func<OperationControl, ProgressTracker, T> work, SyncPlan? plan = null)
+    {
+        if (Busy)
+            throw new InvalidOperationException("CopyKeel is already working.");
+        using var cancellation = new CancellationTokenSource();
+        cancel = cancellation;
+        var operation = new OperationControl(cancellation.Token);
+        var tracker = new ProgressTracker(plan);
+        control = operation;
+        progress = tracker;
+        Busy = true;
+        HasProgress = true;
+        RefreshProgress();
+        progressTimer.Start();
+        try
+        {
+            var value = await Task.Run(() =>
+            {
+                lock (modelGate)
+                    return work(operation, tracker);
+            });
+            tracker.Finish(!cancellation.IsCancellationRequested && (value is not RunReport report || !report.Interrupted));
+            return value;
+        }
+        finally
+        {
+            RefreshProgress();
+            progressTimer.Stop();
+            progress = null;
+            control = null;
+            cancel = null;
+            Busy = false;
+            Notify(nameof(PauseLabel));
+        }
+    }
+
+    private Task Pause()
+    {
+        if (control is { } operation && progress is { } tracker)
+        {
+            if (operation.IsPaused)
+            {
+                operation.Resume();
+                tracker.SetPaused(false);
+            }
+            else
+            {
+                operation.Pause();
+                tracker.SetPaused(true);
+            }
+            Notify(nameof(PauseLabel));
+            RefreshProgress();
+        }
+        return Task.CompletedTask;
+    }
+
+    private Task Cancel()
+    {
+        cancel?.Cancel();
+        control?.Resume();
+        progress?.SetPaused(false);
+        progress?.Observe(OperationPhase.Cancelling, "");
+        Status = "Cancelling at the next safe boundary.";
+        CommandManager.InvalidateRequerySuggested();
+        return Task.CompletedTask;
+    }
+
+    private void RefreshProgress()
+    {
+        if (progress is not { } tracker)
+            return;
+        var snapshot = tracker.Snapshot();
+        Indeterminate = snapshot.EstimatedWorkProgress is null && snapshot.Phase != OperationPhase.Finished;
+        ProgressValue = (snapshot.EstimatedWorkProgress ?? 0) * 100;
+        var phase = cancel?.IsCancellationRequested == true ? "Cancelling" : Text.Label(snapshot.Phase);
+        var estimate = snapshot.Phase == OperationPhase.Finished ? "Finished" :
+            snapshot.Stalled ? $"Waiting for storage or processing · {Text.Time(snapshot.SinceActivity)} since progress" :
+            snapshot.Phase == OperationPhase.Paused ? $"Paused · {Text.Eta(snapshot.Eta)}" :
+            snapshot.PlannedBytes > 0 || snapshot.Pending > 0 ? Text.Eta(snapshot.Eta) : "ETA unknown";
+        ProgressHeading = $"{phase}  ·  {estimate}" + (snapshot.Path.Length == 0 ? "" : $"  ·  {snapshot.Path}");
+        var finish = snapshot.Eta is { EarliestFinish: { } first, LatestFinish: { } last } ? $" · Finishes about {first:t}–{last:t}" : "";
+        ProgressDetails = $"Discovered {snapshot.Discovered:N0} · Compared {snapshot.Compared:N0} · Completed {snapshot.CommittedFiles:N0} files / {snapshot.Directories:N0} folders · " +
+            $"Pending {snapshot.Pending:N0} · Failed {snapshot.Failed:N0} · Skipped {snapshot.Skipped:N0}\n" +
+            $"Transferred {Text.Bytes(snapshot.TransferredBytes)} · Planned {Text.Bytes(snapshot.PlannedBytes)} · Committed {Text.Bytes(snapshot.CommittedBytes)} · Verified {Text.Bytes(snapshot.VerifiedBytes)}\n" +
+            $"Current file {Text.Bytes(snapshot.CurrentBytes)} / {Text.Bytes(snapshot.CurrentSize)} · Instant {Text.Rate(snapshot.InstantBytesPerSecond)} · " +
+            $"Smoothed {Text.Rate(snapshot.SmoothedBytesPerSecond)} · Average {Text.Rate(snapshot.AverageBytesPerSecond)}\n" +
+            $"{snapshot.FilesPerSecond:N1} files/s · {snapshot.DirectoriesPerSecond:N1} folders/s · Active {Text.Time(snapshot.ActiveElapsed)} · " +
+            $"Wall {Text.Time(snapshot.WallElapsed)} · Paused {Text.Time(snapshot.Paused)}{finish}";
+    }
+
+    private async Task Safe(Task work)
+    {
+        try
+        {
+            await work;
+        }
+        catch (OperationCanceledException)
+        {
+            Status = "Operation cancelled.";
+        }
+        catch (Exception failure)
+        {
+            Error(failure);
+        }
+    }
+
+    private void Error(Exception failure)
+    {
+        Status = failure.Message;
+        store.Log(failure.ToString());
+        if (session is null)
+            Rows = [];
+        CommandManager.InvalidateRequerySuggested();
+    }
+}

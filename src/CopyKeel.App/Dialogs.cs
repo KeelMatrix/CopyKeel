@@ -1,0 +1,282 @@
+using System.IO;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Data;
+using CopyKeel.Core;
+using CopyKeel.Infrastructure;
+using Microsoft.Win32;
+
+namespace CopyKeel.App;
+
+internal sealed class Dialogs(Window owner)
+{
+    public string? Folder(string title, string current)
+    {
+        var dialog = new OpenFolderDialog { Title = title };
+        if (Directory.Exists(current))
+            dialog.InitialDirectory = current;
+        return dialog.ShowDialog(owner) == true ? dialog.FolderName : null;
+    }
+
+    public string? OpenProfile()
+    {
+        var dialog = new OpenFileDialog { Title = "Import CopyKeel profile", Filter = "CopyKeel profile (*.json)|*.json" };
+        return dialog.ShowDialog(owner) == true ? dialog.FileName : null;
+    }
+
+    public string? Save(string title, string suggested, string filter)
+    {
+        var dialog = new SaveFileDialog { Title = title, Filter = filter, FileName = suggested, OverwritePrompt = false };
+        return dialog.ShowDialog(owner) == true ? dialog.FileName : null;
+    }
+
+    public bool Confirm(string title, string message, string action)
+    {
+        var (window, body, buttons) = Layout(title, 580, 255);
+        body.Children.Add(new TextBlock { Text = message, TextWrapping = TextWrapping.Wrap, LineHeight = 21 });
+        AddButton(buttons, "Cancel", () => window.DialogResult = false, cancel: true);
+        AddButton(buttons, action, () => window.DialogResult = true, primary: true);
+        return window.ShowDialog() == true;
+    }
+
+    public bool ConfirmPlan(SyncPlan plan, bool retry = false)
+    {
+        var summary = plan.Summary;
+        var options = plan.Options;
+        var details = $"Original  {plan.Original.DisplayPath}\nBackup  {plan.Backup.DisplayPath}\n\n" +
+            $"{summary.Files:N0} files · {summary.Directories:N0} folders · {summary.Reviewed:N0} reviewed replacements\n" +
+            $"Incoming {Text.Bytes(summary.Space.Incoming)} · storage growth {Text.Bytes(summary.Space.Growth)}\n" +
+            $"Peak additional space {Text.Bytes(summary.Space.Peak)} including {Text.Bytes(summary.Space.Margin)} reserve\n" +
+            $"Verification {Text.Label(options.Verification)} · Previous versions {(options.PreserveVersions ? "On" : "Off")}\n" +
+            "Duration will be estimated from measured performance once copying begins.";
+        if (summary.Warnings.Length > 0)
+            details += "\n\n" + string.Join("\n", summary.Warnings);
+        return Confirm(plan.IsArchiveTransfer ? "Approve version transfer" : retry ? "Approve remaining changes" : "Approve backup changes",
+            details, plan.IsArchiveTransfer ? "Transfer file" : "Apply changes");
+    }
+
+    public void Read(string title, string content)
+    {
+        var (window, body, buttons) = Layout(title, 720, 410);
+        var text = new TextBox
+        {
+            Text = content, IsReadOnly = true, TextWrapping = TextWrapping.Wrap, AcceptsReturn = true,
+            Height = 300, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Padding = new Thickness(12)
+        };
+        body.Children.Add(text);
+        AddButton(buttons, "Close", window.Close, cancel: true);
+        window.ShowDialog();
+    }
+
+    public string? Name(string title, string initial)
+    {
+        var (window, body, buttons) = Layout(title, 420, 135);
+        var input = Field(body, "Profile name", initial);
+        input.SelectAll();
+        window.Loaded += (_, _) => input.Focus();
+        AddButton(buttons, "Cancel", () => window.DialogResult = false, cancel: true);
+        AddButton(buttons, "Save", () =>
+        {
+            if (input.Text.Trim().Length is > 0 and <= 120)
+                window.DialogResult = true;
+        }, primary: true);
+        return window.ShowDialog() == true ? input.Text.Trim() : null;
+    }
+
+    public string[]? Exclusions(string[] initial)
+    {
+        var (window, body, buttons) = Layout("Exclusions", 560, 470);
+        var rules = Field(body, "One relative path, name, extension glob, or glob pattern per line", string.Join('\n', initial));
+        rules.AcceptsReturn = true;
+        rules.Height = 180;
+        rules.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
+        var target = Field(body, "Test relative path", @"Photos\thumb.tmp");
+        var directory = new CheckBox { Content = "Test as a folder", Margin = new Thickness(0, 0, 0, 10) };
+        body.Children.Add(directory);
+        var feedback = new TextBlock { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 5, 0, 0) };
+        body.Children.Add(feedback);
+        string[]? valid = null;
+        AddButton(buttons, "Test", () =>
+        {
+            try
+            {
+                var tester = new Exclusions(ReadRules());
+                var testPath = target.Text.Trim().Replace('/', '\\');
+                RelativePath.Validate(testPath);
+                feedback.Text = tester.Matches(testPath, directory.IsChecked == true ? FileAttributes.Directory : FileAttributes.Normal)
+                    ? "Matched. Both original and backup entries would be excluded."
+                    : "No exclusion matched this path.";
+            }
+            catch (ArgumentException failure)
+            {
+                feedback.Text = failure.Message;
+            }
+        });
+        AddButton(buttons, "Cancel", () => window.DialogResult = false, cancel: true);
+        AddButton(buttons, "Save rules", () =>
+        {
+            try
+            {
+                valid = ReadRules();
+                _ = new Exclusions(valid);
+                window.DialogResult = true;
+            }
+            catch (ArgumentException failure)
+            {
+                feedback.Text = failure.Message;
+            }
+        }, primary: true);
+        return window.ShowDialog() == true ? valid : null;
+
+        string[] ReadRules() => rules.Text.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+    }
+
+    public (AppSettings Settings, ComparisonOptions Comparison, CopyOptions Copy)? Settings(AppSettings settings, ComparisonOptions comparison, CopyOptions copy)
+    {
+        var (window, body, buttons) = Layout("CopyKeel settings", 580, 580);
+        var theme = Choice(body, "Theme", Enum.GetValues<AppTheme>(), settings.Theme);
+        var verification = Choice(body, "Copy verification", new[] { "Basic", "Size", "SHA-256" }, Text.Label(copy.Verification));
+        var page = Field(body, "Rows per page (100–2000)", settings.PageSize.ToString());
+        var tolerance = Field(body, "Timestamp tolerance in milliseconds (0–60000)", comparison.ToleranceMilliseconds.ToString());
+        var enumeration = Field(body, "Enumeration workers (1–2)", comparison.EnumerationWorkers.ToString());
+        var hashing = Field(body, "Hash workers (1–8)", comparison.HashWorkers.ToString());
+        var copies = Field(body, "Copy workers (1–8)", copy.Workers.ToString());
+        var retries = Field(body, "Transient retries (0–5)", copy.Retries.ToString());
+        var hidden = Flag("Exclude hidden files and folders", comparison.ExcludeHidden);
+        var system = Flag("Exclude system files and folders", comparison.ExcludeSystem);
+        var versions = Flag("Preserve previous backup versions", copy.PreserveVersions);
+        var feedback = new TextBlock { TextWrapping = TextWrapping.Wrap };
+        body.Children.Add(feedback);
+        (AppSettings Settings, ComparisonOptions Comparison, CopyOptions Copy)? result = null;
+        AddButton(buttons, "Reset defaults", () =>
+        {
+            theme.SelectedItem = AppTheme.System;
+            verification.SelectedIndex = 1;
+            page.Text = "500";
+            tolerance.Text = "2000";
+            enumeration.Text = hashing.Text = copies.Text = "1";
+            retries.Text = "2";
+            hidden.IsChecked = system.IsChecked = versions.IsChecked = false;
+        });
+        AddButton(buttons, "Cancel", () => window.DialogResult = false, cancel: true);
+        AddButton(buttons, "Save", () =>
+        {
+            try
+            {
+                var nextSettings = settings with { Theme = (AppTheme)theme.SelectedItem, PageSize = int.Parse(page.Text) };
+                var nextComparison = comparison with
+                {
+                    ToleranceMilliseconds = int.Parse(tolerance.Text), HashWorkers = int.Parse(hashing.Text),
+                    EnumerationWorkers = int.Parse(enumeration.Text), ExcludeHidden = hidden.IsChecked == true,
+                    ExcludeSystem = system.IsChecked == true
+                };
+                var nextCopy = copy with { Workers = int.Parse(copies.Text), Retries = int.Parse(retries.Text),
+                    Verification = (VerificationMode)verification.SelectedIndex, PreserveVersions = versions.IsChecked == true };
+                nextSettings.Validate();
+                nextComparison.Validate();
+                nextCopy.Validate();
+                result = (nextSettings, nextComparison, nextCopy);
+                window.DialogResult = true;
+            }
+            catch (Exception failure) when (failure is ArgumentException or FormatException or OverflowException)
+            {
+                feedback.Text = failure.Message;
+            }
+        }, primary: true);
+        return window.ShowDialog() == true ? result : null;
+
+        CheckBox Flag(string label, bool value)
+        {
+            var check = new CheckBox { Content = label, IsChecked = value, Margin = new Thickness(0, 2, 0, 4) };
+            body.Children.Add(check);
+            return check;
+        }
+    }
+
+    public (SavedVersion Item, string Action)? Versions(VersionInventory inventory)
+    {
+        var (window, body, buttons) = Layout("Previous backup versions", 820, 530);
+        body.Children.Add(new TextBlock
+        {
+            Text = $"{inventory.Versions.Count:N0} saved versions. Restore writes to the backup location.",
+            TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 10)
+        });
+        var grid = new DataGrid
+        {
+            AutoGenerateColumns = false, IsReadOnly = true, ItemsSource = inventory.Versions,
+            Height = 345, EnableRowVirtualization = true, SelectionMode = DataGridSelectionMode.Single
+        };
+        grid.Columns.Add(new DataGridTextColumn { Header = "Backup relative path", Binding = new Binding("RelativePath"),
+            Width = new DataGridLength(1, DataGridLengthUnitType.Star) });
+        grid.Columns.Add(new DataGridTextColumn { Header = "Saved (UTC)", Binding = new Binding("SavedUtc") { StringFormat = "yyyy-MM-dd HH:mm:ss" } });
+        grid.Columns.Add(new DataGridTextColumn { Header = "Bytes", Binding = new Binding("Bytes") { StringFormat = "N0" } });
+        body.Children.Add(grid);
+        if (inventory.Warnings.Count > 0)
+            body.Children.Add(new TextBlock { Text = string.Join("\n", inventory.Warnings.Take(3)), TextWrapping = TextWrapping.Wrap });
+        (SavedVersion, string)? result = null;
+        AddButton(buttons, "Close", window.Close, cancel: true);
+        AddButton(buttons, "Clean up", () => Choose("Remove"));
+        AddButton(buttons, "Export…", () => Choose("Export"));
+        AddButton(buttons, "Restore to backup…", () => Choose("Restore"), primary: true);
+        return window.ShowDialog() == true ? result : null;
+
+        void Choose(string action)
+        {
+            if (grid.SelectedItem is SavedVersion version)
+            {
+                result = (version, action);
+                window.DialogResult = true;
+            }
+        }
+    }
+
+    private (Window Window, StackPanel Body, StackPanel Buttons) Layout(string title, double width, double height)
+    {
+        var window = new Window
+        {
+            Owner = owner, Title = title + " · CopyKeel", Width = width, SizeToContent = SizeToContent.Height,
+            MaxHeight = Math.Max(400, SystemParameters.WorkArea.Height - 50), MinWidth = 360, ResizeMode = ResizeMode.CanResize,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner, ShowInTaskbar = false,
+            FontFamily = owner.FontFamily, FontSize = owner.FontSize
+        };
+        window.SetResourceReference(Control.BackgroundProperty, "WindowSurface");
+        var layout = new DockPanel { Margin = new Thickness(22) };
+        var buttons = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right,
+            Margin = new Thickness(0, 16, 0, 0) };
+        DockPanel.SetDock(buttons, Dock.Bottom);
+        layout.Children.Add(buttons);
+        var heading = new TextBlock { Text = title, FontSize = 22, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, 0, 14) };
+        DockPanel.SetDock(heading, Dock.Top);
+        layout.Children.Add(heading);
+        var body = new StackPanel { MaxHeight = Math.Max(250, height) };
+        layout.Children.Add(new ScrollViewer { Content = body, VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            MaxHeight = Math.Min(height, window.MaxHeight - 145) });
+        window.Content = layout;
+        return (window, body, buttons);
+    }
+
+    private Button AddButton(Panel buttons, string label, Action action, bool primary = false, bool cancel = false)
+    {
+        var button = new Button { Content = label, IsDefault = primary, IsCancel = cancel,
+            Style = (Style)owner.FindResource(primary ? "PrimaryButton" : "ToolbarButton") };
+        button.Click += (_, _) => action();
+        buttons.Children.Add(button);
+        return button;
+    }
+
+    private static TextBox Field(Panel body, string title, string value)
+    {
+        var box = new TextBox { Text = value, Margin = new Thickness(0, 0, 0, 9) };
+        body.Children.Add(new Label { Content = title, Target = box, Padding = new Thickness(0, 0, 0, 3) });
+        body.Children.Add(box);
+        return box;
+    }
+
+    private static ComboBox Choice<T>(Panel body, string title, IEnumerable<T> choices, T selected)
+    {
+        var box = new ComboBox { ItemsSource = choices, SelectedItem = selected, Margin = new Thickness(0, 0, 0, 9) };
+        body.Children.Add(new Label { Content = title, Target = box, Padding = new Thickness(0, 0, 0, 3) });
+        body.Children.Add(box);
+        return box;
+    }
+}
