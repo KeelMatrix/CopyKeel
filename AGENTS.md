@@ -15,7 +15,7 @@ CopyKeel is a .NET 10 WPF application for manual Original → Backup synchroniza
 - Incomplete and inaccessible are explicit states. Only discovered, eligible, selected operations enter an immutable plan. Execution requires explicit approval.
 - Pin volume, root, and approved parent identities, including directories created by the plan. Skip reparse points and reject unsafe names and overlapping roots. Treat a changed identity or failed validation as a reason to recompare.
 - Stage and verify before installing a file. Keep access to the old backup through the commit boundary. Compare prepared evidence before recovery removes a rollback. Track installation separately from cleanup and never retry an installed copy against its old expectations.
-- Keep only configuration and bounded active recovery records between sessions. Recovery reconciles identified artifacts and never resumes a plan. Unidentified artifacts and ambiguous replacements require review.
+- Keep only configuration and bounded active recovery records between sessions. Recovery reconciles identified artifacts and never resumes a plan. Confirm manual moves, record their intent before changing names, and retire a recovery record only after the files are accounted for.
 
 ## Performance
 
