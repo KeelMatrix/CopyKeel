@@ -167,17 +167,30 @@ internal sealed partial class Dialogs(Window owner)
         AutomationProperties.SetLiveSetting(feedback, AutomationLiveSetting.Polite);
         var (window, body, buttons) = Layout("Settings", 580, 580, feedback);
         window.Title = "Settings";
-        var theme = Choice(body, "Theme", Enum.GetValues<AppTheme>(), settings.Theme);
-        var verification = Choice(body, "Copy verification", new[] { "Basic", "Size", "SHA-256" }, Text.Label(copy.Verification));
-        var page = Field(body, "Rows per page (100–2000)", settings.PageSize.ToString());
-        var tolerance = Field(body, "Timestamp tolerance in milliseconds (0–60000)", comparison.ToleranceMilliseconds.ToString());
-        var enumeration = Field(body, "Enumeration workers (1–2)", comparison.EnumerationWorkers.ToString());
-        var hashing = Field(body, "Hash workers (1–8)", comparison.HashWorkers.ToString());
-        var copies = Field(body, "Copy workers (1–8)", copy.Workers.ToString());
-        var retries = Field(body, "Transient retries (0–5)", copy.Retries.ToString());
-        var hidden = Flag("Exclude hidden files and folders", comparison.ExcludeHidden);
-        var system = Flag("Exclude system files and folders", comparison.ExcludeSystem);
-        var versions = Flag("Preserve previous backup versions", copy.PreserveVersions);
+        var theme = Explain(Choice(body, "Theme", Enum.GetValues<AppTheme>(), settings.Theme),
+            "System follows your Windows appearance. Light and Dark set it for CopyKeel.");
+        var verification = Explain(Choice(body, "Check copied files", new[] { "Basic", "Size", "SHA-256" }, Text.Label(copy.Verification)),
+            "Basic checks that the expected number of bytes was copied.\n" +
+            "Size adds an extra size check on the new file.\n" +
+            "SHA-256 reads the new copy again to check its contents against the original.");
+        var page = Explain(Field(body, "Results per page (100–2000)", settings.PageSize.ToString()),
+            "How many results appear before you need to switch to the next page.");
+        var tolerance = Explain(Field(body, "File time tolerance (0–60000 ms)", comparison.ToleranceMilliseconds.ToString()),
+            "Modification times within this gap count as equal during comparison. 2000 ms is 2 seconds.");
+        var enumeration = Explain(Field(body, "Folder scans at once (1–2)", comparison.EnumerationWorkers.ToString()),
+            "1 scans the original and backup one at a time. 2 can scan both at once.");
+        var hashing = Explain(Field(body, "File content checks at once (1–8)", comparison.HashWorkers.ToString()),
+            "Limits how many files CopyKeel checks at once when a comparison needs to read file contents.");
+        var copies = Explain(Field(body, "Files copied at once (1–8)", copy.Workers.ToString()),
+            "1 copies one file at a time. Higher values may be faster on SSDs and slower on hard drives.");
+        var retries = Explain(Field(body, "Copy retry attempts (0–5)", copy.Retries.ToString()),
+            "Extra tries after a temporary problem, such as a locked file. With 0, each copy gets one attempt.");
+        var hidden = Flag("Exclude hidden files and folders", comparison.ExcludeHidden,
+            "Skip items marked Hidden in Windows when comparing the original and backup.");
+        var system = Flag("Exclude system files and folders", comparison.ExcludeSystem,
+            "Skip items marked System in Windows when comparing the original and backup.");
+        var versions = Flag("Preserve previous backup versions", copy.PreserveVersions,
+            "Keep the old backup file when it is replaced. Saved versions use extra disk space.");
         AddButton(buttons, "Reset defaults", () =>
         {
             theme.SelectedItem = AppTheme.System;
@@ -188,10 +201,13 @@ internal sealed partial class Dialogs(Window owner)
             retries.Text = "2";
             hidden.IsChecked = system.IsChecked = versions.IsChecked = false;
             feedback.Text = "";
-        });
-        AddButton(buttons, "Cancel", () => window.DialogResult = false, cancel: true);
-        AddButton(buttons, "Apply", () => ApplyChanges(close: false));
-        AddButton(buttons, "Save", () => ApplyChanges(close: true), primary: true);
+        }).ToolTip = "Fill in the standard settings. Apply or Save to use them.";
+        AddButton(buttons, "Cancel", () => window.DialogResult = false, cancel: true).ToolTip =
+            "Close and discard edits made since you last applied settings.";
+        AddButton(buttons, "Apply", () => ApplyChanges(close: false)).ToolTip =
+            "Use these settings and keep this window open.";
+        AddButton(buttons, "Save", () => ApplyChanges(close: true), primary: true).ToolTip =
+            "Use these settings and close this window.";
         return window;
 
         void ApplyChanges(bool close)
@@ -223,11 +239,25 @@ internal sealed partial class Dialogs(Window owner)
             }
         }
 
-        CheckBox Flag(string label, bool value)
+        CheckBox Flag(string label, bool value, string explanation)
         {
             var check = new CheckBox { Content = label, IsChecked = value, Margin = new Thickness(0, 2, 0, 4) };
             body.Children.Add(check);
-            return check;
+            return Explain(check, explanation);
+        }
+
+        T Explain<T>(T control, string explanation) where T : Control
+        {
+            var margin = control.Margin;
+            control.Margin = new Thickness(margin.Left, margin.Top, margin.Right, 4);
+            AutomationProperties.SetHelpText(control, explanation);
+            body.Children.Add(new TextBlock
+            {
+                Text = explanation, TextWrapping = TextWrapping.Wrap,
+                Style = (Style)owner.FindResource("Caption"),
+                Margin = new Thickness(0, 0, 0, 10)
+            });
+            return control;
         }
     }
 

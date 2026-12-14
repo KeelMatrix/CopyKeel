@@ -1,4 +1,5 @@
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Interop;
 using System.Windows.Threading;
@@ -81,6 +82,15 @@ public sealed class DesktopTests
                             var scroll = Assert.Single(layout.Children.OfType<ScrollViewer>());
                             var form = Assert.IsType<StackPanel>(scroll.Content);
                             var footer = Assert.Single(layout.Children.OfType<StackPanel>());
+                            var settingsControls = form.Children.OfType<Control>()
+                                .Where(control => control is ComboBox or TextBox or CheckBox).ToArray();
+                            Assert.Equal(11, settingsControls.Length);
+                            Assert.All(settingsControls, control =>
+                            {
+                                var explanation = Assert.IsType<TextBlock>(form.Children[form.Children.IndexOf(control) + 1]);
+                                Assert.False(string.IsNullOrWhiteSpace(explanation.Text));
+                                Assert.Equal(explanation.Text, AutomationProperties.GetHelpText(control));
+                            });
                             Assert.True(scroll.ScrollableHeight > 0);
                             scroll.ScrollToBottom();
                             await dispatcher.InvokeAsync(() => { }, DispatcherPriority.ContextIdle);
@@ -89,6 +99,9 @@ public sealed class DesktopTests
                                 Equals(box.Content, "Preserve previous backup versions"));
                             var checkboxBottom = versions.TranslatePoint(new Point(0, versions.ActualHeight), scroll).Y;
                             Assert.InRange(checkboxBottom, 0, scroll.ActualHeight);
+                            var lastExplanation = Assert.IsType<TextBlock>(form.Children[^1]);
+                            var explanationBottom = lastExplanation.TranslatePoint(new Point(0, lastExplanation.ActualHeight), scroll).Y;
+                            Assert.InRange(explanationBottom, 0, scroll.ActualHeight);
 
                             var pageSize = form.Children.OfType<TextBox>().First();
                             var apply = Assert.Single(footer.Children.OfType<Button>(), button => Equals(button.Content, "Apply"));
