@@ -1,6 +1,8 @@
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
+using System.Windows.Media;
 using System.Windows.Threading;
 using CopyKeel.App;
 using CopyKeel.Core;
@@ -47,6 +49,7 @@ public sealed class DesktopTests
                     var bannerTitle = Assert.IsType<TextBlock>(window.FindName("ComparisonStatusTitle"));
                     window.Show();
                     await WaitFor(() => model.Idle && !model.HasProgress);
+                    await AssertComparisonColumnsScroll(window);
 
                     Assert.Equal(Visibility.Collapsed, banner.Visibility);
                     Assert.False(profiles.IsEnabled);
@@ -140,6 +143,7 @@ public sealed class DesktopTests
                     Assert.Equal("ui-test.txt", Assert.Single(model.Rows).Name);
                     Assert.Contains("1 files", model.Selection, StringComparison.Ordinal);
                     await AssertComparisonLayout(window);
+                    await AssertComparisonColumnsScroll(window);
                     model.RunCommand("DryRun");
                     await WaitFor(() => model.ReportSummary.Contains("1 validated", StringComparison.Ordinal));
                     Assert.Equal(1, model.ResultTab);
@@ -218,6 +222,51 @@ public sealed class DesktopTests
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
             while (!condition())
                 await Task.Delay(25, timeout.Token);
+        }
+    }
+
+    private static async Task AssertComparisonColumnsScroll(MainWindow window)
+    {
+        var table = Assert.IsType<DataGrid>(window.FindName("ResultGrid"));
+        await window.Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ContextIdle);
+        var scroll = Assert.Single(Descendants(table).OfType<ScrollViewer>());
+        Assert.True(scroll.ScrollableWidth > 0,
+            $"Rows: {table.Items.Count}, extent: {scroll.ExtentWidth}, viewport: {scroll.ViewportWidth}, visibility: {scroll.ComputedHorizontalScrollBarVisibility}.");
+        var scrollbar = Assert.Single(Descendants(scroll).OfType<ScrollBar>(), bar => bar.Orientation == Orientation.Horizontal);
+        Assert.True(scrollbar.IsVisible);
+        Assert.True(scrollbar.IsEnabled && scrollbar.ActualHeight > 0);
+
+        scroll.ScrollToRightEnd();
+        await window.Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ContextIdle);
+        Assert.InRange(scroll.HorizontalOffset, scroll.ScrollableWidth - 1, scroll.ScrollableWidth);
+        var lastColumn = table.Columns.Last();
+        var header = Assert.Single(Descendants(table).OfType<DataGridColumnHeader>(), item => item.Column == lastColumn);
+        var headerRight = header.TranslatePoint(new Point(header.ActualWidth, 0), table).X;
+        Assert.InRange(headerRight, header.ActualWidth, table.ActualWidth + 1);
+
+        if (!table.HasItems)
+        {
+            var extraColumns = table.Columns.Skip(5).ToArray();
+            foreach (var column in extraColumns)
+                column.Visibility = Visibility.Collapsed;
+            await window.Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ContextIdle);
+            Assert.False(scrollbar.IsVisible);
+            foreach (var column in extraColumns)
+                column.Visibility = Visibility.Visible;
+            await window.Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ContextIdle);
+            Assert.True(scrollbar.IsVisible);
+        }
+        scroll.ScrollToLeftEnd();
+
+        static IEnumerable<DependencyObject> Descendants(DependencyObject root)
+        {
+            for (var index = 0; index < VisualTreeHelper.GetChildrenCount(root); index++)
+            {
+                var child = VisualTreeHelper.GetChild(root, index);
+                yield return child;
+                foreach (var descendant in Descendants(child))
+                    yield return descendant;
+            }
         }
     }
 
