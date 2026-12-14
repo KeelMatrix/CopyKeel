@@ -166,6 +166,7 @@ public partial class MainWindow : Window
             model.ResultTab = 0;
             SearchBox.Focus();
             SearchBox.SelectAll();
+            SearchBox.BringIntoView();
             e.Handled = true;
         }
         else if (ResultGrid.IsKeyboardFocusWithin && Keyboard.FocusedElement is not ButtonBase && e.Key == Key.Space)

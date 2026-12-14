@@ -1,7 +1,6 @@
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
-using System.Windows.Interop;
 using System.Windows.Threading;
 using CopyKeel.App;
 using CopyKeel.Core;
@@ -32,9 +31,12 @@ public sealed class DesktopTests
                     app.InitializeComponent();
                     app.ApplyTheme(AppTheme.Dark);
                     var store = new LocalState(Path.Combine(root, "State"));
-                    var window = new MainWindow(store);
-                    window.ApplyTemplate();
-                    Assert.IsType<DataGrid>(window.FindName("ResultGrid"));
+                    var window = new MainWindow(store)
+                    {
+                        ShowActivated = false,
+                        ShowInTaskbar = false,
+                        Opacity = 0,
+                    };
                     var model = Assert.IsType<MainViewModel>(window.DataContext);
                     var profiles = Assert.IsType<ComboBox>(window.FindName("ProfileBox"));
                     var placeholder = Assert.IsType<TextBlock>(window.FindName("ProfilePlaceholder"));
@@ -43,7 +45,8 @@ public sealed class DesktopTests
                     var explanation = Assert.IsType<TextBlock>(window.FindName("ModeExplanation"));
                     var banner = Assert.IsType<Border>(window.FindName("ComparisonStatusBanner"));
                     var bannerTitle = Assert.IsType<TextBlock>(window.FindName("ComparisonStatusTitle"));
-                    await dispatcher.InvokeAsync(() => { }, DispatcherPriority.ContextIdle);
+                    window.Show();
+                    await WaitFor(() => model.Idle && !model.HasProgress);
 
                     Assert.Equal(Visibility.Collapsed, banner.Visibility);
                     Assert.False(profiles.IsEnabled);
@@ -71,7 +74,6 @@ public sealed class DesktopTests
                     model.ActiveProfile = null;
                     model.Profiles.Clear();
 
-                    _ = new WindowInteropHelper(window).EnsureHandle();
                     var checkSettings = dispatcher.InvokeAsync(async () =>
                     {
                         var dialog = Assert.Single(app.Windows.OfType<Window>(), candidate => candidate.Owner == window);
@@ -137,8 +139,11 @@ public sealed class DesktopTests
                     Assert.Same(app.Resources["ComparisonYellowSurface"], banner.Background);
                     Assert.Equal("ui-test.txt", Assert.Single(model.Rows).Name);
                     Assert.Contains("1 files", model.Selection, StringComparison.Ordinal);
+                    await AssertComparisonLayout(window);
                     model.RunCommand("DryRun");
                     await WaitFor(() => model.ReportSummary.Contains("1 validated", StringComparison.Ordinal));
+                    Assert.Equal(1, model.ResultTab);
+                    Assert.False(Assert.IsType<TextBox>(window.FindName("SearchBox")).IsVisible);
                     Assert.Empty(Directory.EnumerateFileSystemEntries(target));
 
                     var stale = Assert.Single(model.Rows);
@@ -214,5 +219,48 @@ public sealed class DesktopTests
             while (!condition())
                 await Task.Delay(25, timeout.Token);
         }
+    }
+
+    private static async Task AssertComparisonLayout(MainWindow window)
+    {
+        var layout = Assert.IsType<Grid>(window.Content);
+        var resultsPane = Assert.IsType<TabControl>(window.FindName("ResultsPane"));
+        var table = Assert.IsType<DataGrid>(window.FindName("ResultGrid"));
+        var sidebar = Assert.IsType<ScrollViewer>(window.FindName("ControlsScroll"));
+        var actions = Assert.IsType<Border>(window.FindName("SidebarActions"));
+        var search = Assert.IsType<TextBox>(window.FindName("SearchBox"));
+
+        Assert.Equal(new[] { "Pick", "Name", "Status", "Action" }, table.Columns.Take(4).Select(column => column.Header));
+        foreach (var (size, minimumTableShare) in new[]
+        {
+            (new Size(1300, 840), 0.70),
+            (new Size(window.MinWidth, window.MinHeight), 0.60),
+        })
+        {
+            window.Width = size.Width;
+            window.Height = size.Height;
+            await window.Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ContextIdle);
+
+            var tableBounds = Bounds(table);
+            var sidebarBounds = Bounds(sidebar);
+            var actionsBounds = Bounds(actions);
+            Assert.True(tableBounds.Right < sidebarBounds.Left);
+            Assert.True(tableBounds.Width > sidebarBounds.Width);
+            Assert.InRange(table.Columns.Take(4).Sum(column => column.ActualWidth), 400, tableBounds.Width);
+            Assert.InRange(tableBounds.Height, resultsPane.ActualHeight * minimumTableShare, resultsPane.ActualHeight);
+            Assert.True(Bounds(search).Left > tableBounds.Right);
+            Assert.True(sidebarBounds.Bottom <= actionsBounds.Top + 1);
+            Assert.True(actionsBounds.Bottom <= layout.ActualHeight + 1);
+        }
+
+        Assert.True(sidebar.ScrollableHeight > 0);
+        var pinnedActions = Bounds(actions);
+        search.BringIntoView();
+        await window.Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ContextIdle);
+        Assert.True(sidebar.VerticalOffset > 0);
+        Assert.True(Bounds(search).Bottom <= Bounds(sidebar).Bottom + 1);
+        Assert.Equal(pinnedActions, Bounds(actions));
+
+        Rect Bounds(FrameworkElement element) => new(element.TranslatePoint(new Point(), layout), element.RenderSize);
     }
 }

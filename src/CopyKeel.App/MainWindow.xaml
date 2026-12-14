@@ -11,186 +11,67 @@
         <KeyBinding Key="Enter" Modifiers="Control+Shift" Command="{Binding Commands[Apply]}"/>
         <KeyBinding Key="Escape" Command="{Binding Commands[Cancel]}"/>
     </Window.InputBindings>
-    <Grid Margin="21,15,21,10">
+    <Grid Margin="16,12,16,8" UseLayoutRounding="True">
         <Grid.RowDefinitions>
-            <RowDefinition Height="Auto"/>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="*"/>
             <RowDefinition Height="Auto"/>
-            <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="*"/>
+            <ColumnDefinition Width="12"/>
+            <ColumnDefinition Width="336"/>
+        </Grid.ColumnDefinitions>
 
-        <StackPanel Margin="0,0,0,12">
-          <DockPanel>
-            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
-                <Button Content="Compare all" Style="{StaticResource ToolbarButton}" Command="{Binding Commands[CompareAll]}"
-                        ToolTipService.ShowOnDisabled="True"
-                        ToolTip="Check each saved profile for changes without copying files."/>
-                <Button Content="Compare" Style="{StaticResource PrimaryButton}" Command="{Binding Commands[Compare]}"
-                        ToolTip="Find differences between these folders without copying files. Ctrl+Enter."/>
-            </StackPanel>
-            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                <TextBlock Text="CopyKeel" FontSize="28" FontWeight="SemiBold" Margin="0,0,23,0" VerticalAlignment="Center"/>
-                <Grid Width="168" VerticalAlignment="Center">
-                    <ComboBox x:Name="ProfileBox" ItemsSource="{Binding Profiles}" SelectedItem="{Binding ActiveProfile}"
-                              DisplayMemberPath="Name" AutomationProperties.Name="Saved backup profile"
-                              ToolTipService.ShowOnDisabled="True"
-                              ToolTip="Load saved folders and settings. Use the Profiles menu to save a setup.">
-                        <ComboBox.Style>
-                            <Style TargetType="ComboBox">
-                                <Setter Property="IsEnabled" Value="{Binding Idle}"/>
-                                <Style.Triggers>
-                                    <DataTrigger Binding="{Binding Profiles.Count}" Value="0">
-                                        <Setter Property="IsEnabled" Value="False"/>
-                                    </DataTrigger>
-                                </Style.Triggers>
-                            </Style>
-                        </ComboBox.Style>
-                    </ComboBox>
-                    <TextBlock x:Name="ProfilePlaceholder" Margin="10,0,28,0" VerticalAlignment="Center"
-                               IsHitTestVisible="False" TextTrimming="CharacterEllipsis">
-                        <TextBlock.Style>
-                            <Style TargetType="TextBlock" BasedOn="{StaticResource Caption}">
-                                <Setter Property="Text" Value="Select a saved profile"/>
-                                <Setter Property="Visibility" Value="Collapsed"/>
-                                <Style.Triggers>
-                                    <DataTrigger Binding="{Binding SelectedItem, ElementName=ProfileBox}" Value="{x:Null}">
-                                        <Setter Property="Visibility" Value="Visible"/>
-                                    </DataTrigger>
-                                    <DataTrigger Binding="{Binding Profiles.Count}" Value="0">
-                                        <Setter Property="Text" Value="No saved profiles"/>
-                                    </DataTrigger>
-                                </Style.Triggers>
-                            </Style>
-                        </TextBlock.Style>
-                    </TextBlock>
-                </Grid>
-                <Button x:Name="ProfileMenuButton" Click="Menu_Click" Content="Profiles ▾" Margin="8,0,0,0" Style="{StaticResource ToolbarButton}"
-                        ToolTip="Save, edit, import, or export a backup setup.">
-                    <Button.ContextMenu>
-                        <ContextMenu>
-                            <MenuItem Header="Save new profile…" Tag="NewProfile" Click="Action_Click"/>
-                            <MenuItem Header="Save or edit profile…" Tag="SaveProfile" Click="Action_Click"/>
-                            <MenuItem Header="Duplicate profile…" Tag="DuplicateProfile" Click="Action_Click"/>
-                            <MenuItem Header="Rebind backup location…" Tag="Rebind" Click="Action_Click"/>
-                            <Separator/>
-                            <MenuItem Header="Import profile…" Tag="Import" Click="Action_Click"/>
-                            <MenuItem Header="Export profile…" Tag="ExportProfile" Click="Action_Click"/>
-                            <Separator/>
-                            <MenuItem Header="Delete profile…" Tag="DeleteProfile" Click="Action_Click"/>
-                        </ContextMenu>
-                    </Button.ContextMenu>
-                </Button>
-                <Button Content="Settings…" Style="{StaticResource ToolbarButton}" Command="{Binding Commands[Settings]}"/>
-                <Button Click="Menu_Click" Content="Tools ▾" Style="{StaticResource ToolbarButton}"
-                        ToolTip="Verify files, find duplicates, view saved versions, or review interrupted backups.">
-                    <Button.ContextMenu>
-                        <ContextMenu>
-                            <MenuItem Header="Verify entire profile…" Tag="VerifyProfile" Click="Action_Click"/>
-                            <MenuItem Header="Find rename and move candidates…" Tag="Rename" Click="Action_Click"/>
-                            <MenuItem Header="Find duplicate originals…" Tag="Duplicates" Click="Action_Click"/>
-                            <Separator/>
-                            <MenuItem Header="Browse saved versions…" Tag="Versions" Click="Action_Click"/>
-                            <MenuItem Header="Review interrupted changes…" Tag="Recovery" Click="Action_Click"/>
-                        </ContextMenu>
-                    </Button.ContextMenu>
-                </Button>
-            </StackPanel>
-          </DockPanel>
-          <TextBlock Text="Compare two folders and copy selected changes from the original to the backup."
-                     Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="0,4,0,0"/>
+        <StackPanel Margin="0,0,0,10">
+            <TextBlock Text="CopyKeel" FontSize="27" FontWeight="SemiBold"/>
+            <TextBlock Text="Compare two folders and copy selected changes from the original to the backup."
+                       Style="{StaticResource Caption}" TextWrapping="Wrap"/>
+        </StackPanel>
+        <StackPanel Grid.Column="2" Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,0,10">
+            <Button x:Name="ProfileMenuButton" Click="Menu_Click" Content="Profiles ▾" Margin="0,0,6,0"
+                    ToolTip="Save, edit, import, or export a backup setup.">
+                <Button.ContextMenu>
+                    <ContextMenu>
+                        <MenuItem Header="Save new profile…" Tag="NewProfile" Click="Action_Click"/>
+                        <MenuItem Header="Save or edit profile…" Tag="SaveProfile" Click="Action_Click"/>
+                        <MenuItem Header="Duplicate profile…" Tag="DuplicateProfile" Click="Action_Click"/>
+                        <MenuItem Header="Rebind backup location…" Tag="Rebind" Click="Action_Click"/>
+                        <Separator/>
+                        <MenuItem Header="Import profile…" Tag="Import" Click="Action_Click"/>
+                        <MenuItem Header="Export profile…" Tag="ExportProfile" Click="Action_Click"/>
+                        <Separator/>
+                        <MenuItem Header="Delete profile…" Tag="DeleteProfile" Click="Action_Click"/>
+                    </ContextMenu>
+                </Button.ContextMenu>
+            </Button>
+            <Button Content="Settings…" Margin="0,0,6,0" Command="{Binding Commands[Settings]}"/>
+            <Button Click="Menu_Click" Content="Tools ▾"
+                    ToolTip="Verify files, find duplicates, view saved versions, or review interrupted backups.">
+                <Button.ContextMenu>
+                    <ContextMenu>
+                        <MenuItem Header="Verify entire profile…" Tag="VerifyProfile" Click="Action_Click"/>
+                        <MenuItem Header="Find rename and move candidates…" Tag="Rename" Click="Action_Click"/>
+                        <MenuItem Header="Find duplicate originals…" Tag="Duplicates" Click="Action_Click"/>
+                        <Separator/>
+                        <MenuItem Header="Browse saved versions…" Tag="Versions" Click="Action_Click"/>
+                        <MenuItem Header="Review interrupted changes…" Tag="Recovery" Click="Action_Click"/>
+                    </ContextMenu>
+                </Button.ContextMenu>
+            </Button>
         </StackPanel>
 
-        <Border Grid.Row="1" Style="{StaticResource Surface}" Margin="0,0,0,12" IsEnabled="{Binding Idle}">
-            <Grid>
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*"/>
-                    <ColumnDefinition Width="*"/>
-                    <ColumnDefinition Width="270"/>
-                </Grid.ColumnDefinitions>
-                <Grid.RowDefinitions>
-                    <RowDefinition Height="Auto"/>
-                    <RowDefinition Height="Auto"/>
-                </Grid.RowDefinitions>
-                <StackPanel Margin="0,0,12,0">
-                    <Label Content="_Original folder" Target="{Binding ElementName=OriginalPathBox}" Padding="0,0,0,5" FontWeight="SemiBold"/>
-                    <DockPanel>
-                        <Button DockPanel.Dock="Right" Content="Browse…" Command="{Binding Commands[BrowseOriginal]}" Margin="6,0,0,0"/>
-                        <TextBox x:Name="OriginalPathBox" Text="{Binding OriginalPath, UpdateSourceTrigger=PropertyChanged}" MinWidth="80"
-                                 ToolTip="Choose the source folder. CopyKeel reads files here and leaves them in place."
-                                 AutomationProperties.Name="Original folder" AllowDrop="True" PreviewDragOver="Path_DragOver" PreviewDrop="Path_Drop"/>
-                    </DockPanel>
-                </StackPanel>
-                <StackPanel Grid.Column="1" Margin="0,0,16,0">
-                    <Label Content="_Backup folder" Target="{Binding ElementName=BackupPathBox}" Padding="0,0,0,5" FontWeight="SemiBold"/>
-                    <DockPanel>
-                        <Button DockPanel.Dock="Right" Content="Browse…" Command="{Binding Commands[BrowseBackup]}" Margin="6,0,0,0"/>
-                        <TextBox x:Name="BackupPathBox" Text="{Binding BackupPath, UpdateSourceTrigger=PropertyChanged}" MinWidth="80"
-                                 ToolTip="Choose where approved files are copied. Files found only in the backup are kept."
-                                 AutomationProperties.Name="Backup folder" AllowDrop="True" PreviewDragOver="Path_DragOver" PreviewDrop="Path_Drop"/>
-                    </DockPanel>
-                </StackPanel>
-                <Grid Grid.Column="2">
-                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-                    <StackPanel Margin="0,0,8,0">
-                        <Label Content="Scan _depth" Target="{Binding ElementName=DepthBox}" Padding="0,0,0,5" FontWeight="SemiBold"/>
-                        <ComboBox x:Name="DepthBox" ItemsSource="{Binding Depths}" SelectedItem="{Binding Depth}" DisplayMemberPath="Label"
-                                  ToolTip="Choose how many levels below the selected folders to compare. Unlimited includes all nested folders."/>
-                    </StackPanel>
-                    <StackPanel Grid.Column="1">
-                        <Label Content="Comparison _mode" Target="{Binding ElementName=ModeBox}" Padding="0,0,0,5" FontWeight="SemiBold"/>
-                        <ComboBox x:Name="ModeBox" ItemsSource="{Binding Modes}" SelectedValuePath="Value"
-                                  SelectedValue="{Binding Mode, Mode=TwoWay}" DisplayMemberPath="Label"
-                                  AutomationProperties.HelpText="{Binding SelectedItem.Description, RelativeSource={RelativeSource Self}}">
-                            <ComboBox.ToolTip>
-                                <ToolTip MaxWidth="290">
-                                    <TextBlock Text="{Binding PlacementTarget.SelectedItem.Description, RelativeSource={RelativeSource AncestorType=ToolTip}}"
-                                               TextWrapping="Wrap"/>
-                                </ToolTip>
-                            </ComboBox.ToolTip>
-                            <ComboBox.ItemContainerStyle>
-                                <Style TargetType="ComboBoxItem">
-                                    <Setter Property="AutomationProperties.HelpText" Value="{Binding Description}"/>
-                                    <Setter Property="ToolTipService.Placement" Value="Right"/>
-                                    <Setter Property="ToolTipService.InitialShowDelay" Value="250"/>
-                                    <Setter Property="ToolTip">
-                                        <Setter.Value>
-                                            <ToolTip MaxWidth="290">
-                                                <TextBlock Text="{Binding PlacementTarget.DataContext.Description, RelativeSource={RelativeSource AncestorType=ToolTip}}"
-                                                           TextWrapping="Wrap"/>
-                                            </ToolTip>
-                                        </Setter.Value>
-                                    </Setter>
-                                </Style>
-                            </ComboBox.ItemContainerStyle>
-                        </ComboBox>
-                    </StackPanel>
-                </Grid>
-
-                <DockPanel Grid.Row="1" Grid.ColumnSpan="2" Margin="0,8,16,0">
-                    <Button DockPanel.Dock="Right" Content="Exclusions…" Command="{Binding Commands[Exclusions]}"
-                            VerticalAlignment="Top" Margin="12,0,0,0"
-                            ToolTip="Skip matching files or folders on both sides of the comparison."/>
-                    <TextBlock Text="{Binding VolumeText}" TextWrapping="Wrap" VerticalAlignment="Center"
-                               Style="{StaticResource Caption}" AutomationProperties.LiveSetting="Polite"/>
-                </DockPanel>
-                <DockPanel Grid.Row="1" Grid.Column="2" Margin="0,8,0,0">
-                    <TextBox DockPanel.Dock="Left" Text="{Binding CustomDepth, UpdateSourceTrigger=PropertyChanged}"
-                             Width="57" Margin="0,0,8,0" VerticalAlignment="Top"
-                             Visibility="{Binding IsCustomDepth, Converter={StaticResource VisibleWhenTrue}}"
-                             AutomationProperties.Name="Custom scan depth" ToolTip="Depth from 1 to 32767"/>
-                    <TextBlock x:Name="ModeExplanation" Text="{Binding SelectedItem.Description, ElementName=ModeBox}"
-                               Style="{StaticResource Caption}" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"/>
-                </DockPanel>
-            </Grid>
-        </Border>
-
-        <TabControl Grid.Row="2" SelectedIndex="{Binding ResultTab}" Background="{DynamicResource CardBackground}">
-            <TabItem Header="Comparison">
-                <Grid Margin="10">
-                    <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+        <TabControl x:Name="ResultsPane" Grid.Row="1" SelectedIndex="{Binding ResultTab}"
+                    Background="{DynamicResource CardBackground}" BorderBrush="{DynamicResource SubtleBorder}">
+            <TabItem x:Name="ComparisonTab" Header="Comparison">
+                <Grid Margin="8,6,8,8">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                        <RowDefinition Height="Auto"/>
+                    </Grid.RowDefinitions>
                     <StackPanel>
-                        <Border x:Name="ComparisonStatusBanner" Margin="4,2,4,10" Padding="12,8"
+                        <Border x:Name="ComparisonStatusBanner" Margin="0,0,0,6" Padding="10,6"
                                 BorderThickness="4,1,1,1" CornerRadius="5">
                             <Border.Style>
                                 <Style TargetType="Border">
@@ -225,43 +106,15 @@
                                            Style="{StaticResource Caption}" Margin="0,2,0,0"/>
                             </StackPanel>
                         </Border>
-                        <TextBlock Text="{Binding Summary}" TextWrapping="Wrap" Margin="4,2,4,8" LineHeight="19"
+                        <TextBlock Text="{Binding Summary}" Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="2,0,2,6"
                                    AutomationProperties.Name="Comparison totals"/>
                     </StackPanel>
-                    <DockPanel Grid.Row="1" Margin="2,0,2,7" IsEnabled="{Binding Idle}">
-                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
-                            <Button Content="Selection ▾" Style="{StaticResource ToolbarButton}" Click="Menu_Click"
-                                    ToolTip="Choose which proposed changes to include in the backup.">
-                                <Button.ContextMenu>
-                                    <ContextMenu>
-                                        <MenuItem Header="Select filtered results" Tag="SelectFiltered" Click="Action_Click"/>
-                                        <MenuItem Header="Clear filtered results" Tag="ClearFiltered" Click="Action_Click"/>
-                                        <MenuItem Header="Invert filtered selection" Tag="Invert" Click="Action_Click"/>
-                                        <MenuItem Header="Select current status" Tag="SelectStatus" Click="Action_Click"/>
-                                        <Separator/>
-                                        <MenuItem Header="Select highlighted rows and discovered children" Tag="SelectRows" Click="Action_Click"/>
-                                        <MenuItem Header="Clear highlighted rows and discovered children" Tag="ClearRows" Click="Action_Click"/>
-                                    </ContextMenu>
-                                </Button.ContextMenu>
-                            </Button>
-                            <Button Content="Columns ▾" Style="{StaticResource ToolbarButton}" Click="Columns_Click"
-                                    ToolTip="Show or hide columns in the comparison table."/>
-                        </StackPanel>
-                        <StackPanel Orientation="Horizontal">
-                            <Label Content="_Search" Target="{Binding ElementName=SearchBox}" VerticalAlignment="Center" Padding="0,0,6,0"/>
-                            <TextBox x:Name="SearchBox" Text="{Binding Search, UpdateSourceTrigger=PropertyChanged}" Width="190" Margin="0,0,8,0"
-                                     ToolTip="Search names and paths (Ctrl+F)"/>
-                            <ComboBox Width="145" ItemsSource="{Binding Filters}" SelectedItem="{Binding Filter}" DisplayMemberPath="Label"
-                                      AutomationProperties.Name="Comparison status filter" Margin="0,0,10,0"/>
-                            <CheckBox Content="Flat list" IsChecked="{Binding Flat}" VerticalAlignment="Center"
-                                      ToolTip="List files and folders without nesting. Search and status filters also use a flat list."/>
-                        </StackPanel>
-                    </DockPanel>
-                    <DataGrid x:Name="ResultGrid" Grid.Row="2" ItemsSource="{Binding Rows}" AutoGenerateColumns="False" IsReadOnly="False"
+                    <DataGrid x:Name="ResultGrid" Grid.Row="1" ItemsSource="{Binding Rows}" AutoGenerateColumns="False" IsReadOnly="False"
                               IsEnabled="{Binding Idle}" CanUserAddRows="False" CanUserDeleteRows="False" CanUserReorderColumns="True"
                               SelectionMode="Extended" SelectionUnit="FullRow" HeadersVisibility="Column"
                               EnableRowVirtualization="True" EnableColumnVirtualization="True" VirtualizingPanel.IsVirtualizing="True"
                               VirtualizingPanel.VirtualizationMode="Recycling" ScrollViewer.CanContentScroll="True"
+                              ScrollViewer.HorizontalScrollBarVisibility="Auto"
                               RowHeight="29" ColumnHeaderHeight="31" GridLinesVisibility="Horizontal"
                               HorizontalGridLinesBrush="{DynamicResource SubtleBorder}" BorderBrush="{DynamicResource SubtleBorder}"
                               SelectionChanged="Results_SelectionChanged" Sorting="Results_Sorting"
@@ -296,37 +149,37 @@
                                     </DataTemplate>
                                 </DataGridTemplateColumn.CellTemplate>
                             </DataGridTemplateColumn>
-                            <DataGridTemplateColumn Header="Name" Width="224" SortMemberPath="Name">
+                            <DataGridTemplateColumn Header="Name" Width="196" SortMemberPath="Name">
                                 <DataGridTemplateColumn.CellTemplate>
                                     <DataTemplate>
-                                        <StackPanel Orientation="Horizontal" Margin="{Binding Indent}">
-                                            <Button Content="{Binding Triangle}" Padding="0" Width="23" BorderThickness="0" Background="Transparent"
+                                        <DockPanel Margin="{Binding Indent}">
+                                            <Button DockPanel.Dock="Left" Content="{Binding Triangle}" Padding="0" Width="23" BorderThickness="0" Background="Transparent"
                                                     Visibility="{Binding CanExpand, Converter={StaticResource VisibleWhenTrue}}"
                                                     Command="{Binding DataContext.Commands[ToggleFolder], RelativeSource={RelativeSource AncestorType=Window}}"
                                                     CommandParameter="{Binding}" AutomationProperties.Name="{Binding Name, StringFormat=Expand or collapse {0}}"/>
-                                            <TextBlock Text="{Binding Icon}" FontFamily="Segoe MDL2 Assets" FontSize="13" VerticalAlignment="Center"
+                                            <TextBlock DockPanel.Dock="Left" Text="{Binding Icon}" FontFamily="Segoe MDL2 Assets" FontSize="13" VerticalAlignment="Center"
                                                        Foreground="{DynamicResource MutedText}" Margin="3,0,8,0"/>
                                             <TextBlock Text="{Binding Name}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
-                                        </StackPanel>
+                                        </DockPanel>
                                     </DataTemplate>
                                 </DataGridTemplateColumn.CellTemplate>
                             </DataGridTemplateColumn>
-                            <DataGridTextColumn Header="Relative path" Binding="{Binding RelativePath}" SortMemberPath="Path" Width="2*" MinWidth="135" IsReadOnly="True"/>
                             <DataGridTextColumn Header="Status" Binding="{Binding Status}" SortMemberPath="Status" Width="128" IsReadOnly="True"/>
+                            <DataGridTextColumn Header="Action" Binding="{Binding Action}" SortMemberPath="Action" Width="93" IsReadOnly="True"/>
+                            <DataGridTextColumn Header="Relative path" Binding="{Binding RelativePath}" SortMemberPath="Path" Width="218" IsReadOnly="True"/>
                             <DataGridTextColumn Header="Original size" Binding="{Binding OriginalSize}" SortMemberPath="OriginalSize" Width="92" IsReadOnly="True"/>
                             <DataGridTextColumn Header="Backup size" Binding="{Binding BackupSize}" SortMemberPath="BackupSize" Width="92" IsReadOnly="True"/>
                             <DataGridTextColumn Header="Original modified" Binding="{Binding OriginalTime}" SortMemberPath="OriginalTime" Width="135" IsReadOnly="True"/>
                             <DataGridTextColumn Header="Backup modified" Binding="{Binding BackupTime}" SortMemberPath="BackupTime" Width="135" IsReadOnly="True"/>
-                            <DataGridTextColumn Header="Action" Binding="{Binding Action}" SortMemberPath="Action" Width="93" IsReadOnly="True"/>
                             <DataGridTextColumn Header="Verification" Binding="{Binding Verified}" SortMemberPath="Verification" Width="125" IsReadOnly="True"/>
                             <DataGridTextColumn Header="Scan" Binding="{Binding Scan}" SortMemberPath="Scan" Width="88" IsReadOnly="True"/>
                         </DataGrid.Columns>
                     </DataGrid>
 
-                    <DockPanel Grid.Row="3" Margin="2,7,0,0">
+                    <DockPanel Grid.Row="2" Margin="2,5,0,0">
                         <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
-                            <Button Content="Previous" Style="{StaticResource ToolbarButton}" Command="{Binding Commands[Previous]}"/>
-                            <Button Content="Next" Style="{StaticResource ToolbarButton}" Command="{Binding Commands[Next]}"/>
+                            <Button Content="Previous" Margin="0,0,6,0" Command="{Binding Commands[Previous]}"/>
+                            <Button Content="Next" Command="{Binding Commands[Next]}"/>
                         </StackPanel>
                         <TextBlock Text="{Binding PageLabel}" Style="{StaticResource Caption}" VerticalAlignment="Center"/>
                     </DockPanel>
@@ -350,42 +203,201 @@
             </TabItem>
         </TabControl>
 
-        <Border Grid.Row="3" Style="{StaticResource Surface}" Margin="0,10,0,0" Padding="12">
-            <StackPanel>
-                <DockPanel>
-                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
-                        <Button Content="Export…" Style="{StaticResource ToolbarButton}" Command="{Binding Commands[Report]}"/>
-                        <Button Content="Retry…" Style="{StaticResource ToolbarButton}" Command="{Binding Commands[Retry]}"/>
-                        <Button Content="Dry run" Style="{StaticResource ToolbarButton}" Command="{Binding Commands[DryRun]}"
-                                ToolTipService.ShowOnDisabled="True" ToolTip="Check the selected backup plan without copying files."/>
-                        <Button Content="Apply selected changes…" Style="{StaticResource PrimaryButton}" Command="{Binding Commands[Apply]}"
+        <Border Grid.Row="1" Grid.Column="2" Style="{StaticResource Surface}" Padding="0">
+            <Grid>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="*"/>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="Auto"/>
+                </Grid.RowDefinitions>
+                <ScrollViewer x:Name="ControlsScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
+                              PanningMode="VerticalOnly" AutomationProperties.Name="Backup setup and result controls">
+                    <StackPanel Margin="12,12,12,10">
+                        <StackPanel IsEnabled="{Binding Idle}">
+                            <TextBlock Text="Backup setup" FontSize="16" FontWeight="SemiBold" Margin="0,0,0,8"/>
+                            <Grid Margin="0,0,0,10">
+                                <Grid.Style>
+                                    <Style TargetType="Grid">
+                                        <Style.Triggers>
+                                            <DataTrigger Binding="{Binding Profiles.Count}" Value="0">
+                                                <Setter Property="IsEnabled" Value="False"/>
+                                            </DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </Grid.Style>
+                                <ComboBox x:Name="ProfileBox" ItemsSource="{Binding Profiles}" SelectedItem="{Binding ActiveProfile}"
+                                          DisplayMemberPath="Name" AutomationProperties.Name="Saved backup profile"
+                                          ToolTipService.ShowOnDisabled="True"
+                                          ToolTip="Load saved folders and settings. Use the Profiles menu to save a setup."/>
+                                <TextBlock x:Name="ProfilePlaceholder" Margin="10,0,28,0" VerticalAlignment="Center"
+                                           IsHitTestVisible="False" TextTrimming="CharacterEllipsis">
+                                    <TextBlock.Style>
+                                        <Style TargetType="TextBlock" BasedOn="{StaticResource Caption}">
+                                            <Setter Property="Text" Value="Select a saved profile"/>
+                                            <Setter Property="Visibility" Value="Collapsed"/>
+                                            <Style.Triggers>
+                                                <DataTrigger Binding="{Binding SelectedItem, ElementName=ProfileBox}" Value="{x:Null}">
+                                                    <Setter Property="Visibility" Value="Visible"/>
+                                                </DataTrigger>
+                                                <DataTrigger Binding="{Binding Profiles.Count}" Value="0">
+                                                    <Setter Property="Text" Value="No saved profiles"/>
+                                                </DataTrigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </TextBlock.Style>
+                                </TextBlock>
+                            </Grid>
+
+                            <Label Content="_Original folder" Target="{Binding ElementName=OriginalPathBox}" Padding="0,0,0,4" FontWeight="SemiBold"/>
+                            <DockPanel Margin="0,0,0,8">
+                                <Button DockPanel.Dock="Right" Content="Browse…" Command="{Binding Commands[BrowseOriginal]}" Margin="6,0,0,0"/>
+                                <TextBox x:Name="OriginalPathBox" Text="{Binding OriginalPath, UpdateSourceTrigger=PropertyChanged}" MinWidth="80"
+                                         ToolTip="Choose the source folder. CopyKeel reads files here and leaves them in place."
+                                         AutomationProperties.Name="Original folder" AllowDrop="True" PreviewDragOver="Path_DragOver" PreviewDrop="Path_Drop"/>
+                            </DockPanel>
+                            <Label Content="_Backup folder" Target="{Binding ElementName=BackupPathBox}" Padding="0,0,0,4" FontWeight="SemiBold"/>
+                            <DockPanel>
+                                <Button DockPanel.Dock="Right" Content="Browse…" Command="{Binding Commands[BrowseBackup]}" Margin="6,0,0,0"/>
+                                <TextBox x:Name="BackupPathBox" Text="{Binding BackupPath, UpdateSourceTrigger=PropertyChanged}" MinWidth="80"
+                                         ToolTip="Choose where approved files are copied. Files found only in the backup are kept."
+                                         AutomationProperties.Name="Backup folder" AllowDrop="True" PreviewDragOver="Path_DragOver" PreviewDrop="Path_Drop"/>
+                            </DockPanel>
+                            <TextBlock Text="{Binding VolumeText}" TextWrapping="Wrap" Margin="0,4,0,10"
+                                       Style="{StaticResource Caption}" AutomationProperties.LiveSetting="Polite"/>
+
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Margin="0,0,8,0">
+                                    <Label Content="Scan _depth" Target="{Binding ElementName=DepthBox}" Padding="0,0,0,4" FontWeight="SemiBold"/>
+                                    <ComboBox x:Name="DepthBox" ItemsSource="{Binding Depths}" SelectedItem="{Binding Depth}" DisplayMemberPath="Label"
+                                              ToolTip="Choose how many levels below the selected folders to compare. Unlimited includes all nested folders."/>
+                                    <TextBox Text="{Binding CustomDepth, UpdateSourceTrigger=PropertyChanged}" Margin="0,4,0,0"
+                                             Visibility="{Binding IsCustomDepth, Converter={StaticResource VisibleWhenTrue}}"
+                                             AutomationProperties.Name="Custom scan depth" ToolTip="Depth from 1 to 32767"/>
+                                </StackPanel>
+                                <StackPanel Grid.Column="1">
+                                    <Label Content="Comparison _mode" Target="{Binding ElementName=ModeBox}" Padding="0,0,0,4" FontWeight="SemiBold"/>
+                                    <ComboBox x:Name="ModeBox" ItemsSource="{Binding Modes}" SelectedValuePath="Value"
+                                              SelectedValue="{Binding Mode, Mode=TwoWay}" DisplayMemberPath="Label"
+                                              AutomationProperties.HelpText="{Binding SelectedItem.Description, RelativeSource={RelativeSource Self}}">
+                                        <ComboBox.ToolTip>
+                                            <ToolTip MaxWidth="290">
+                                                <TextBlock Text="{Binding PlacementTarget.SelectedItem.Description, RelativeSource={RelativeSource AncestorType=ToolTip}}"
+                                                           TextWrapping="Wrap"/>
+                                            </ToolTip>
+                                        </ComboBox.ToolTip>
+                                        <ComboBox.ItemContainerStyle>
+                                            <Style TargetType="ComboBoxItem">
+                                                <Setter Property="AutomationProperties.HelpText" Value="{Binding Description}"/>
+                                                <Setter Property="ToolTipService.Placement" Value="Right"/>
+                                                <Setter Property="ToolTipService.InitialShowDelay" Value="250"/>
+                                                <Setter Property="ToolTip">
+                                                    <Setter.Value>
+                                                        <ToolTip MaxWidth="290">
+                                                            <TextBlock Text="{Binding PlacementTarget.DataContext.Description, RelativeSource={RelativeSource AncestorType=ToolTip}}"
+                                                                       TextWrapping="Wrap"/>
+                                                        </ToolTip>
+                                                    </Setter.Value>
+                                                </Setter>
+                                            </Style>
+                                        </ComboBox.ItemContainerStyle>
+                                    </ComboBox>
+                                </StackPanel>
+                            </Grid>
+                            <TextBlock x:Name="ModeExplanation" Text="{Binding SelectedItem.Description, ElementName=ModeBox}"
+                                       Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="0,5,0,0" AutomationProperties.LiveSetting="Polite"/>
+                            <Button Content="Exclusions…" Command="{Binding Commands[Exclusions]}" HorizontalAlignment="Left" Margin="0,8,0,0"
+                                    ToolTip="Skip matching files or folders on both sides of the comparison."/>
+                        </StackPanel>
+
+                        <Border BorderThickness="0,1,0,0" BorderBrush="{DynamicResource SubtleBorder}" Margin="0,12,0,0" Padding="0,10,0,0"
+                                Visibility="{Binding IsSelected, ElementName=ComparisonTab, Converter={StaticResource VisibleWhenTrue}}">
+                            <StackPanel IsEnabled="{Binding Idle}">
+                                <TextBlock Text="Result view" FontSize="16" FontWeight="SemiBold" Margin="0,0,0,6"/>
+                                <DockPanel Margin="0,0,0,6">
+                                    <Label Content="_Search" Target="{Binding ElementName=SearchBox}" VerticalAlignment="Center" Padding="0,0,8,0"/>
+                                    <TextBox x:Name="SearchBox" Text="{Binding Search, UpdateSourceTrigger=PropertyChanged}"
+                                             ToolTip="Search names and paths (Ctrl+F)"/>
+                                </DockPanel>
+                                <DockPanel Margin="0,0,0,6">
+                                    <CheckBox DockPanel.Dock="Right" Content="Flat list" IsChecked="{Binding Flat}" Margin="8,0,0,0" VerticalAlignment="Center"
+                                              ToolTip="List files and folders without nesting. Search and status filters also use a flat list."/>
+                                    <ComboBox ItemsSource="{Binding Filters}" SelectedItem="{Binding Filter}" DisplayMemberPath="Label"
+                                              AutomationProperties.Name="Comparison status filter" ToolTip="Show only rows with the selected status."/>
+                                </DockPanel>
+                                <UniformGrid Columns="2">
+                                    <Button Content="Selection ▾" Margin="0,0,6,0" HorizontalAlignment="Stretch" Click="Menu_Click"
+                                            ToolTip="Choose which proposed changes to include in the backup.">
+                                        <Button.ContextMenu>
+                                            <ContextMenu>
+                                                <MenuItem Header="Select filtered results" Tag="SelectFiltered" Click="Action_Click"/>
+                                                <MenuItem Header="Clear filtered results" Tag="ClearFiltered" Click="Action_Click"/>
+                                                <MenuItem Header="Invert filtered selection" Tag="Invert" Click="Action_Click"/>
+                                                <MenuItem Header="Select current status" Tag="SelectStatus" Click="Action_Click"/>
+                                                <Separator/>
+                                                <MenuItem Header="Select highlighted rows and discovered children" Tag="SelectRows" Click="Action_Click"/>
+                                                <MenuItem Header="Clear highlighted rows and discovered children" Tag="ClearRows" Click="Action_Click"/>
+                                            </ContextMenu>
+                                        </Button.ContextMenu>
+                                    </Button>
+                                    <Button Content="Columns ▾" HorizontalAlignment="Stretch" Click="Columns_Click"
+                                            ToolTip="Show or hide columns in the comparison table."/>
+                                </UniformGrid>
+                            </StackPanel>
+                        </Border>
+                        <Expander Header="Progress details" Margin="0,10,0,0"
+                                  Visibility="{Binding HasProgress, Converter={StaticResource VisibleWhenTrue}}">
+                            <TextBlock Text="{Binding ProgressDetails}" TextWrapping="Wrap" Style="{StaticResource Caption}"/>
+                        </Expander>
+                    </StackPanel>
+                </ScrollViewer>
+
+                <Border Grid.Row="1" BorderThickness="0,1,0,0" BorderBrush="{DynamicResource SubtleBorder}" Padding="12,8"
+                        Visibility="{Binding Busy, Converter={StaticResource VisibleWhenTrue}}">
+                    <StackPanel>
+                        <TextBlock Text="{Binding ProgressHeading}" TextTrimming="CharacterEllipsis" ToolTip="{Binding ProgressHeading}"/>
+                        <DockPanel Margin="0,5,0,0" MinHeight="12">
+                            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Margin="8,0,0,0">
+                                <Button Content="{Binding PauseLabel}" Margin="0,0,6,0" Command="{Binding Commands[Pause]}"/>
+                                <Button Content="Cancel" Command="{Binding Commands[Cancel]}"/>
+                            </StackPanel>
+                            <ProgressBar Height="6" Minimum="0" Maximum="100" Value="{Binding ProgressValue, Mode=OneWay}"
+                                         IsIndeterminate="{Binding Indeterminate}" Foreground="{DynamicResource KeelAccent}"
+                                         AutomationProperties.Name="Estimated overall work progress"/>
+                        </DockPanel>
+                    </StackPanel>
+                </Border>
+
+                <Border x:Name="SidebarActions" Grid.Row="2" BorderThickness="0,1,0,0" BorderBrush="{DynamicResource SubtleBorder}" Padding="12">
+                    <StackPanel>
+                        <TextBlock Text="{Binding Selection}" FontWeight="SemiBold" TextWrapping="Wrap"/>
+                        <TextBlock Text="{Binding OptionsText}" Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="0,2,0,8"/>
+                        <UniformGrid Columns="2">
+                            <Button Content="Compare" Margin="0,0,6,0" HorizontalAlignment="Stretch" Command="{Binding Commands[Compare]}" FontWeight="SemiBold"
+                                    Background="{DynamicResource KeelAccent}" BorderBrush="{DynamicResource KeelAccent}" Foreground="White"
+                                    ToolTip="Find differences between these folders without copying files. Ctrl+Enter."/>
+                            <Button Content="Compare all" HorizontalAlignment="Stretch" Command="{Binding Commands[CompareAll]}"
+                                    ToolTipService.ShowOnDisabled="True" ToolTip="Check each saved profile for changes without copying files."/>
+                        </UniformGrid>
+                        <UniformGrid Columns="3" Margin="0,6,0,0">
+                            <Button Content="Dry run" Margin="0,0,6,0" HorizontalAlignment="Stretch" Command="{Binding Commands[DryRun]}"
+                                    ToolTipService.ShowOnDisabled="True" ToolTip="Check the selected backup plan without copying files."/>
+                            <Button Content="Export…" Margin="0,0,6,0" HorizontalAlignment="Stretch" Command="{Binding Commands[Report]}"/>
+                            <Button Content="Retry…" HorizontalAlignment="Stretch" Command="{Binding Commands[Retry]}"/>
+                        </UniformGrid>
+                        <Button Content="Apply selected changes…" Margin="0,6,0,0" HorizontalAlignment="Stretch"
+                                Command="{Binding Commands[Apply]}" FontWeight="SemiBold"
+                                Background="{DynamicResource KeelAccent}" BorderBrush="{DynamicResource KeelAccent}" Foreground="White"
                                 ToolTipService.ShowOnDisabled="True"
                                 ToolTip="Review the plan and confirm which changes to copy. Ctrl+Shift+Enter."/>
                     </StackPanel>
-                    <StackPanel VerticalAlignment="Center">
-                        <TextBlock Text="{Binding Selection}" FontWeight="SemiBold" TextWrapping="Wrap"/>
-                        <TextBlock Text="{Binding OptionsText}" Style="{StaticResource Caption}" TextWrapping="Wrap"/>
-                    </StackPanel>
-                </DockPanel>
-                <StackPanel Visibility="{Binding HasProgress, Converter={StaticResource VisibleWhenTrue}}" Margin="0,9,0,0">
-                    <DockPanel Margin="0,0,0,5">
-                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
-                            <Button Content="{Binding PauseLabel}" Style="{StaticResource ToolbarButton}" Command="{Binding Commands[Pause]}"/>
-                            <Button Content="Cancel" Style="{StaticResource ToolbarButton}" Command="{Binding Commands[Cancel]}"/>
-                        </StackPanel>
-                        <TextBlock Text="{Binding ProgressHeading}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
-                                   ToolTip="{Binding ProgressHeading}" Margin="0,0,10,0"/>
-                    </DockPanel>
-                    <ProgressBar Height="6" Minimum="0" Maximum="100" Value="{Binding ProgressValue, Mode=OneWay}"
-                                 IsIndeterminate="{Binding Indeterminate}" Foreground="{DynamicResource KeelAccent}"
-                                 AutomationProperties.Name="Estimated overall work progress"/>
-                    <Expander Header="Progress details" Margin="0,4,0,0">
-                        <TextBlock Text="{Binding ProgressDetails}" TextWrapping="Wrap" Margin="9,5,0,2" Style="{StaticResource Caption}"/>
-                    </Expander>
-                </StackPanel>
-            </StackPanel>
+                </Border>
+            </Grid>
         </Border>
-        <TextBlock Grid.Row="4" Text="{Binding Status}" TextWrapping="Wrap" Margin="4,6,4,0"
+        <TextBlock Grid.Row="2" Grid.ColumnSpan="3" Text="{Binding Status}" TextTrimming="CharacterEllipsis" ToolTip="{Binding Status}" Margin="2,6,2,0"
                    Style="{StaticResource Caption}" AutomationProperties.LiveSetting="Polite"/>
     </Grid>
 </Window>
