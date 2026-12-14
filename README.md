@@ -102,3 +102,13 @@ One Release run on the development machine produced the following results. Mixed
 The NTFS fixture installed 2,001 files and 69.2 MB in 29.76 seconds with SHA-256 and zero copy errors. The simulated cache slowdown stabilized in 6.7 seconds. Median absolute ETA midpoint error was 0.6%, with 87.8% of sampled outcomes inside the displayed range. These figures describe the measured fixtures. Hardware, size distributions, cache behavior, and contention affect other workloads.
 
 Regression targets on the same development machine are under 3 seconds and 350 MiB peak for the million-entry mixed scenario, first-page projection under 500 ms on that shape, and no premature 100% progress. The deterministic slowdown trace targets a midpoint within 20% of the known remainder for three consecutive samples within 15 simulated seconds of the slowdown.
+
+## Disposable-device checklist
+
+- Create separate original and backup fixture folders on disposable storage. Keep a known-good copy elsewhere and record expected hashes for representative files.
+- On NTFS, run a dry run followed by Basic, Size, and SHA-256 copies. Check empty directories, Unicode and long names, mixed sizes, destination-only files, and rejection of a directory swapped after comparison.
+- With version preservation on, replace a fixture file, browse and export the old version, then restore it to the backup. Compare hashes and verify that the original stayed intact.
+- On a prepared exFAT and FAT32 device, test new-file copies, timestamp rounding, and conservative rejection of unsupported replacement behavior. For FAT32, dry-run a fixture above the 4 GiB minus one byte limit.
+- With CopyKeel idle, change a disposable drive's letter. Reopen the profile, check that it resolves to the same volume, and verify that a different device at the previous letter is rejected.
+- During a large copy, pause and resume, then cancel. Check acknowledged pause timing, intact previous backups, and the session report. Repeat with mixed empty, small, and large fixtures.
+- Disconnect only a disposable backup drive during a copy. Reconnect it, reconcile the recovery records, and check the final and previous contents. Repeat recovery to confirm idempotence.
