@@ -1216,19 +1216,21 @@ internal sealed class MainViewModel : Observable
 
     private Task EditSettings()
     {
-        if (dialogs.Settings(settings, CurrentComparison(), copy) is { } result)
-        {
-            if (result.Comparison != comparison && result.Comparison != CurrentComparison())
-                ClearSession();
-            settings = result.Settings;
-            comparison = result.Comparison;
-            copy = result.Copy;
-            store.SaveSettings(settings);
-            ((App)Application.Current).ApplyTheme(settings.Theme);
-            Notify(nameof(OptionsText));
-            ScheduleFilter();
-        }
+        dialogs.CreateSettingsWindow(settings, CurrentComparison(), copy, ApplySettings).ShowDialog();
         return Task.CompletedTask;
+    }
+
+    private void ApplySettings(AppSettings nextSettings, ComparisonOptions nextComparison, CopyOptions nextCopy)
+    {
+        store.SaveSettings(nextSettings);
+        if (nextComparison != comparison && nextComparison != CurrentComparison())
+            ClearSession();
+        settings = nextSettings;
+        comparison = nextComparison;
+        copy = nextCopy;
+        ((App)Application.Current).ApplyTheme(settings.Theme);
+        Notify(nameof(OptionsText));
+        ScheduleFilter();
     }
 
     private Task EditExclusions()

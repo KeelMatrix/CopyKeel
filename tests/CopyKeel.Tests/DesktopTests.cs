@@ -1,4 +1,6 @@
+using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Interop;
 using System.Windows.Threading;
 using CopyKeel.App;
 using CopyKeel.Core;
@@ -28,7 +30,8 @@ public sealed class DesktopTests
                     var app = new CopyKeel.App.App();
                     app.InitializeComponent();
                     app.ApplyTheme(AppTheme.Dark);
-                    var window = new MainWindow(new LocalState(Path.Combine(root, "State")));
+                    var store = new LocalState(Path.Combine(root, "State"));
+                    var window = new MainWindow(store);
                     window.ApplyTemplate();
                     Assert.IsType<DataGrid>(window.FindName("ResultGrid"));
                     var model = Assert.IsType<MainViewModel>(window.DataContext);
@@ -63,6 +66,51 @@ public sealed class DesktopTests
                     Assert.Equal(2, Assert.IsType<DepthChoice>(depth.SelectedItem).Depth);
                     model.ActiveProfile = null;
                     model.Profiles.Clear();
+
+                    _ = new WindowInteropHelper(window).EnsureHandle();
+                    var checkSettings = dispatcher.InvokeAsync(async () =>
+                    {
+                        var dialog = Assert.Single(app.Windows.OfType<Window>(), candidate => candidate.Owner == window);
+                        try
+                        {
+                            Assert.Equal("Settings", dialog.Title);
+                            dialog.SizeToContent = SizeToContent.Manual;
+                            dialog.Height = 380;
+                            dialog.UpdateLayout();
+                            var layout = Assert.IsType<DockPanel>(dialog.Content);
+                            var scroll = Assert.Single(layout.Children.OfType<ScrollViewer>());
+                            var form = Assert.IsType<StackPanel>(scroll.Content);
+                            var footer = Assert.Single(layout.Children.OfType<StackPanel>());
+                            Assert.True(scroll.ScrollableHeight > 0);
+                            scroll.ScrollToBottom();
+                            await dispatcher.InvokeAsync(() => { }, DispatcherPriority.ContextIdle);
+                            Assert.Equal(scroll.ScrollableHeight, scroll.VerticalOffset, precision: 2);
+                            var versions = Assert.Single(form.Children.OfType<CheckBox>(), box =>
+                                Equals(box.Content, "Preserve previous backup versions"));
+                            var checkboxBottom = versions.TranslatePoint(new Point(0, versions.ActualHeight), scroll).Y;
+                            Assert.InRange(checkboxBottom, 0, scroll.ActualHeight);
+
+                            var pageSize = form.Children.OfType<TextBox>().First();
+                            var apply = Assert.Single(footer.Children.OfType<Button>(), button => Equals(button.Content, "Apply"));
+                            pageSize.Text = "250";
+                            apply.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                            Assert.True(dialog.IsVisible);
+                            Assert.Equal(250, model.Settings.PageSize);
+                            Assert.Equal(250, store.LoadSettings().Value.PageSize);
+
+                            pageSize.Text = "400";
+                            var cancel = Assert.Single(footer.Children.OfType<Button>(), button => Equals(button.Content, "Cancel"));
+                            cancel.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                        }
+                        finally
+                        {
+                            if (dialog.IsVisible)
+                                dialog.Close();
+                        }
+                    }, DispatcherPriority.ApplicationIdle);
+                    model.RunCommand("Settings");
+                    await checkSettings.Task.Unwrap();
+                    Assert.Equal(250, model.Settings.PageSize);
 
                     model.OriginalPath = source;
                     model.BackupPath = target;

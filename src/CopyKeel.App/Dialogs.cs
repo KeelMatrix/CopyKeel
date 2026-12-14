@@ -1,5 +1,6 @@
 using System.IO;
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Data;
 using CopyKeel.Core;
@@ -155,9 +156,17 @@ internal sealed partial class Dialogs(Window owner)
         string[] ReadRules() => rules.Text.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
     }
 
-    public (AppSettings Settings, ComparisonOptions Comparison, CopyOptions Copy)? Settings(AppSettings settings, ComparisonOptions comparison, CopyOptions copy)
+    public Window CreateSettingsWindow(AppSettings settings, ComparisonOptions comparison, CopyOptions copy,
+        Action<AppSettings, ComparisonOptions, CopyOptions> apply)
     {
-        var (window, body, buttons) = Layout("CopyKeel settings", 580, 580);
+        var feedback = new TextBlock
+        {
+            TextWrapping = TextWrapping.Wrap,
+            HorizontalAlignment = HorizontalAlignment.Right
+        };
+        AutomationProperties.SetLiveSetting(feedback, AutomationLiveSetting.Polite);
+        var (window, body, buttons) = Layout("Settings", 580, 580, feedback);
+        window.Title = "Settings";
         var theme = Choice(body, "Theme", Enum.GetValues<AppTheme>(), settings.Theme);
         var verification = Choice(body, "Copy verification", new[] { "Basic", "Size", "SHA-256" }, Text.Label(copy.Verification));
         var page = Field(body, "Rows per page (100–2000)", settings.PageSize.ToString());
@@ -169,9 +178,6 @@ internal sealed partial class Dialogs(Window owner)
         var hidden = Flag("Exclude hidden files and folders", comparison.ExcludeHidden);
         var system = Flag("Exclude system files and folders", comparison.ExcludeSystem);
         var versions = Flag("Preserve previous backup versions", copy.PreserveVersions);
-        var feedback = new TextBlock { TextWrapping = TextWrapping.Wrap };
-        body.Children.Add(feedback);
-        (AppSettings Settings, ComparisonOptions Comparison, CopyOptions Copy)? result = null;
         AddButton(buttons, "Reset defaults", () =>
         {
             theme.SelectedItem = AppTheme.System;
@@ -181,9 +187,14 @@ internal sealed partial class Dialogs(Window owner)
             enumeration.Text = hashing.Text = copies.Text = "1";
             retries.Text = "2";
             hidden.IsChecked = system.IsChecked = versions.IsChecked = false;
+            feedback.Text = "";
         });
         AddButton(buttons, "Cancel", () => window.DialogResult = false, cancel: true);
-        AddButton(buttons, "Save", () =>
+        AddButton(buttons, "Apply", () => ApplyChanges(close: false));
+        AddButton(buttons, "Save", () => ApplyChanges(close: true), primary: true);
+        return window;
+
+        void ApplyChanges(bool close)
         {
             try
             {
@@ -199,15 +210,18 @@ internal sealed partial class Dialogs(Window owner)
                 nextSettings.Validate();
                 nextComparison.Validate();
                 nextCopy.Validate();
-                result = (nextSettings, nextComparison, nextCopy);
-                window.DialogResult = true;
+                apply(nextSettings, nextComparison, nextCopy);
+                if (close)
+                    window.DialogResult = true;
+                else
+                    feedback.Text = "Settings applied.";
             }
-            catch (Exception failure) when (failure is ArgumentException or FormatException or OverflowException)
+            catch (Exception failure) when (failure is ArgumentException or FormatException or OverflowException
+                or IOException or UnauthorizedAccessException)
             {
                 feedback.Text = failure.Message;
             }
-        }, primary: true);
-        return window.ShowDialog() == true ? result : null;
+        }
 
         CheckBox Flag(string label, bool value)
         {
@@ -254,7 +268,8 @@ internal sealed partial class Dialogs(Window owner)
         }
     }
 
-    private (Window Window, StackPanel Body, StackPanel Buttons) Layout(string title, double width, double height)
+    private (Window Window, StackPanel Body, StackPanel Buttons) Layout(string title, double width, double height,
+        FrameworkElement? footerStatus = null)
     {
         var window = new Window
         {
@@ -269,10 +284,15 @@ internal sealed partial class Dialogs(Window owner)
             Margin = new Thickness(0, 16, 0, 0) };
         DockPanel.SetDock(buttons, Dock.Bottom);
         layout.Children.Add(buttons);
+        if (footerStatus is not null)
+        {
+            DockPanel.SetDock(footerStatus, Dock.Bottom);
+            layout.Children.Add(footerStatus);
+        }
         var heading = new TextBlock { Text = title, FontSize = 22, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, 0, 14) };
         DockPanel.SetDock(heading, Dock.Top);
         layout.Children.Add(heading);
-        var body = new StackPanel { MaxHeight = Math.Max(250, height) };
+        var body = new StackPanel();
         layout.Children.Add(new ScrollViewer { Content = body, VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
             MaxHeight = Math.Min(height, window.MaxHeight - 145) });
         window.Content = layout;
