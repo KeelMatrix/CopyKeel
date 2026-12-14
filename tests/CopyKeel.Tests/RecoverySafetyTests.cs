@@ -1,4 +1,5 @@
 using System.Collections.Immutable;
+using System.Security.Cryptography;
 using CopyKeel.Core;
 using CopyKeel.Infrastructure;
 
@@ -55,11 +56,14 @@ public sealed class RecoverySafetyTests : IDisposable
         Assert.Equal(Fixture.Prior, File.ReadAllText(Assert.Single(Directory.GetFiles(fixture.Backup.DisplayPath, ".copykeel-rollback-*"))));
     }
 
-    [Fact]
-    public void Recorded_digest_is_required_even_if_installed_metadata_matches()
+    [Theory]
+    [InlineData(VerificationMode.Basic)]
+    [InlineData(VerificationMode.Size)]
+    [InlineData(VerificationMode.Sha256)]
+    public void Recorded_digest_is_required_even_if_installed_metadata_matches(VerificationMode mode)
     {
         var fixture = Setup();
-        Interrupt(fixture, CopyCheckpoint.InstalledRecorded, VerificationMode.Sha256);
+        Interrupt(fixture, CopyCheckpoint.InstalledRecorded, mode);
         var recordPath = Assert.Single(Directory.GetFiles(Path.Combine(root, "State", "Active"), "*.json"));
         var state = LocalState.ReadJson<ActiveMutation>(recordPath);
         File.WriteAllText(fixture.Target, new string('x', Fixture.Incoming.Length));
@@ -74,6 +78,37 @@ public sealed class RecoverySafetyTests : IDisposable
         Assert.Equal(Fixture.Prior, File.ReadAllText(Path.Combine(fixture.Backup.DisplayPath, state.RollbackName)));
     }
 
+    [Theory]
+    [InlineData(VerificationMode.Basic, true)]
+    [InlineData(VerificationMode.Size, true)]
+    [InlineData(VerificationMode.Basic, false)]
+    [InlineData(VerificationMode.Size, false)]
+    [InlineData(VerificationMode.Sha256, false)]
+    public void Interrupted_copy_records_sha256_for_replacement_or_full_verification_only(VerificationMode mode, bool replacement)
+    {
+        var fixture = Setup();
+        if (!replacement)
+            File.Delete(fixture.Target);
+        var timings = new CopyTimings();
+        Interrupt(fixture, CopyCheckpoint.InstalledRecorded, mode, timings: timings);
+
+        var recordPath = Assert.Single(Directory.GetFiles(Path.Combine(root, "State", "Active"), "*.json"));
+        var state = LocalState.ReadJson<ActiveMutation>(recordPath);
+        var original = File.ReadAllBytes(Path.Combine(fixture.Original.DisplayPath, "file.txt"));
+        var fullVerification = mode == VerificationMode.Sha256;
+        Assert.Equal(replacement || fullVerification ? Convert.ToHexString(SHA256.HashData(original)) : null, state.Sha256);
+        var verification = Assert.Single(timings.Snapshot(), timing => timing.Stage == CopyStage.Verification);
+        Assert.Equal(fullVerification ? original.LongLength : 0, verification.Bytes);
+        Assert.Equal(mode == VerificationMode.Basic ? 0 : 1, verification.Count);
+
+        var initial = fixture.State.Recovery.Reconcile();
+        Assert.Equal(1, initial.Resolved);
+        Assert.Empty(initial.Warnings);
+        Assert.Equal(0, fixture.State.Recovery.Reconcile().Resolved);
+        Assert.Equal(Fixture.Incoming, File.ReadAllText(fixture.Target));
+        Assert.Single(Directory.GetFiles(fixture.Backup.DisplayPath));
+    }
+
     [Fact]
     public void Installed_file_needing_cleanup_is_committed_and_excluded_from_retry()
     {
@@ -84,7 +119,12 @@ public sealed class RecoverySafetyTests : IDisposable
             Checkpoint = (stage, _) =>
             {
                 if (stage == CopyCheckpoint.InstalledRecorded)
+                {
+                    var recordPath = Assert.Single(Directory.GetFiles(Path.Combine(root, "State", "Active"), "*.json"));
+                    var state = LocalState.ReadJson<ActiveMutation>(recordPath);
+                    File.WriteAllText(Path.Combine(fixture.Backup.DisplayPath, state.TempName), "unrelated staging data");
                     throw new IOException("Simulated cleanup I/O failure");
+                }
             }
         };
         var progress = new ProgressTracker(plan);
@@ -97,6 +137,7 @@ public sealed class RecoverySafetyTests : IDisposable
         Assert.Equal(Fixture.Incoming, File.ReadAllText(fixture.Target));
         Assert.Single(fixture.State.Recovery.Reconcile().Warnings);
         Assert.Equal(Fixture.Prior, File.ReadAllText(Assert.Single(Directory.GetFiles(fixture.Backup.DisplayPath, ".copykeel-rollback-*"))));
+        Assert.Equal("unrelated staging data", File.ReadAllText(Assert.Single(Directory.GetFiles(fixture.Backup.DisplayPath, ".copykeel-tmp-*"))));
     }
 
     [Fact]
@@ -182,10 +223,10 @@ public sealed class RecoverySafetyTests : IDisposable
         }, 4096));
     }
 
-    private Guid Interrupt(Fixture fixture, CopyCheckpoint step, VerificationMode mode, bool preserve = false)
+    private Guid Interrupt(Fixture fixture, CopyCheckpoint step, VerificationMode mode, bool preserve = false, CopyTimings? timings = null)
     {
         var (session, plan) = Plan(fixture, mode, preserve);
-        var engine = new CopyEngine(disk, fixture.State.Recovery)
+        var engine = new CopyEngine(disk, fixture.State.Recovery, timings)
         {
             Checkpoint = (stage, _) =>
             {

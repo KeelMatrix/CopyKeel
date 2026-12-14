@@ -471,7 +471,10 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
 
             started = SetPhase(OperationPhase.Copying);
             native = StartTiming();
-            using var originalHash = plan.Options.Verification == VerificationMode.Sha256
+            var verification = plan.Options.Verification;
+            var verifyContents = verification == VerificationMode.Sha256;
+            // A replacement needs recovery evidence even when the selected mode skips a staged-file reread.
+            using var originalHash = verifyContents || prior is not null
                 ? IncrementalHash.CreateHash(HashAlgorithmName.SHA256) : null;
             var copyCheckpoint = Checkpoint;
             var reportedCopy = false;
@@ -486,28 +489,26 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
             }, remaining => Revalidate(remaining));
             if (copied != operation.Size || input.Position != operation.Size || output.Position != copied)
                 throw new StaleDataException("The transfer length differs from the approved source length.");
+            var sourceDigest = originalHash?.GetHashAndReset();
             Measure(OperationPhase.Copying, started, copied);
             RecordTiming(CopyStage.Transfer, native, copied);
 
-            string? digest = null;
-            if (plan.Options.Verification != VerificationMode.Basic)
+            if (verification != VerificationMode.Basic)
             {
                 started = SetPhase(OperationPhase.Verifying);
                 native = StartTiming();
                 if (output.Length != operation.Size)
                     throw new IOException("Staging file length verification failed.");
-                if (originalHash is not null)
+                if (verifyContents && sourceDigest is not null)
                 {
                     using var independent = WindowsFileSystem.OpenFile(parent, record.TempName,
                         WindowsNative.GenericRead, FileShare.ReadWrite | FileShare.Delete) ??
                         throw new IOException("The staged file vanished before SHA-256 verification.");
                     using var reread = new FileStream(independent, FileAccess.Read, 1);
-                    var expectedDigest = originalHash.GetHashAndReset();
-                    VerifyPayload(reread, operation.Size, expectedDigest, control, bytes => progress.VerifyBytes(index, bytes));
-                    digest = Convert.ToHexString(expectedDigest);
+                    VerifyPayload(reread, operation.Size, sourceDigest, control, bytes => progress.VerifyBytes(index, bytes));
                 }
-                Measure(OperationPhase.Verifying, started, originalHash is not null ? copied : 0);
-                RecordTiming(CopyStage.Verification, native, originalHash is not null ? copied : 0);
+                Measure(OperationPhase.Verifying, started, verifyContents ? copied : 0);
+                RecordTiming(CopyStage.Verification, native, verifyContents ? copied : 0);
             }
             Checkpoint?.Invoke(CopyCheckpoint.Verified, operation.RelativePath);
 
@@ -544,7 +545,12 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
             }
 
             started = SetPhase(OperationPhase.Committing);
-            record = record with { Stage = MutationStage.Prepared, Temporary = RecoveryFile.Capture(prepared), Sha256 = digest };
+            record = record with
+            {
+                Stage = MutationStage.Prepared,
+                Temporary = RecoveryFile.Capture(prepared),
+                Sha256 = sourceDigest is null ? null : Convert.ToHexString(sourceDigest)
+            };
             save(record);
             Checkpoint?.Invoke(CopyCheckpoint.Prepared, operation.RelativePath);
             control.Checkpoint();
