@@ -4,9 +4,10 @@ namespace CopyKeel.Core;
 
 public readonly record struct PlannedOperation(
     OperationType Type, string RelativePath, FileStamp Original, FileStamp? ExpectedBackup,
-    bool ConflictApproved, int ParentOperation, bool Implicit)
+    bool ConflictApproved, int ParentOperation, bool Implicit, string? ArchiveSource = null)
 {
     public long Size => Type == OperationType.CreateDirectory ? 0 : Original.Size;
+    public string InputPath => ArchiveSource ?? RelativePath;
 }
 
 public readonly record struct SpaceEstimate(long Incoming, long Growth, long Peak, long Margin);
@@ -16,7 +17,7 @@ public sealed record PlanSummary(long Files, long Directories, long Reviewed, Sp
 public sealed class SyncPlan
 {
     internal SyncPlan(Guid sessionIdentity, long revision, Guid profileId, Endpoint original, Endpoint backup,
-        CopyOptions options, ImmutableArray<PlannedOperation> operations, PlanSummary summary)
+        CopyOptions options, ImmutableArray<PlannedOperation> operations, PlanSummary summary, bool archiveTransfer = false)
     {
         SessionIdentity = sessionIdentity;
         Revision = revision;
@@ -26,6 +27,7 @@ public sealed class SyncPlan
         Options = options;
         Operations = operations;
         Summary = summary;
+        IsArchiveTransfer = archiveTransfer;
     }
 
     internal Guid SessionIdentity { get; }
@@ -36,11 +38,19 @@ public sealed class SyncPlan
     public CopyOptions Options { get; }
     public ImmutableArray<PlannedOperation> Operations { get; }
     public PlanSummary Summary { get; }
+    public bool IsArchiveTransfer { get; }
 
     public ApprovedPlan Approve(ComparisonSession session)
     {
-        if (SessionIdentity != session.Identity || Revision != session.Revision || Operations.IsDefaultOrEmpty)
+        if (IsArchiveTransfer || SessionIdentity != session.Identity || Revision != session.Revision || Operations.IsDefaultOrEmpty)
             throw new StaleDataException("The comparison or selection changed after this plan was prepared.");
+        return new ApprovedPlan(this);
+    }
+
+    public ApprovedPlan ApproveArchiveTransfer()
+    {
+        if (!IsArchiveTransfer || Operations.IsDefaultOrEmpty)
+            throw new InvalidOperationException("An archive transfer plan is required.");
         return new ApprovedPlan(this);
     }
 }
@@ -67,11 +77,6 @@ public static class PlanBuilder
         options.Validate();
         var operations = ImmutableArray.CreateBuilder<PlannedOperation>();
         var dependencies = new Dictionary<int, int>();
-        long files = 0, directories = 0, reviewed = 0, incoming = 0, growth = 0, peak = 0, reservedGrowth = 0;
-        var largest = new PriorityQueue<long, long>();
-        var warnsSpecial = false;
-        var fatLimit = false;
-        allocationUnit = Math.Max(allocationUnit, 512);
 
         foreach (var id in session.Traverse())
         {
@@ -89,21 +94,86 @@ public static class PlanBuilder
             {
                 dependencies.Add(id, operations.Count);
                 operations.Add(new(OperationType.CreateDirectory, relative, original, null, false, dependency, !entry.Selected));
-                directories++;
                 continue;
             }
 
             operations.Add(new(entry.Backup is null ? OperationType.CopyFile : OperationType.UpdateFile,
                 relative, original, entry.Backup, entry.Approved, dependency, false));
+        }
+
+        var partial = session.Get(0).Scan != ScanState.Complete;
+        var approved = operations.ToImmutable();
+        return new(session.Identity, session.Revision, profileId, session.Original, session.Backup, options, approved,
+            Summarize(session.Backup, options, approved, partial, allocationUnit));
+    }
+
+    public static SyncPlan ArchiveTransfer(Endpoint source, Endpoint destination, Guid profileId, string sourceName,
+        string target, FileStamp sourceStamp, FileStamp? expected, IEnumerable<string> parents, CopyOptions options, int allocationUnit)
+    {
+        if (profileId == Guid.Empty || !RelativePath.IsSafeName(sourceName) || sourceStamp.IsDirectory ||
+            sourceStamp.Reparse || expected is { IsDirectory: true } or { Reparse: true })
+            throw new SafetyException("Invalid archived file or destination.");
+        options.Validate();
+        RelativePath.Validate(target);
+        var operations = ImmutableArray.CreateBuilder<PlannedOperation>();
+        foreach (var parent in parents)
+        {
+            RelativePath.Validate(parent);
+            if (!target.StartsWith(parent + "\\", StringComparison.Ordinal))
+                throw new SafetyException("Archive transfer directory escapes the planned parents.");
+            operations.Add(new(OperationType.CreateDirectory, parent, new(0, 0, FileAttributes.Directory), null,
+                false, operations.Count - 1, true));
+        }
+        operations.Add(new(expected.HasValue ? OperationType.UpdateFile : OperationType.CopyFile, target, sourceStamp,
+            expected, expected.HasValue, operations.Count - 1, false, sourceName));
+        var list = operations.ToImmutable();
+        return new(Guid.Empty, 0, profileId, source, destination, options, list,
+            Summarize(destination, options, list, partial: false, allocationUnit), archiveTransfer: true);
+    }
+
+    public static SyncPlan Retry(SyncPlan plan, IReadOnlySet<int> retryIndices, int allocationUnit)
+    {
+        var operations = ImmutableArray.CreateBuilder<PlannedOperation>();
+        var indices = new Dictionary<int, int>();
+        for (var index = 0; index < plan.Operations.Length; index++)
+        {
+            if (!retryIndices.Contains(index))
+                continue;
+            var operation = plan.Operations[index];
+            var parent = indices.TryGetValue(operation.ParentOperation, out var previous) ? previous : -1;
+            indices[index] = operations.Count;
+            operations.Add(operation with { ParentOperation = parent });
+        }
+        var list = operations.ToImmutable();
+        return new(plan.SessionIdentity, plan.Revision, plan.ProfileId, plan.Original, plan.Backup, plan.Options, list,
+            Summarize(plan.Backup, plan.Options, list, plan.Summary.Partial, allocationUnit), plan.IsArchiveTransfer);
+    }
+
+    private static PlanSummary Summarize(Endpoint backup, CopyOptions options, ImmutableArray<PlannedOperation> operations,
+        bool partial, int allocationUnit)
+    {
+        long files = 0, directories = 0, reviewed = 0, incoming = 0, growth = 0, peak = 0, reservedGrowth = 0;
+        var largest = new PriorityQueue<long, long>();
+        var warnsSpecial = false;
+        var fatLimit = false;
+        allocationUnit = Math.Max(allocationUnit, 512);
+        foreach (var operation in operations)
+        {
+            if (operation.Type == OperationType.CreateDirectory)
+            {
+                directories++;
+                continue;
+            }
+            var original = operation.Original;
             files++;
-            reviewed += entry.Approved ? 1 : 0;
+            reviewed += operation.ConflictApproved ? 1 : 0;
             warnsSpecial |= (original.Attributes & (FileAttributes.SparseFile | FileAttributes.Encrypted | FileAttributes.Compressed)) != 0;
-            fatLimit |= session.Backup.Volume.FileSystem == "FAT32" && original.Size > uint.MaxValue;
+            fatLimit |= backup.Volume.FileSystem == "FAT32" && original.Size > uint.MaxValue;
             checked
             {
                 incoming += original.Size;
                 var allocation = Allocate(original.Size, allocationUnit);
-                var old = options.PreserveVersions ? 0 : Allocate(entry.Backup?.Size ?? 0, allocationUnit);
+                var old = options.PreserveVersions ? 0 : Allocate(operation.ExpectedBackup?.Size ?? 0, allocationUnit);
                 peak = Math.Max(peak, reservedGrowth + allocation);
                 growth += allocation - old;
                 reservedGrowth += Math.Max(0, allocation - old);
@@ -116,7 +186,6 @@ public static class PlanBuilder
             }
         }
 
-        var partial = session.Get(0).Scan != ScanState.Complete;
         var warnings = ImmutableArray.CreateBuilder<string>();
         if (partial)
             warnings.Add("Comparison is partial. The plan contains only discovered changes.");
@@ -128,9 +197,9 @@ public static class PlanBuilder
             warnings.Add("FAT32 cannot store a file larger than 4 GiB minus one byte. Those operations will fail safely.");
         var directorySpace = checked(directories * allocationUnit);
         peak = checked(peak + directorySpace + largest.UnorderedItems.Sum(item => item.Element));
-        var margin = operations.Count == 0 ? 0 : Math.Max(16L << 20, peak / 100);
-        return new(session.Identity, session.Revision, profileId, session.Original, session.Backup, options, operations.ToImmutable(),
-            new(files, directories, reviewed, new(incoming, growth + directorySpace, checked(peak + margin), margin), partial, warnings.ToImmutable()));
+        var margin = operations.IsEmpty ? 0 : Math.Max(16L << 20, peak / 100);
+        return new(files, directories, reviewed, new(incoming, growth + directorySpace, checked(peak + margin), margin),
+            partial, warnings.ToImmutable());
     }
 
     private static long Allocate(long bytes, int cluster) => checked((bytes + cluster - 1) / cluster * cluster);

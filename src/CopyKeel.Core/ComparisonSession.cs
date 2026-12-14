@@ -57,7 +57,7 @@ public sealed class ComparisonSession
 
     public Endpoint Original { get; }
     public Endpoint Backup { get; }
-    public ComparisonOptions Options { get; }
+    public ComparisonOptions Options { get; private set; }
     public Guid Identity { get; } = Guid.NewGuid();
     public long Revision { get; private set; }
 
@@ -159,7 +159,30 @@ public sealed class ComparisonSession
                     SetSelection(child, include);
         }
         if (work.Length > 0)
-            Changed(0);
+            Changed(work.Length == 1 ? work[0] : 0);
+    }
+
+    public void SelectAll(IEnumerable<int> ids, bool? include)
+    {
+        foreach (var id in ids)
+            SetSelection(id, include);
+        Changed(0);
+    }
+
+    public void Exclude(int id)
+    {
+        if (id == 0)
+            throw new ArgumentException("A comparison root cannot be excluded.");
+        var relative = GetPath(id);
+        var rules = Options.Exclusions.Append(relative).ToArray();
+        _ = new Exclusions(rules);
+        Options = Options with { Exclusions = rules };
+        var next = nodes[id].Next;
+        var item = Get(id);
+        Upsert(id, item.Parent, item.Name, item.Original, item.Backup,
+            new(ComparisonStatus.Excluded, ProposedAction.Skip), ScanState.Excluded);
+        At(id).Next = next;
+        Changed(id);
     }
 
     public void ApproveReview(int id)
@@ -208,12 +231,14 @@ public sealed class ComparisonSession
         if ((flags & HasSelection) == 0 && result.Action is (ProposedAction.Copy or ProposedAction.Update or ProposedAction.Prepare))
             flags |= Selected;
 
-        var first = typeMatches && scan is ScanState.Unscanned &&
+        var sameDirectory = typeMatches && name == previous.Name &&
+            (flags & (HasOriginal | HasBackup)) == (previous.Flags & (HasOriginal | HasBackup));
+        var first = sameDirectory && scan is ScanState.Unscanned &&
             result.Action is not (ProposedAction.Block or ProposedAction.Report) ? previous.First : -1;
         if (id >= 0 && previous.First >= 0 && first < 0)
             foreach (var child in Children(id).ToArray())
                 Drop(child);
-        if (first >= 0 || (typeMatches && previous.Scan == ScanState.Complete && scan == ScanState.Unscanned &&
+        if (first >= 0 || (sameDirectory && previous.Scan == ScanState.Complete && scan == ScanState.Unscanned &&
             result.Action is not (ProposedAction.Block or ProposedAction.Report)))
             scan = previous.Scan;
         if (id < 0)
@@ -279,7 +304,12 @@ public sealed class ComparisonSession
             n.Flags &= HasOriginal | HasBackup;
         n.Result = result;
         n.Detail = detail;
-        n.Scan = result.Status == ComparisonStatus.Error ? ScanState.Failed : ScanState.Complete;
+        n.Scan = result.Status switch
+        {
+            ComparisonStatus.Error => ScanState.Failed,
+            ComparisonStatus.Unscanned => ScanState.Unscanned,
+            _ => ScanState.Complete
+        };
     }
 
     internal void Drop(int root)

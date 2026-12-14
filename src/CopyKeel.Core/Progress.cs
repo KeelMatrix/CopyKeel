@@ -109,7 +109,7 @@ public sealed class ProgressTracker
     private readonly BucketLoad[] workload = new BucketLoad[8];
     private readonly Dictionary<int, Work> active = [];
     private readonly bool exactTotal;
-    private readonly bool verify;
+    private readonly VerificationMode verification;
     private readonly bool preserve;
     private readonly int workers;
     private readonly bool sameVolume;
@@ -140,7 +140,7 @@ public sealed class ProgressTracker
         if (plan is null)
             return;
         exactTotal = true;
-        verify = plan.Options.Verification == VerificationMode.Sha256;
+        verification = plan.Options.Verification;
         preserve = plan.Options.PreserveVersions;
         workers = plan.Options.Workers;
         sameVolume = plan.Original.Volume == plan.Backup.Volume;
@@ -240,7 +240,9 @@ public sealed class ProgressTracker
 
     public void Record(OperationPhase stage, long fileSize, double seconds, long bytes = 0)
     {
-        if (seconds <= 0 || !double.IsFinite(seconds))
+        if (seconds <= 0 || !double.IsFinite(seconds) ||
+            (stage == OperationPhase.Copying && bytes == 0) ||
+            (stage == OperationPhase.Verifying && verification == VerificationMode.Sha256 && bytes == 0))
             return;
         lock (sync)
         {
@@ -324,7 +326,7 @@ public sealed class ProgressTracker
             if (sinceSample >= 0.5)
             {
                 instant = (transferred - sampledBytes) / sinceSample;
-                if (phase == OperationPhase.Copying || instant > 0)
+                if (instant > 0)
                     transfers.Add(now, 1 / Math.Max(1, instant));
                 sampledBytes = transferred;
                 sampledAt = now;
@@ -356,8 +358,8 @@ public sealed class ProgressTracker
                 continue;
             foreach (var stage in Stages)
             {
-                var count = stage == OperationPhase.PreservingVersion ? (preserve ? load.Versions : 0) : load.Count;
-                if (count == 0 || (stage == OperationPhase.Verifying && !verify))
+                var count = stage == OperationPhase.PreservingVersion ? load.Versions : load.Count;
+                if (count == 0 || (stage == OperationPhase.Verifying && verification == VerificationMode.Basic))
                     continue;
                 totalRemaining += StageCost(stage, bucket, count, load.Bytes);
             }
@@ -376,14 +378,14 @@ public sealed class ProgressTracker
             {
                 if (stage >= work.Phase)
                     break;
-                if ((stage == OperationPhase.Verifying && !verify) ||
-                    (stage == OperationPhase.PreservingVersion && (!preserve || !work.Operation.ExpectedBackup.HasValue)))
+                if ((stage == OperationPhase.Verifying && verification == VerificationMode.Basic) ||
+                    (stage == OperationPhase.PreservingVersion && !work.Operation.ExpectedBackup.HasValue))
                     continue;
                 totalRemaining -= StageCost(stage, bucket, 1, work.Operation.Size);
             }
             if (work.Phase == OperationPhase.Copying)
                 totalRemaining -= work.Transfer * Rate(OperationPhase.Copying, bucket);
-            if (work.Phase == OperationPhase.Verifying)
+            if (work.Phase == OperationPhase.Verifying && verification == VerificationMode.Sha256)
                 totalRemaining -= work.Verify * Rate(OperationPhase.Verifying, bucket);
         }
 
@@ -416,11 +418,13 @@ public sealed class ProgressTracker
 
     private double StageCost(OperationPhase stage, int bucket, long count, long bytes) => stage switch
     {
-        OperationPhase.Copying or OperationPhase.Verifying => bytes * Rate(stage, bucket),
+        OperationPhase.Copying => bytes * Rate(stage, bucket),
+        OperationPhase.Verifying => verification == VerificationMode.Sha256
+            ? count * 0.001 + bytes * Rate(stage, bucket) : count * Cost(stage, bucket, 0.0004),
         OperationPhase.Setup => count * Cost(stage, bucket, 0.004),
         OperationPhase.Flushing => count * Cost(stage, bucket, 0.008),
         OperationPhase.Metadata => count * Cost(stage, bucket, 0.002),
-        OperationPhase.PreservingVersion => count * Cost(stage, bucket, 0.012),
+        OperationPhase.PreservingVersion => count * Cost(stage, bucket, preserve ? 0.012 : 0.003),
         _ => count * Cost(stage, bucket, 0.004)
     };
 

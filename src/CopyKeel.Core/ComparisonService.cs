@@ -56,7 +56,16 @@ public sealed class ComparisonService(IScanFileSystem fileSystem)
         if (item == 0)
             Scan(session, 0, session.Options.Depth ?? int.MaxValue, control, progress);
         else
+        {
+            var before = session.Get(item);
             Scan(session, session.Get(item).Parent, 1, control, progress);
+            if (before.IsDirectory && session.Contains(item))
+            {
+                var after = session.Get(item);
+                if (before.Name == after.Name && before.Parent == after.Parent && CanScan(after))
+                    Scan(session, item, 1, control, progress);
+            }
+        }
     }
 
     public void Verify(ComparisonSession session, IEnumerable<int> ids, OperationControl control, ProgressTracker progress)
