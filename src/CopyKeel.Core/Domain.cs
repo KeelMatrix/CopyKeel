@@ -83,9 +83,16 @@ public sealed record Profile
     }
 }
 
-public readonly record struct FileStamp(long Size, long LastWriteTicks, FileAttributes Attributes)
+public sealed record SymbolicLinkStamp(uint Tag, string Sha256)
 {
-    public bool IsDirectory => Attributes.HasFlag(FileAttributes.Directory);
+    public const uint WindowsTag = 0xA000000C;
+    public const uint WslTag = 0xA000001D;
+}
+
+public readonly record struct FileStamp(long Size, long LastWriteTicks, FileAttributes Attributes, SymbolicLinkStamp? Link = null)
+{
+    public bool IsDirectory => IsDirectoryObject && Link is null;
+    public bool IsDirectoryObject => Attributes.HasFlag(FileAttributes.Directory);
     public bool Reparse => Attributes.HasFlag(FileAttributes.ReparsePoint);
     public DateTime LastWriteUtc => new(LastWriteTicks, DateTimeKind.Utc);
 }

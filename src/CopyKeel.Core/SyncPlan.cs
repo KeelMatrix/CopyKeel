@@ -212,6 +212,8 @@ public static class PlanBuilder
             warnings.Add("Comparison is partial. The plan contains only discovered changes.");
         if (reviewed > 0)
             warnings.Add($"{reviewed:N0} explicitly reviewed destination file(s) will be replaced.");
+        if (operations.Any(operation => operation.Original.Link is not null))
+            warnings.Add("Symbolic links keep their original target paths. A link may still point outside the backup or require WSL.");
         if (warnsSpecial)
             warnings.Add("Some original files are compressed, encrypted, or sparse. The plan preserves ordinary file data only.");
         if (files > 0 && backup.Volume.FileSystem == "NTFS")

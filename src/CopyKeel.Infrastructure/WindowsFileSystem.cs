@@ -107,7 +107,22 @@ public sealed class WindowsFileSystem(RecoveryStore? recovery = null) : IScanFil
         control.Checkpoint();
         foreach (var item in enumeration)
         {
-            entries.Add(item);
+            var entry = item;
+            if (item.Stamp.Reparse && RelativePath.IsSafeName(item.Name) && !Exclusions.IsReservedName(item.Name))
+            {
+                try
+                {
+                    using var child = WindowsNative.OpenChild(directory.Handle, item.Name, WindowsNative.ReadAttributes,
+                        FileShare.ReadWrite, exactCase: caseSensitive);
+                    if (child is not null && WindowsNative.InspectLinkAware(child).Stamp is { Link: not null } stamp)
+                        entry = item with { Stamp = stamp };
+                }
+                catch (Exception failure) when (failure is IOException or UnauthorizedAccessException)
+                {
+                    // Keep inaccessible or unsupported links blocked without affecting their siblings.
+                }
+            }
+            entries.Add(entry);
             if (++batch == 512)
             {
                 discovered(batch);
@@ -135,7 +150,7 @@ public sealed class WindowsFileSystem(RecoveryStore? recovery = null) : IScanFil
                 exactCase: CheckCase(parent, name));
             if (child is null)
                 return null;
-            var info = WindowsNative.Inspect(child);
+            var info = WindowsNative.InspectLinkAware(child);
             return new(info.Stamp, info.Stamp.IsDirectory && !info.Stamp.Reparse ? IdentityOf(info) : null);
         }
         catch (DirectoryNotFoundException)

@@ -151,15 +151,24 @@
                             </Style>
                         </DataGrid.RowStyle>
                         <DataGrid.Columns>
-                            <DataGridTemplateColumn Header="Pick" Width="47" CanUserSort="False">
+                            <DataGridTemplateColumn Header="Pick" Width="68" CanUserSort="False">
                                 <DataGridTemplateColumn.CellTemplate>
                                     <DataTemplate>
-                                        <CheckBox HorizontalAlignment="Center" VerticalAlignment="Center" IsChecked="{Binding Picked, Mode=TwoWay}"
-                                                  IsEnabled="{Binding CanPick}" IsThreeState="False" AutomationProperties.Name="{Binding Name, StringFormat=Select {0}}"/>
+                                        <Grid>
+                                            <CheckBox HorizontalAlignment="Center" VerticalAlignment="Center" IsChecked="{Binding Picked, Mode=TwoWay}"
+                                                      IsEnabled="{Binding CanPick}" IsThreeState="False"
+                                                      Visibility="{Binding ShowCheckbox, Converter={StaticResource VisibleWhenTrue}}"
+                                                      AutomationProperties.Name="{Binding Name, StringFormat=Select {0}}"/>
+                                            <Button HorizontalAlignment="Center" VerticalAlignment="Center" Content="Review…"
+                                                    Padding="4,0" ToolTip="{Binding Detail}"
+                                                    Visibility="{Binding NeedsReview, Converter={StaticResource VisibleWhenTrue}}"
+                                                    Command="{Binding DataContext.Commands[ReviewRow], RelativeSource={RelativeSource AncestorType=Window}}"
+                                                    CommandParameter="{Binding}" AutomationProperties.Name="{Binding Name, StringFormat=Review {0}}"/>
+                                        </Grid>
                                     </DataTemplate>
                                 </DataGridTemplateColumn.CellTemplate>
                             </DataGridTemplateColumn>
-                            <DataGridTemplateColumn Header="Name" Width="196" SortMemberPath="Name">
+                            <DataGridTemplateColumn Header="Name" Width="180" SortMemberPath="Name">
                                 <DataGridTemplateColumn.CellTemplate>
                                     <DataTemplate>
                                         <DockPanel Margin="{Binding Indent}">

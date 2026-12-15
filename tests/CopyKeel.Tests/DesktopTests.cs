@@ -264,6 +264,8 @@ public sealed class DesktopTests
                         Assert.True(model.HasHighlightedIssue);
                         Assert.Contains("link or placeholder", blocked.Detail, StringComparison.Ordinal);
                         Assert.False(blocked.CanPick);
+                        Assert.False(blocked.ShowCheckbox);
+                        Assert.True(blocked.NeedsReview);
                         Assert.True(model.Commands["Apply"].CanExecute(null));
 
                         model.RunCommand("OriginalExplorer");
@@ -298,7 +300,8 @@ public sealed class DesktopTests
                                 review.Close();
                             }
                         }, DispatcherPriority.ApplicationIdle);
-                        model.RunCommand("ReviewIssue");
+                        model.Highlight([]);
+                        model.RunCommand("ReviewRow", blocked);
                         await inspectReview;
                     }
                     finally

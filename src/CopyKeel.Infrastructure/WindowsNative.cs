@@ -1,5 +1,7 @@
 using System.ComponentModel;
+using System.Buffers.Binary;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using CopyKeel.Core;
 using Microsoft.Win32.SafeHandles;
@@ -39,6 +41,8 @@ internal static unsafe class WindowsNative
     private const int CaseSensitiveInfo = 23;
     private const uint SetCompressionControl = 0x0009C040;
     private const uint SetSparseControl = 0x000900C4;
+    private const uint GetReparsePoint = 0x000900A8;
+    private const uint SetReparsePoint = 0x000900A4;
 
     public static SafeFileHandle OpenAnchor(string absolute)
     {
@@ -109,6 +113,52 @@ internal static unsafe class WindowsNative
         return new(new FileIdentity((ulong)Combine(info.IndexHigh, info.IndexLow), basic.Creation),
             new FileStamp(fileSize, DateTime.FromFileTimeUtc(basic.LastWrite).Ticks, attributes),
             basic.LastAccess, basic.Change, info.Links);
+    }
+
+    public static HandleInfo InspectLinkAware(SafeFileHandle handle)
+    {
+        var info = Inspect(handle);
+        return info.Stamp.Reparse && ReadLink(handle) is { } link
+            ? info with { Stamp = info.Stamp with { Link = link.Stamp } }
+            : info;
+    }
+
+    public static (SymbolicLinkStamp Stamp, byte[] Data)? ReadLink(SafeFileHandle handle)
+    {
+        const int capacity = 16 * 1024;
+        Span<byte> data = stackalloc byte[capacity];
+        uint length;
+        fixed (byte* output = data)
+        {
+            if (!DeviceIoControl(handle, GetReparsePoint, null, 0, (IntPtr)output, capacity, out length, IntPtr.Zero))
+                throw Failure("Cannot inspect the link itself");
+        }
+        if (length < 8)
+            throw new SafetyException("Windows returned an incomplete link description.");
+        var tag = BinaryPrimitives.ReadUInt32LittleEndian(data);
+        if (tag is not (SymbolicLinkStamp.WindowsTag or SymbolicLinkStamp.WslTag))
+            return null;
+        var payloadLength = BinaryPrimitives.ReadUInt16LittleEndian(data[4..]);
+        if (payloadLength + 8 != length || payloadLength < (tag == SymbolicLinkStamp.WindowsTag ? 12 : 5))
+            throw new SafetyException("Windows returned an invalid symbolic link description.");
+        var raw = data[..(int)length].ToArray();
+        return (new(tag, Convert.ToHexString(SHA256.HashData(raw.AsSpan(8)))), raw);
+    }
+
+    public static void WriteLink(SafeFileHandle handle, byte[] data)
+    {
+        fixed (byte* input = data)
+        {
+            if (DeviceIoControl(handle, SetReparsePoint, input, (uint)data.Length, IntPtr.Zero, 0, out _, IntPtr.Zero))
+                return;
+            throw Failure("Cannot create the symbolic link");
+        }
+    }
+
+    public static void Flush(SafeFileHandle handle)
+    {
+        if (!FlushFileBuffers(handle))
+            throw Failure("Cannot flush the staged link");
     }
 
     public static void RequireOrdinary(HandleInfo info, bool directory)
@@ -341,4 +391,6 @@ internal static unsafe class WindowsNative
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool DeviceIoControl(SafeFileHandle file, uint code, void* input, uint inputSize,
         IntPtr output, uint outputSize, out uint returned, IntPtr overlapped);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool FlushFileBuffers(SafeFileHandle handle);
 }

@@ -97,6 +97,7 @@ public sealed class ComparisonService(IScanFileSystem fileSystem)
                     continue;
                 var item = session.Get(handle.Id);
                 if (item is { Scan: not ScanState.Excluded, IsDirectory: false, Original: not null, Backup: not null } &&
+                    item.Original.Value.Link is null && item.Backup.Value.Link is null &&
                     item.Result.Action is not (ProposedAction.Block or ProposedAction.Report))
                     VerifyFile(session, item, session.GetPath(handle.Id), tolerance, control, progress);
             }
@@ -339,7 +340,8 @@ public sealed class ComparisonService(IScanFileSystem fileSystem)
                 source, destination, result, scan, detail, retainDirectory: !invalidateBoundary);
             children.Add(id);
             if (!directory && result.Action is not (ProposedAction.Block or ProposedAction.Skip) &&
-                source.HasValue && destination.HasValue && source.Value.Size == destination.Value.Size &&
+                source.HasValue && destination.HasValue && source.Value.Link is null && destination.Value.Link is null &&
+                source.Value.Size == destination.Value.Size &&
                 session.Options.Mode != ComparisonMode.Fast)
                 toHash.Add(id);
             else if (session.Options.Mode != ComparisonMode.Fast && result.Status == ComparisonStatus.ProbablyIdentical &&
@@ -374,10 +376,23 @@ public sealed class ComparisonService(IScanFileSystem fileSystem)
             (session.Options.ExcludeSystem && attributes.HasFlag(FileAttributes.System));
         if (restricted || exclusions.Matches(parent, name, attributes))
             return (new(ComparisonStatus.Excluded, ProposedAction.Skip), ScanState.Excluded, null);
-        if (collision || !RelativePath.IsSafeName(name) || attributes.HasFlag(FileAttributes.ReparsePoint))
+        if (collision || !RelativePath.IsSafeName(name))
             return (new(ComparisonStatus.Conflict, ProposedAction.Block), unscanned,
-                collision ? "Names collide under Windows case folding." :
-                    attributes.HasFlag(FileAttributes.ReparsePoint) ? "Reparse points are skipped." : "Unsafe Windows name.");
+                collision ? "Names collide under Windows case folding." : "Unsafe Windows name.");
+        if (attributes.HasFlag(FileAttributes.ReparsePoint))
+        {
+            if (original?.Link is { } sourceLink)
+            {
+                if (backup is null && session.Backup.Volume.FileSystem == "NTFS")
+                    return (new(ComparisonStatus.New, ProposedAction.Copy), ScanState.Complete, "Copies the link itself.");
+                if (sourceLink == backup?.Link && original.Value.IsDirectoryObject == backup.Value.IsDirectoryObject)
+                    return (new(ComparisonStatus.ContentIdentical, ProposedAction.Skip, VerificationState.Sha256Match),
+                        ScanState.Complete, "Both links point to the same target.");
+            }
+            if (original is null && backup?.Link is not null)
+                return (new(ComparisonStatus.BackupOnly, ProposedAction.Keep), ScanState.Complete, "Extra symbolic link in the backup.");
+            return (new(ComparisonStatus.Conflict, ProposedAction.Block), ScanState.Complete, "The link or its destination needs review.");
+        }
         var result = ComparisonResult.Classify(original, backup, TimeSpan.FromMilliseconds(session.Options.ToleranceMilliseconds).Ticks);
         return (result, unscanned, result.Action == ProposedAction.Block ?
             "A file and a directory occupy the same relative path." : null);

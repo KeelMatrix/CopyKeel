@@ -223,6 +223,8 @@ public sealed partial class RecoveryStore
 
     private static string DescribeVerification(ActiveMutation record)
     {
+        if (record.LinkSource?.Link is { } link)
+            return $"Recorded link SHA-256 · {link.Sha256}";
         if (record.Sha256 is not { } digest)
             return "No content digest was recorded.";
         var contents = $"Recorded SHA-256 · {digest}";
@@ -299,29 +301,30 @@ public sealed partial class RecoveryStore
         var finalName = RelativePath.Name(record.RelativePath);
         var result = new List<RecoveryObservation>
         {
-            ObserveFile(parent, parentPath, finalName, pinned),
+            ObserveFile(parent, parentPath, finalName, pinned, record.LinkSource.HasValue),
             record.Version is null ? ObserveFile(parent, parentPath, record.RollbackName, pinned) :
                 version is not null ? ObserveFile(version, version.Canonical, VersionVault.DataName, pinned) :
                 new(PreviousLocation(record), null, versionError ?? "Version storage is unavailable."),
-            ObserveFile(parent, parentPath, record.TempName, pinned)
+            ObserveFile(parent, parentPath, record.TempName, pinned, record.LinkSource.HasValue)
         };
         foreach (var move in record.Manual?.Moves ?? [])
-            result.Add(move.Part == RecoveryPart.Restore ? result[0] : ObserveFile(parent, parentPath, move.Name(finalName), pinned));
+            result.Add(move.Part == RecoveryPart.Restore ? result[0] :
+                ObserveFile(parent, parentPath, move.Name(finalName), pinned, record.LinkSource.HasValue));
         return result.ToArray();
     }
 
     private static RecoveryObservation ObserveFile(WindowsFileSystem.DirectoryLease parent, string parentPath, string name,
-        List<SafeFileHandle>? pinned)
+        List<SafeFileHandle>? pinned, bool linkCopy = false)
     {
         var path = Path.Combine(parentPath, name);
         try
         {
-            var file = WindowsFileSystem.OpenFile(parent, name, WindowsNative.GenericRead, FileShare.Read);
+            var file = OpenRecoveryItem(parent, name, WindowsNative.GenericRead, linkCopy);
             if (file is null)
                 return new(path, null);
             try
             {
-                var evidence = RecoveryFile.Capture(WindowsNative.Inspect(file));
+                var evidence = RecoveryFile.Capture(InspectRecoveryItem(file, linkCopy));
                 if (pinned is not null)
                     pinned.Add(file);
                 return new(path, evidence);
@@ -461,7 +464,7 @@ public sealed partial class RecoveryStore
     private static bool IsInstalled(ActiveMutation record, RecoveryFile? actual) =>
         actual is { } file && record.Stage >= MutationStage.Prepared &&
         (record.Installed is { } installed ? installed == file :
-            record.Sha256 is not null && record.Temporary is { } prepared && SameFile(prepared, file));
+            (record.Sha256 is not null || record.LinkSource.HasValue) && record.Temporary is { } prepared && SameFile(prepared, file));
 
     private static bool SameFile(RecoveryFile left, RecoveryFile right) =>
         left.Identity == right.Identity && left.Stamp == right.Stamp && left.Links == right.Links;
@@ -509,20 +512,20 @@ public sealed partial class RecoveryStore
                 RecoveryPart.Temporary => record.TempName,
                 _ => record.Version is null ? record.RollbackName : VersionVault.DataName
             };
-            using var source = WindowsFileSystem.OpenFile(sourceParent, sourceName,
-                WindowsNative.GenericRead | WindowsNative.Delete, FileShare.Read);
-            using var existing = WindowsFileSystem.OpenFile(parent, target, WindowsNative.GenericRead, FileShare.Read);
+            var linkCopy = record.LinkSource.HasValue;
+            using var source = OpenRecoveryItem(sourceParent, sourceName, WindowsNative.GenericRead | WindowsNative.Delete, linkCopy);
+            using var existing = OpenRecoveryItem(parent, target, WindowsNative.GenericRead, linkCopy);
             RecoveryFile moved;
             if (source is null && existing is not null)
             {
-                moved = RecoveryFile.Capture(WindowsNative.Inspect(existing));
+                moved = RecoveryFile.Capture(InspectRecoveryItem(existing, linkCopy));
                 if (!MatchesMove(move, moved))
                     throw new SafetyException("The preservation location contains a different file.");
             }
-            else if (existing is null && source is not null && move.Before.Matches(WindowsNative.Inspect(source)))
+            else if (existing is null && source is not null && move.Before.Matches(InspectRecoveryItem(source, linkCopy)))
             {
                 WindowsNative.Rename(source, parent.Handle, target);
-                moved = RecoveryFile.Capture(WindowsNative.Inspect(source));
+                moved = RecoveryFile.Capture(InspectRecoveryItem(source, linkCopy));
                 if (!SameMovedFile(move.Before, moved))
                     throw new SafetyException("The moved file changed identity or metadata.");
             }
@@ -540,8 +543,8 @@ public sealed partial class RecoveryStore
     private void CompleteManual(ActiveMutation record, WindowsFileSystem.DirectoryLease parent,
         WindowsFileSystem.DirectoryLease? version, RecoveryObservation[] observations, CancellationToken cancellationToken)
     {
-        using var final = WindowsFileSystem.OpenFile(parent, RelativePath.Name(record.RelativePath),
-            WindowsNative.GenericRead, FileShare.Read);
+        using var final = OpenRecoveryItem(parent, RelativePath.Name(record.RelativePath),
+            WindowsNative.GenericRead, record.LinkSource.HasValue);
         var files = new List<SafeFileHandle>();
         cancellationToken.ThrowIfCancellationRequested();
         try
@@ -553,7 +556,8 @@ public sealed partial class RecoveryStore
             {
                 if (final is null)
                     throw new StaleDataException("The destination changed before the record could be resolved.");
-                RequireInstalled(parent, RelativePath.Name(record.RelativePath), final, WindowsNative.Inspect(final), record, cancellationToken);
+                RequireInstalled(parent, RelativePath.Name(record.RelativePath), final,
+                    InspectRecoveryItem(final, record.LinkSource.HasValue), record, cancellationToken);
             }
             Forget(record.Id);
         }

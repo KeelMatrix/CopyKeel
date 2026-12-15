@@ -82,7 +82,8 @@ internal sealed class ResultRow
     public string Name => Entry.Id == 0 ? "Compared folders" : Entry.Name;
     public string RelativePath { get; }
     public string Status => Text.Label(Entry.Result.Status);
-    public string Action => Text.Label(Entry.Result.Action);
+    public string Action => Entry.Original?.Link is not null && Entry.Result.Action == ProposedAction.Copy
+        ? "Copy link" : Text.Label(Entry.Result.Action);
     public string Verified => Text.Label(Entry.Result.Verification);
     public string Scan => Text.Label(Entry.Scan);
     public string? Detail => ComparisonIssue.For(Entry)?.Title ?? Entry.Detail ??
@@ -96,6 +97,8 @@ internal sealed class ResultRow
     public bool Expanded { get; }
     public bool CanExpand => Entry.IsDirectory && Entry.Result.Action != ProposedAction.Block && Entry.Scan != ScanState.Excluded;
     public bool CanPick => Entry.CandidateCount > 0;
+    public bool NeedsReview => !Entry.Approved && ResultQuery.NeedsAttention(Entry.Result.Status);
+    public bool ShowCheckbox => !NeedsReview;
     public Thickness Indent { get; }
     public bool? Picked
     {

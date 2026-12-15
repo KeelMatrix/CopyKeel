@@ -21,7 +21,7 @@ internal sealed record ActiveMutation(
     Guid Id, Endpoint Backup, string RelativePath, FileIdentity Parent, RecoveryFile? Prior,
     MutationStage Stage = MutationStage.Reserved, RecoveryFile? Temporary = null, VersionKey? Version = null,
     string? Sha256 = null, RecoveryFile? Installed = null, RecoveryFile? Displaced = null,
-    ManualRecovery? Manual = null, string? StreamsSha256 = null)
+    ManualRecovery? Manual = null, string? StreamsSha256 = null, FileStamp? LinkSource = null)
 {
     public string TempName => $".copykeel-tmp-{Id:N}";
     public string RollbackName => $".copykeel-rollback-{Id:N}";
@@ -187,14 +187,14 @@ public sealed partial class RecoveryStore
         if (WindowsNative.Inspect(parent.Handle).Identity != record.Parent)
             throw new SafetyException($"Recovery needs the original backup directory for {record.RelativePath}.");
 
-        using var final = WindowsFileSystem.OpenFile(parent, name, WindowsNative.GenericRead, FileShare.Read);
+        using var final = OpenRecoveryItem(parent, name, WindowsNative.GenericRead, record.LinkSource.HasValue);
         using var versionParent = record.Version is null ? null : VersionVault.PinExisting(record.Backup, record.Version);
         using var previous = record.Version is null
             ? OpenArtifact(parent, record.RollbackName, record.Displaced ?? record.Prior, record.Displaced is null)
             : OpenArtifact(versionParent!, VersionVault.DataName, record.Displaced ?? record.Prior, record.Displaced is null);
 
         var disposition = RecoveryDisposition.Aborted;
-        var finalInfo = final is null ? null : (HandleInfo?)WindowsNative.Inspect(final);
+        var finalInfo = final is null ? null : (HandleInfo?)InspectRecoveryItem(final, record.LinkSource.HasValue);
         // Restoring the identified old file into an empty name is independent of staging cleanup.
         // A changed temporary artifact can still block retirement of the record below.
         if (previous is not null && finalInfo is null)
@@ -210,7 +210,7 @@ public sealed partial class RecoveryStore
             Save(record with { Manual = new([move with { After = restored }]) });
         }
 
-        using var temp = OpenArtifact(parent, record.TempName, record.Temporary, allowRename: false);
+        using var temp = OpenArtifact(parent, record.TempName, record.Temporary, allowRename: false, linkCopy: record.LinkSource.HasValue);
         if (previous is not null)
         {
             if (finalInfo is { } installedInfo)
@@ -261,8 +261,11 @@ public sealed partial class RecoveryStore
     {
         if (record.Stage < MutationStage.Prepared ||
             !(record.Installed?.Matches(info) ??
-              (record.Sha256 is not null && record.Temporary?.Matches(info, allowRename: true) == true)))
+              ((record.Sha256 is not null || record.LinkSource.HasValue) && record.Temporary?.Matches(info, allowRename: true) == true)))
             throw new SafetyException($"Recovery retained backup data for {record.RelativePath}. The installed file is changed, unidentified, or lacks verification evidence.");
+        if (record.LinkSource is { } source &&
+            (source.Link != info.Stamp.Link || source.IsDirectoryObject != info.Stamp.IsDirectoryObject))
+            throw new SafetyException("The installed link no longer matches the approved link. Review the interrupted backup.");
         if (record.Sha256 is { } hex)
         {
             using var borrowed = new SafeFileHandle(final.DangerousGetHandle(), ownsHandle: false);
@@ -285,14 +288,14 @@ public sealed partial class RecoveryStore
     }
 
     private static SafeFileHandle? OpenArtifact(WindowsFileSystem.DirectoryLease directory, string name,
-        RecoveryFile? expected, bool allowRename)
+        RecoveryFile? expected, bool allowRename, bool linkCopy = false)
     {
-        var handle = WindowsFileSystem.OpenFile(directory, name, WindowsNative.GenericRead | WindowsNative.Delete, FileShare.Read);
+        var handle = OpenRecoveryItem(directory, name, WindowsNative.GenericRead | WindowsNative.Delete, linkCopy);
         if (handle is null)
             return null;
         try
         {
-            if (expected?.Matches(WindowsNative.Inspect(handle), allowRename) != true)
+            if (expected?.Matches(InspectRecoveryItem(handle, linkCopy), allowRename) != true)
                 throw new SafetyException($"Recovery retained a changed or unidentified artifact: {name}");
             return handle;
         }
@@ -302,6 +305,14 @@ public sealed partial class RecoveryStore
             throw;
         }
     }
+
+    private static SafeFileHandle? OpenRecoveryItem(WindowsFileSystem.DirectoryLease directory, string name, uint access, bool linkCopy) =>
+        linkCopy ? WindowsNative.OpenChild(directory.Handle, name, access, FileShare.Read,
+            exactCase: WindowsFileSystem.CheckCase(directory, name))
+            : WindowsFileSystem.OpenFile(directory, name, access, FileShare.Read);
+
+    private static HandleInfo InspectRecoveryItem(SafeFileHandle file, bool linkCopy) =>
+        linkCopy ? WindowsNative.InspectLinkAware(file) : WindowsNative.Inspect(file);
 
     private static void Validate(ActiveMutation record)
     {
@@ -322,6 +333,15 @@ public sealed partial class RecoveryStore
             throw new SafetyException("The recovery record has invalid stage or verification evidence.");
         if (record.Version is { } version)
             VersionVault.Validate(version, record.RelativePath);
+        if (record.LinkSource is { } source &&
+            (record.Prior is not null || record.Version is not null || record.Backup.Volume.FileSystem != "NTFS" ||
+             record.Sha256 is not null || record.Displaced is not null || !source.Reparse ||
+             source.Link is not { Tag: SymbolicLinkStamp.WindowsTag or SymbolicLinkStamp.WslTag, Sha256.Length: 64 } link ||
+             !link.Sha256.All(char.IsAsciiHexDigit) ||
+             (record.Stage >= MutationStage.Prepared &&
+                 (record.Temporary?.Stamp.Link != link || record.Temporary.Value.Stamp.IsDirectoryObject != source.IsDirectoryObject)) ||
+             (record.Installed is { } installed && (installed.Stamp.Link != link || installed.Stamp.IsDirectoryObject != source.IsDirectoryObject))))
+            throw new SafetyException("The recovery record has invalid symbolic link evidence.");
     }
 
     private string PathFor(Guid id) => Path.Combine(directory, $"{id:N}.json");

@@ -143,6 +143,7 @@ internal sealed class MainViewModel : Observable
         Add("Exclude", _ => ExcludeRows(), HasSession);
         Add("ShowIssues", _ => ShowIssues(), () => HasSession() && Banner?.HasReviewItems == true);
         Add("ReviewIssue", _ => ReviewIssue(), () => HasSession() && HasHighlightedIssue);
+        Add("ReviewRow", item => ReviewIssue(item as ResultRow), HasSession);
         Add("Review", _ => ApproveRows(), () => HasSession() && highlighted.Any(handle => session!.Contains(handle) &&
             session.Get(handle.Id).Result.Action == ProposedAction.Review));
         Add("OriginalExplorer", _ => Explorer(false), HasSession);
@@ -816,10 +817,12 @@ internal sealed class MainViewModel : Observable
         Status = "Select a row, then choose Review selected item for the cause and next step.";
     }
 
-    private async Task ReviewIssue()
+    private async Task ReviewIssue(ResultRow? row = null)
     {
+        if (row is not null && !Matches(session!, row))
+            return;
         var current = session!;
-        var handle = highlighted[0];
+        var handle = row?.Handle ?? highlighted[0];
         var revision = current.Revision;
         var entry = current.Get(handle.Id);
         var path = current.GetPath(handle.Id);

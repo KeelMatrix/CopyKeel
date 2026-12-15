@@ -256,14 +256,27 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
         {
             using var original = WindowsFileSystem.Pin(plan.Original, RelativePath.Parent(operation.InputPath));
             PlannedPaths.Require(original, operation.OriginalParent, operation.RelativePath);
-            using var handle = OpenSource(original, operation.InputPath);
-            WindowsFileSystem.VerifyExpected(operation.RelativePath, operation.Original, WindowsNative.Inspect(handle).Stamp);
+            if (operation.Original.Link is not null)
+            {
+                using var link = OpenPlannedLink(plan, operation, original);
+                _ = ReadPlannedLink(link, operation);
+            }
+            else
+            {
+                using var handle = OpenSource(original, operation.InputPath);
+                WindowsFileSystem.VerifyExpected(operation.RelativePath, operation.Original, WindowsNative.Inspect(handle).Stamp);
+            }
         }
         if (operation.ParentOperation >= 0)
             return; // Expected to be absent until the planned parent is created.
         using var dest = WindowsFileSystem.Pin(plan.Backup, RelativePath.Parent(operation.RelativePath));
         PlannedPaths.Require(dest, operation.BackupParent, operation.RelativePath);
         var name = RelativePath.Name(operation.RelativePath);
+        if (operation.Original.Link is not null)
+        {
+            RequireEmptyLinkName(dest, name);
+            return;
+        }
         using var current = operation.Type == OperationType.CreateDirectory
             ? WindowsNative.OpenChild(dest.Handle, name, WindowsNative.ReadAttributes, FileShare.Read,
                 exactCase: WindowsFileSystem.CheckCase(dest, name))
@@ -357,7 +370,10 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
         var installed = false;
         try
         {
-            StageAndInstall(plan, operation, index, control, run, Save, state => record = state, () => installed = true);
+            if (operation.Original.Link is not null)
+                StageLink(plan, operation, index, control, run, Save, state => record = state, () => installed = true);
+            else
+                StageAndInstall(plan, operation, index, control, run, Save, state => record = state, () => installed = true);
             if (record is not null)
             {
                 Checkpoint?.Invoke(CopyCheckpoint.BeforeRecordRemoval, operation.RelativePath);
@@ -404,6 +420,132 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
             record = state;
             RecordTiming(CopyStage.RecoveryWrites, started);
         }
+    }
+
+    private void StageLink(SyncPlan plan, PlannedOperation operation, int index, OperationControl control, Run run,
+        Action<ActiveMutation> save, Action<ActiveMutation> remember, Action onInstalled)
+    {
+        run.Progress.Stage(index, OperationPhase.Setup);
+        using var sourceParent = WindowsFileSystem.Pin(plan.Original, RelativePath.Parent(operation.InputPath));
+        PlannedPaths.Require(sourceParent, operation.OriginalParent, operation.RelativePath);
+        using var source = OpenPlannedLink(plan, operation, sourceParent);
+        var data = ReadPlannedLink(source, operation);
+        using var parent = WindowsFileSystem.Pin(plan.Backup, RelativePath.Parent(operation.RelativePath));
+        var parentInfo = WindowsNative.Inspect(parent.Handle);
+        PlannedPaths.Require(parentInfo, operation.BackupParent, operation.RelativePath);
+        var name = RelativePath.Name(operation.RelativePath);
+        RequireEmptyLinkName(parent, name);
+        CheckSpace(plan.Backup, data.Length);
+
+        var record = new ActiveMutation(Guid.NewGuid(), plan.Backup, operation.RelativePath, parentInfo.Identity, null,
+            LinkSource: operation.Original);
+        run.RequireSafe();
+        control.Checkpoint();
+        save(record);
+        Checkpoint?.Invoke(CopyCheckpoint.Reserved, operation.RelativePath);
+        using var stage = WindowsNative.OpenChild(parent.Handle, record.TempName,
+            WindowsNative.GenericRead | WindowsNative.GenericWrite | WindowsNative.Delete, FileShare.Read,
+            WindowsNative.CreateNew, operation.Original.IsDirectoryObject, exactCase: WindowsFileSystem.CheckCase(parent, record.TempName))
+            ?? throw new IOException("Cannot create a temporary location for the link.");
+        var renamed = false;
+        try
+        {
+            record = record with { Stage = MutationStage.Staging, Temporary = RecoveryFile.Capture(WindowsNative.Inspect(stage)) };
+            save(record);
+            Checkpoint?.Invoke(CopyCheckpoint.StagingCreated, operation.RelativePath);
+            control.Checkpoint();
+            run.Progress.Stage(index, OperationPhase.Copying);
+            try
+            {
+                WindowsNative.WriteLink(stage, data);
+            }
+            catch (StorageException failure) when (failure.Code is 1 or 5 or 50 or 1314)
+            {
+                throw new IOException(operation.Original.Link?.Tag == SymbolicLinkStamp.WslTag
+                    ? "Windows could not create the Linux link. Back up the project from WSL, or exclude the Python virtual environment and recreate it later."
+                    : "Windows could not create the link. Use a local NTFS backup folder. If it is already on NTFS, enable Windows Developer Mode or ask your administrator for permission to create symbolic links.", failure);
+            }
+            WindowsNative.SetMetadata(stage, WindowsNative.Inspect(source), operation.Original.IsDirectoryObject);
+            run.Progress.Stage(index, OperationPhase.Flushing);
+            WindowsNative.Flush(stage);
+            var prepared = WindowsNative.InspectLinkAware(stage);
+            if (prepared.Stamp.Link != operation.Original.Link ||
+                prepared.Stamp.IsDirectoryObject != operation.Original.IsDirectoryObject || prepared.Links != 1)
+                throw new SafetyException("The temporary link did not match the original link. The backup location was left unchanged.");
+            record = record with { Stage = MutationStage.Prepared, Temporary = RecoveryFile.Capture(prepared) };
+            save(record);
+            Checkpoint?.Invoke(CopyCheckpoint.Prepared, operation.RelativePath);
+            control.Checkpoint();
+            run.Progress.Stage(index, OperationPhase.Committing);
+            lock (run.CommitGate)
+            {
+                run.RequireSafe();
+                PlannedPaths.Require(parent, PlannedPaths.Capture(parentInfo), operation.RelativePath);
+                _ = ReadPlannedLink(source, operation);
+                if (!record.Temporary.Value.Matches(WindowsNative.InspectLinkAware(stage)))
+                    throw new SafetyException("The temporary link changed before it could be installed.");
+                RequireEmptyLinkName(parent, name);
+                WindowsNative.Rename(stage, parent.Handle, name);
+                renamed = true;
+                onInstalled();
+                Checkpoint?.Invoke(CopyCheckpoint.Renamed, operation.RelativePath);
+                using var final = WindowsNative.OpenChild(parent.Handle, name, WindowsNative.ReadAttributes,
+                    FileShare.ReadWrite | FileShare.Delete, exactCase: WindowsFileSystem.CheckCase(parent, name));
+                if (final is null || !record.Temporary.Value.Matches(WindowsNative.InspectLinkAware(final), allowRename: true))
+                    throw new SafetyException("The installed link could not be confirmed. Review the interrupted backup.");
+                record = record with { Stage = MutationStage.Installed, Installed = RecoveryFile.Capture(WindowsNative.InspectLinkAware(final)) };
+            }
+            save(record);
+            Checkpoint?.Invoke(CopyCheckpoint.InstalledRecorded, operation.RelativePath);
+        }
+        catch (Exception failure) when (Expected(failure) || failure is OperationCanceledException)
+        {
+            if (renamed || Critical(failure))
+                run.Stop();
+            if (!renamed && record.Stage == MutationStage.Staging)
+            {
+                try
+                {
+                    remember(record with { Temporary = RecoveryFile.Capture(WindowsNative.InspectLinkAware(stage)) });
+                }
+                catch (Exception inspection) when (Expected(inspection))
+                {
+                    // Startup recovery can inspect the last saved staging evidence.
+                }
+            }
+            throw;
+        }
+    }
+
+    private static SafeFileHandle OpenPlannedLink(SyncPlan plan, PlannedOperation operation,
+        WindowsFileSystem.DirectoryLease sourceParent)
+    {
+        if (plan.Backup.Volume.FileSystem != "NTFS" || operation.ExpectedBackup is not null ||
+            operation.Type != OperationType.CopyFile || plan.IsArchiveTransfer)
+            throw new SafetyException("CopyKeel can copy a symbolic link only to an unused name on an NTFS backup drive.");
+        var name = RelativePath.Name(operation.InputPath);
+        return WindowsNative.OpenChild(sourceParent.Handle, name, WindowsNative.ReadAttributes, FileShare.Read,
+            exactCase: WindowsFileSystem.CheckCase(sourceParent, name))
+            ?? throw new StaleDataException("The original link is missing. Compare the folders again.");
+    }
+
+    private static byte[] ReadPlannedLink(SafeFileHandle source, PlannedOperation operation)
+    {
+        var observed = WindowsNative.Inspect(source).Stamp;
+        if (observed.Reparse && WindowsNative.ReadLink(source) is { } link)
+        {
+            WindowsFileSystem.VerifyExpected(operation.RelativePath, operation.Original, observed with { Link = link.Stamp });
+            return link.Data;
+        }
+        throw new StaleDataException("The original link changed. Compare the folders again.");
+    }
+
+    private static void RequireEmptyLinkName(WindowsFileSystem.DirectoryLease parent, string name)
+    {
+        using var present = WindowsNative.OpenChild(parent.Handle, name, WindowsNative.ReadAttributes,
+            FileShare.ReadWrite, exactCase: WindowsFileSystem.CheckCase(parent, name));
+        if (present is not null)
+            throw new StaleDataException("The backup name is already in use. Rename or move that item, then compare again.");
     }
 
     private void StageAndInstall(SyncPlan plan, PlannedOperation operation, int index, OperationControl control,
