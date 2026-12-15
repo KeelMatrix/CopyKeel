@@ -24,6 +24,18 @@ public sealed class ComparisonBannerTests
 
         Assert.Equal(title, banner.Title);
         Assert.Contains(detail, banner.Detail, StringComparison.Ordinal);
+        Assert.Equal(ResultQuery.NeedsAttention(status), banner.HasReviewItems);
+    }
+
+    [Fact]
+    public void Selecting_a_reviewed_original_moves_the_banner_to_backup_needed()
+    {
+        var summary = Summarize(true, ComparisonStatus.Conflict) with { ApprovedReviews = 1, SelectedReviews = 1 };
+        var banner = ComparisonBanner.FromSummary(summary);
+
+        Assert.Equal("Backup needed", banner.Title);
+        Assert.False(banner.HasReviewItems);
+        Assert.Contains("Apply selected changes", banner.Detail, StringComparison.Ordinal);
     }
 
     [Fact]

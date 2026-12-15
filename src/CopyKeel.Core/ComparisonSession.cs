@@ -10,7 +10,7 @@ public readonly record struct ComparisonEntry(
         (Result.Action == ProposedAction.Review && Approved);
 }
 
-public sealed record ComparisonSummary(long[] Counts, bool Complete)
+public sealed record ComparisonSummary(long[] Counts, bool Complete, long ApprovedReviews = 0, long SelectedReviews = 0)
 {
     public long this[ComparisonStatus status] => Counts[(int)status];
     public long Unchanged => this[ComparisonStatus.ProbablyIdentical] + this[ComparisonStatus.ContentIdentical];
@@ -178,17 +178,24 @@ public sealed class ComparisonSession
     public ComparisonSummary Summarize(CancellationToken cancellationToken = default)
     {
         var counts = new long[Enum.GetValues<ComparisonStatus>().Length];
+        long approvedReviews = 0, selectedReviews = 0;
         foreach (var id in Traverse())
         {
             cancellationToken.ThrowIfCancellationRequested();
             var n = nodes[id];
             counts[(int)n.Result.Status]++;
+            if (n.Result.Action == ProposedAction.Review && (n.Flags & Approved) != 0)
+            {
+                approvedReviews++;
+                if ((n.Flags & Selected) != 0)
+                    selectedReviews++;
+            }
             if (n.Scan is ScanState.Unscanned && n.Result.Status != ComparisonStatus.Unscanned)
                 counts[(int)ComparisonStatus.Unscanned]++;
         }
         if (nodes[0].Scan == ScanState.Failed)
             counts[(int)ComparisonStatus.Error]++;
-        return new(counts, nodes[0].Scan == ScanState.Complete);
+        return new(counts, nodes[0].Scan == ScanState.Complete, approvedReviews, selectedReviews);
     }
 
     public void Select(IEnumerable<int> ids, bool? include, bool subtree = false)

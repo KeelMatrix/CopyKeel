@@ -13,6 +13,8 @@ CopyKeel is a Windows x64 desktop application for manual Original → Backup syn
 
 **Compare all** scans saved profiles sequentially and shows per-profile summaries. It keeps one detailed result set in memory. Open and compare another profile to review its individual entries. The **Tools** menu also offers full-profile SHA-256 verification, rename and move candidates, duplicate originals, saved versions, and recovery.
 
+When the comparison asks for review, choose **Show items to review**, select a row, then choose **Review selected item**. The review explains the cause and what to do next. Use the Explorer buttons to inspect either side. For a link, a missing item, or an item Windows will not let CopyKeel inspect, Explorer opens the nearest folder CopyKeel can verify. You can correct names or permissions and compare again, or exclude a path you want to leave out. For differing copies that can be replaced, selecting the original adds it to the backup plan for separate approval.
+
 ## Comparison and exclusions
 
 | Mode | Behavior |

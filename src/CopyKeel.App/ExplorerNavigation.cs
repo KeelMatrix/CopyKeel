@@ -1,10 +1,31 @@
 using System.Diagnostics;
+using System.IO;
 using System.Runtime.InteropServices;
+using CopyKeel.Core;
+using CopyKeel.Infrastructure;
 
 namespace CopyKeel.App;
 
+internal readonly record struct ExplorerTarget(string Path, bool SelectFile, ExplorerEntry? StoppedAt = null);
+
 internal static class ExplorerNavigation
 {
+    public static ExplorerTarget Locate(string root, string relative, Func<string, ExplorerEntry> inspect)
+    {
+        var parent = "";
+        foreach (var name in relative.Split('\\', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var candidate = RelativePath.Join(parent, name);
+            var entry = RelativePath.IsSafeName(name) ? inspect(candidate) : ExplorerEntry.Unavailable;
+            if (candidate == relative && entry is ExplorerEntry.File or ExplorerEntry.Folder)
+                return new(Path.Combine(root, candidate), entry == ExplorerEntry.File);
+            if (entry != ExplorerEntry.Folder)
+                return new(Path.Combine(root, parent), false, entry == ExplorerEntry.File ? ExplorerEntry.Unavailable : entry);
+            parent = candidate;
+        }
+        return new(root, false);
+    }
+
     public static void Open(string path, bool selectFile)
     {
         if (!selectFile)

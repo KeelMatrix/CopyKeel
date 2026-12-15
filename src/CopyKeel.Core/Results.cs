@@ -2,19 +2,26 @@ namespace CopyKeel.Core;
 
 public enum ResultField { Name, Path, Status, OriginalSize, BackupSize, OriginalTime, BackupTime, Action, Verification, Scan }
 
-public sealed record ResultQuery(string Search, ComparisonStatus? Status, bool Flat, ResultField Sort, bool Descending)
+public sealed record ResultQuery(string Search, ComparisonStatus? Status, bool Flat, ResultField Sort, bool Descending,
+    bool NeedsAttentionOnly = false)
 {
+    public static bool NeedsAttention(ComparisonStatus status) =>
+        status is ComparisonStatus.Conflict or ComparisonStatus.Different or ComparisonStatus.Error;
+
     public int[] Build(ComparisonSession session, IReadOnlySet<int> expanded, CancellationToken cancellationToken = default)
     {
         var searching = !string.IsNullOrWhiteSpace(Search);
-        var all = Flat || searching || Status.HasValue;
+        var all = Flat || searching || Status.HasValue || NeedsAttentionOnly;
         if (all)
         {
             var results = new List<int>();
-            foreach (var id in session.Traverse())
+            var includeRoot = (NeedsAttentionOnly || Status == ComparisonStatus.Error) && session.Get(0).Scan == ScanState.Failed;
+            foreach (var id in session.Traverse(includeRoot: includeRoot))
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 var entry = session.Get(id);
+                if (NeedsAttentionOnly && (!NeedsAttention(entry.Result.Status) || entry.Approved))
+                    continue;
                 if (Status is { } status && status != entry.Result.Status &&
                     (status != ComparisonStatus.Unscanned || entry.Scan != ScanState.Unscanned))
                     continue;

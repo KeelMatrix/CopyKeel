@@ -52,7 +52,7 @@ internal sealed class UiCommand(Func<object?, Task> action, Func<bool> allowed, 
     }
 }
 
-internal sealed record FilterChoice(string Label, ComparisonStatus? Status);
+internal sealed record FilterChoice(string Label, ComparisonStatus? Status, bool NeedsAttentionOnly = false);
 internal sealed record DepthChoice(string Label, int? Depth, bool Custom = false);
 internal sealed record ComparisonModeChoice(ComparisonMode Value, string Label, string Description);
 
@@ -70,7 +70,7 @@ internal sealed class ResultRow
         Handle = handle;
         Revision = revision;
         Expanded = expanded;
-        Indent = new Thickness(flat ? 0 : Math.Min(item.Depth - 1, 22) * 12, 0, 0, 0);
+        Indent = new Thickness(flat ? 0 : Math.Clamp(item.Depth - 1, 0, 22) * 12, 0, 0, 0);
         selected = item.SelectedCount == 0 ? false : item.SelectedCount == item.CandidateCount ? true : null;
     }
 
@@ -79,13 +79,14 @@ internal sealed class ResultRow
     public NodeHandle Handle { get; }
     public long Revision { get; }
     public int Id => Entry.Id;
-    public string Name => Entry.Name;
+    public string Name => Entry.Id == 0 ? "Compared folders" : Entry.Name;
     public string RelativePath { get; }
     public string Status => Text.Label(Entry.Result.Status);
     public string Action => Text.Label(Entry.Result.Action);
     public string Verified => Text.Label(Entry.Result.Verification);
     public string Scan => Text.Label(Entry.Scan);
-    public string? Detail => Entry.Detail ?? (Entry.Scan == ScanState.Unscanned ? "Expand to compare immediate contents." : null);
+    public string? Detail => ComparisonIssue.For(Entry)?.Title ?? Entry.Detail ??
+        (Entry.Scan == ScanState.Unscanned ? "Expand to compare immediate contents." : null);
     public string OriginalSize => Entry.Original is { IsDirectory: false } value ? Text.Bytes(value.Size) : "—";
     public string BackupSize => Entry.Backup is { IsDirectory: false } value ? Text.Bytes(value.Size) : "—";
     public string OriginalTime => Entry.Original?.LastWriteUtc.ToLocalTime().ToString("g") ?? "—";

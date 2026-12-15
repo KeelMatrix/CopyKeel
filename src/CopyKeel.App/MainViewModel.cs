@@ -1,6 +1,8 @@
 using System.Collections.ObjectModel;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Input;
 using System.Windows.Threading;
@@ -17,6 +19,7 @@ internal sealed class MainViewModel : Observable
     private readonly ComparisonService comparisonService;
     private readonly CopyEngine engine;
     private readonly Dialogs dialogs;
+    private readonly Action<string, bool> launchExplorer;
     private readonly Dispatcher dispatcher;
     private readonly DispatcherTimer progressTimer;
     private readonly DispatcherTimer filterTimer;
@@ -69,12 +72,13 @@ internal sealed class MainViewModel : Observable
     private bool descending;
     private bool flat;
 
-    public MainViewModel(Window owner, LocalState store)
+    public MainViewModel(Window owner, LocalState store, Action<string, bool>? launchExplorer = null)
     {
         this.store = store;
         disk = new(store.Recovery);
         dispatcher = owner.Dispatcher;
         dialogs = new(owner);
+        this.launchExplorer = launchExplorer ?? ExplorerNavigation.Open;
         comparisonService = new(disk);
         engine = new(disk, store.Recovery);
         var savedSettings = store.LoadSettings();
@@ -137,7 +141,10 @@ internal sealed class MainViewModel : Observable
         Add("VerifyProfile", _ => Compare(integrity: true));
         Add("Prepare", _ => OnDemand("prepare"), HasSession);
         Add("Exclude", _ => ExcludeRows(), HasSession);
-        Add("Review", _ => ApproveRows(), HasSession);
+        Add("ShowIssues", _ => ShowIssues(), () => HasSession() && Banner?.HasReviewItems == true);
+        Add("ReviewIssue", _ => ReviewIssue(), () => HasSession() && HasHighlightedIssue);
+        Add("Review", _ => ApproveRows(), () => HasSession() && highlighted.Any(handle => session!.Contains(handle) &&
+            session.Get(handle.Id).Result.Action == ProposedAction.Review));
         Add("OriginalExplorer", _ => Explorer(false), HasSession);
         Add("BackupExplorer", _ => Explorer(true), HasSession);
         Add("DryRun", _ => Apply(dry: true), CanApply);
@@ -168,7 +175,7 @@ internal sealed class MainViewModel : Observable
     public IReadOnlyList<DepthChoice> Depths { get; } =
         [new("1 level", 1), new("2 levels", 2), new("3 levels", 3), new("5 levels", 5),
          new("10 levels", 10), new("Unlimited", null), new("Custom", null, Custom: true)];
-    public IReadOnlyList<FilterChoice> Filters { get; } = new[] { new FilterChoice("All statuses", null) }
+    public IReadOnlyList<FilterChoice> Filters { get; } = new[] { new FilterChoice("All statuses", null), new("Needs attention", null, true) }
         .Concat(Enum.GetValues<ComparisonStatus>().Select(value => new FilterChoice(Text.Label(value), value))).ToArray();
 
     public Profile? ActiveProfile
@@ -266,6 +273,8 @@ internal sealed class MainViewModel : Observable
     public string ReportSummary { get; private set; } = "Run a dry run or backup to see its results.";
     public int ResultTab { get => resultTab; set => Set(ref resultTab, value); }
     public AppSettings Settings => settings;
+    public bool HasHighlightedIssue => session is { } current && highlighted.Length > 0 && current.Contains(highlighted[0]) &&
+        ResultQuery.NeedsAttention(current.Get(highlighted[0].Id).Result.Status);
 
     private int PageCount => (int)((resultIds.LongLength + settings.PageSize - 1) / settings.PageSize);
     private bool HasSession() => Idle && session is not null;
@@ -273,7 +282,11 @@ internal sealed class MainViewModel : Observable
     public void Highlight(IEnumerable<ResultRow> items)
     {
         if (Idle && session is { } current)
+        {
             highlighted = items.Where(item => Matches(current, item)).Select(item => item.Handle).ToArray();
+            Notify(nameof(HasHighlightedIssue));
+            CommandManager.InvalidateRequerySuggested();
+        }
     }
     public void RunCommand(string key, object? parameter = null) => Commands[key].Execute(parameter);
 
@@ -314,6 +327,7 @@ internal sealed class MainViewModel : Observable
         resultRevision = summaryRevision = -1;
         Rows = [];
         highlighted = [];
+        Notify(nameof(HasHighlightedIssue));
         Summary = "Compare the selected folders to review proposed changes.";
         Banner = null;
         comparisonInterrupted = false;
@@ -548,7 +562,7 @@ internal sealed class MainViewModel : Observable
     {
         if (session is not { } current)
             return;
-        var query = new ResultQuery(Search.Trim(), Filter.Status, Flat, sort, descending);
+        var query = new ResultQuery(Search.Trim(), Filter.Status, Flat, sort, descending, Filter.NeedsAttentionOnly);
         var folders = expanded.ToArray();
         var previousSummary = summaryRevision;
         projectionCancel?.Cancel();
@@ -575,7 +589,7 @@ internal sealed class MainViewModel : Observable
             resultIds = result.Ids;
             resultRevision = result.Revision;
             projectionDirty = false;
-            displayedFlat = query.Flat || query.Status.HasValue || query.Search.Length != 0;
+            displayedFlat = query.Flat || query.Status.HasValue || query.Search.Length != 0 || query.NeedsAttentionOnly;
             if (resetPage)
                 page = 0;
             page = Math.Clamp(page, 0, Math.Max(0, PageCount - 1));
@@ -681,7 +695,7 @@ internal sealed class MainViewModel : Observable
     {
         var current = session!;
         var previous = current.Revision;
-        var candidates = new ResultQuery(Search.Trim(), Filter.Status, true, ResultField.Name, false);
+        var candidates = new ResultQuery(Search.Trim(), Filter.Status, true, ResultField.Name, false, Filter.NeedsAttentionOnly);
         await Track((operation, tracker) =>
         {
             tracker.Observe(OperationPhase.Planning, "Filtered results");
@@ -694,7 +708,7 @@ internal sealed class MainViewModel : Observable
 
     private async Task SelectStatus()
     {
-        if (Filter.Status is null)
+        if (Filter.Status is null && !Filter.NeedsAttentionOnly)
             throw new ArgumentException("Choose a status before selecting by status.");
         await SelectFiltered(true);
     }
@@ -790,6 +804,54 @@ internal sealed class MainViewModel : Observable
         comparison = current.Options;
         Notify(nameof(OptionsText));
         await RefreshRows(counts: true);
+    }
+
+    private async Task ShowIssues()
+    {
+        ResultTab = 0;
+        Search = "";
+        Filter = Filters.Single(choice => choice.NeedsAttentionOnly);
+        filterTimer.Stop();
+        await RefreshRows(resetPage: true);
+        Status = "Select a row, then choose Review selected item for the cause and next step.";
+    }
+
+    private async Task ReviewIssue()
+    {
+        var current = session!;
+        var handle = highlighted[0];
+        var revision = current.Revision;
+        var entry = current.Get(handle.Id);
+        var path = current.GetPath(handle.Id);
+        if (ComparisonIssue.For(entry) is not { } issue)
+            return;
+        var canExclude = issue.CanExclude && entry.Id != 0 && path.Split('\\').All(RelativePath.IsSafeName);
+        var action = dialogs.ReviewIssue(path.Length == 0 ? "Compared folders" : path, entry, issue, canExclude,
+            backup => OpenExplorer(backup, handle));
+        if (action == IssueAction.Close)
+            return;
+        if (action == IssueAction.Exclude && !dialogs.Confirm("Exclude this path",
+            $"Skip {path} on both sides of this comparison and in the backup plan? You can remove the rule in Exclusions.",
+            "Exclude path", defaultAction: false))
+            return;
+
+        await Mutate(() =>
+        {
+            if (!ReferenceEquals(current, session) || current.Revision != revision || !current.Contains(handle))
+                throw new StaleDataException("The comparison changed. Select the item and review it again.");
+            if (action == IssueAction.Exclude && canExclude)
+                current.Exclude(handle.Id);
+            else if (action == IssueAction.SelectOriginal)
+                current.ApproveReview(handle.Id);
+        });
+        if (action == IssueAction.Exclude)
+        {
+            comparison = current.Options;
+            Notify(nameof(OptionsText));
+        }
+        await RefreshRows(counts: true);
+        Status = action == IssueAction.Exclude ? "Path excluded. You can back up the remaining selected items." :
+            "Original selected. Choose Apply selected changes to review the backup plan.";
     }
 
     private async Task ApproveRows()
@@ -1282,43 +1344,75 @@ internal sealed class MainViewModel : Observable
 
     private Task Explorer(bool backup)
     {
-        var (path, selectFile) = GetExplorerTarget(backup);
-        ExplorerNavigation.Open(path, selectFile);
+        Status = OpenExplorer(backup);
         return Task.CompletedTask;
     }
 
-    internal (string Path, bool SelectFile) GetExplorerTarget(bool backup)
+    private string OpenExplorer(bool backup, NodeHandle? selected = null)
+    {
+        var side = backup ? "backup" : "original";
+        ExplorerTarget target;
+        try
+        {
+            target = GetExplorerTarget(backup, selected);
+        }
+        catch (Exception failure) when (failure is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            store.Log(failure.ToString());
+            return $"CopyKeel couldn’t verify the {side} folder. Check its drive and location, then compare again.";
+        }
+        try
+        {
+            launchExplorer(target.Path, target.SelectFile);
+            return target.StoppedAt switch
+            {
+                ExplorerEntry.Linked => $"Opened the {side} folder containing the link or placeholder.",
+                ExplorerEntry.AccessDenied => $"Opened the nearest {side} folder. Windows denied access to the item. Ask the folder owner for access.",
+                ExplorerEntry.Unavailable => $"Opened the nearest {side} folder. Check the item in Explorer, then compare again.",
+                ExplorerEntry.Missing => $"Opened the nearest {side} folder because the item is missing on this side.",
+                _ => $"Opened the {side} location in Explorer."
+            };
+        }
+        catch (Exception failure) when (IsExplorerLaunchError(failure))
+        {
+            store.Log(failure.ToString());
+            if (target.SelectFile)
+            {
+                try
+                {
+                    launchExplorer(Path.GetDirectoryName(target.Path)!, false);
+                    return $"Opened the containing {side} folder. Windows couldn’t select the file. Check its name and access in Explorer.";
+                }
+                catch (Exception folderFailure) when (IsExplorerLaunchError(folderFailure))
+                {
+                    store.Log(folderFailure.ToString());
+                }
+            }
+            return $"Windows couldn’t open the {side} location. Try opening your chosen {side} folder directly in Explorer, then compare again.";
+        }
+    }
+
+    private static bool IsExplorerLaunchError(Exception failure) =>
+        failure is IOException or UnauthorizedAccessException or ArgumentException or Win32Exception or COMException;
+
+    internal ExplorerTarget GetExplorerTarget(bool backup, NodeHandle? selected = null)
     {
         var current = session!;
-        var handle = highlighted.Length == 0 ? current.Handle(0) : highlighted[0];
+        var handle = selected ?? (highlighted.Length == 0 ? current.Handle(0) : highlighted[0]);
         if (!current.Contains(handle))
             throw new StaleDataException("The selected path changed. Select it again.");
         var entry = current.Get(handle.Id);
         var endpoint = backup ? current.Backup : current.Original;
         var stamp = backup ? entry.Backup : entry.Original;
-        if (stamp is { Reparse: true })
-            throw new SafetyException("The selected item is a link or reparse point.");
 
         var mounted = disk.Identify(endpoint.DisplayPath);
         if (mounted.Volume != endpoint.Volume || mounted.RootId != endpoint.RootId)
             throw new SafetyException("The selected root changed. Compare the folders again.");
 
         var relative = current.GetPath(entry.Id);
-        var parent = "";
         var operation = new OperationControl(CancellationToken.None);
-        foreach (var name in relative.Split('\\', StringSplitOptions.RemoveEmptyEntries))
-        {
-            var candidate = RelativePath.Join(parent, name);
-            var observed = disk.Probe(endpoint, candidate, operation)?.Stamp;
-            if (observed is { Reparse: true })
-                throw new SafetyException("The selected path contains a link or reparse point.");
-            if (observed is null || (!observed.Value.IsDirectory && candidate != relative))
-                return (Path.Combine(endpoint.DisplayPath, parent), false);
-            if (candidate == relative)
-                return (Path.Combine(endpoint.DisplayPath, candidate), !observed.Value.IsDirectory);
-            parent = candidate;
-        }
-        return (endpoint.DisplayPath, false);
+        return ExplorerNavigation.Locate(endpoint.DisplayPath, relative, candidate =>
+            candidate == relative && stamp?.Reparse == true ? ExplorerEntry.Linked : disk.InspectForExplorer(endpoint, candidate, operation));
     }
 
     private async Task<T> Track<T>(Func<OperationControl, ProgressTracker, T> work, SyncPlan? plan = null)

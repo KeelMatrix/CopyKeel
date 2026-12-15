@@ -105,6 +105,8 @@
                                            AutomationProperties.LiveSetting="Polite"/>
                                 <TextBlock Text="{Binding Banner.Detail}" TextWrapping="Wrap"
                                            Style="{StaticResource Caption}" Margin="0,2,0,0"/>
+                                <Button Content="Show items to review" Command="{Binding Commands[ShowIssues]}" Margin="0,6,0,0"
+                                        Visibility="{Binding Banner.HasReviewItems, Converter={StaticResource VisibleWhenTrue}}"/>
                             </StackPanel>
                         </Border>
                         <TextBlock Text="{Binding Summary}" Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="2,0,2,6"
@@ -128,7 +130,7 @@
                             </ItemsPanelTemplate>
                         </DataGrid.ItemsPanel>
                         <DataGrid.ContextMenu>
-                            <ContextMenu>
+                            <ContextMenu Opened="ResultsMenu_Opened">
                                 <MenuItem Header="Compare immediate contents" Tag="Immediate" Click="Action_Click"/>
                                 <MenuItem Header="Compare one additional level" Tag="Extend" Click="Action_Click"/>
                                 <MenuItem Header="Compare recursively" Tag="Recursive" Click="Action_Click"/>
@@ -137,7 +139,8 @@
                                 <MenuItem Header="Prepare entire folder for backup" Tag="Prepare" Click="Action_Click"/>
                                 <MenuItem Header="Exclude selected path" Tag="Exclude" Click="Action_Click"/>
                                 <Separator/>
-                                <MenuItem Header="Review and select conflicting files…" Tag="Review" Click="Action_Click"/>
+                                <MenuItem Header="Review this item…" Tag="ReviewIssue" Click="Action_Click"/>
+                                <MenuItem Header="Select reviewed originals…" Tag="Review" Click="Action_Click"/>
                                 <MenuItem Header="Show original in Explorer" Tag="OriginalExplorer" Click="Action_Click"/>
                                 <MenuItem Header="Show backup in Explorer" Tag="BackupExplorer" Click="Action_Click"/>
                             </ContextMenu>
@@ -188,6 +191,8 @@
                             <Button Content="Previous" Margin="0,0,6,0" Command="{Binding Commands[Previous]}"/>
                             <Button Content="Next" Command="{Binding Commands[Next]}"/>
                         </StackPanel>
+                        <Button DockPanel.Dock="Left" Content="Review selected item…" Command="{Binding Commands[ReviewIssue]}" Margin="0,0,8,0"
+                                Visibility="{Binding HasHighlightedIssue, Converter={StaticResource VisibleWhenTrue}}"/>
                         <TextBlock Text="{Binding PageLabel}" Style="{StaticResource Caption}" VerticalAlignment="Center"/>
                     </DockPanel>
                 </Grid>

@@ -1,3 +1,6 @@
+using System.Diagnostics;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
@@ -33,7 +36,8 @@ public sealed class DesktopTests
                     app.InitializeComponent();
                     app.ApplyTheme(AppTheme.Dark);
                     var store = new LocalState(Path.Combine(root, "State"));
-                    var window = new MainWindow(store)
+                    var launches = new List<(string Path, bool SelectFile)>();
+                    var window = new MainWindow(store, (path, selectFile) => launches.Add((path, selectFile)))
                     {
                         ShowActivated = false,
                         ShowInTaskbar = false,
@@ -213,25 +217,95 @@ public sealed class DesktopTests
                     model.RunCommand("Compare");
                     await WaitFor(() => model.Idle && model.Rows.Any(row => row.Name == Path.GetFileName(originalFile)));
                     model.Highlight([Assert.Single(model.Rows, row => row.Name == Path.GetFileName(originalFile))]);
-                    Assert.Equal((originalFile, true), model.GetExplorerTarget(backup: false));
-                    Assert.Equal((existingParent, false), model.GetExplorerTarget(backup: true));
+                    Assert.Equal(new ExplorerTarget(originalFile, true), model.GetExplorerTarget(backup: false));
+                    Assert.Equal(new ExplorerTarget(existingParent, false, ExplorerEntry.Missing), model.GetExplorerTarget(backup: true));
 
                     Directory.Delete(existingParent);
-                    Assert.Equal((explorerTarget, false), model.GetExplorerTarget(backup: true));
+                    Assert.Equal(new ExplorerTarget(explorerTarget, false, ExplorerEntry.Missing), model.GetExplorerTarget(backup: true));
                     Directory.CreateDirectory(Path.GetDirectoryName(backupFile)!);
                     File.Copy(originalFile, backupFile);
-                    Assert.Equal((backupFile, true), model.GetExplorerTarget(backup: true));
+                    Assert.Equal(new ExplorerTarget(backupFile, true), model.GetExplorerTarget(backup: true));
 
                     File.Delete(originalFile);
                     model.RunCommand("Compare");
                     await WaitFor(() => model.Idle && model.Banner?.Tone == ComparisonTone.Green);
                     model.Highlight([Assert.Single(model.Rows, row => row.Name == Path.GetFileName(backupFile))]);
                     var originalParent = Path.GetDirectoryName(originalFile)!;
-                    Assert.Equal((originalParent, false), model.GetExplorerTarget(backup: false));
+                    Assert.Equal(new ExplorerTarget(originalParent, false, ExplorerEntry.Missing), model.GetExplorerTarget(backup: false));
                     Directory.Delete(originalParent);
                     Directory.Delete(Path.GetDirectoryName(originalParent)!);
-                    Assert.Equal((explorerSource, false), model.GetExplorerTarget(backup: false));
-                    Assert.Equal((backupFile, true), model.GetExplorerTarget(backup: true));
+                    Assert.Equal(new ExplorerTarget(explorerSource, false, ExplorerEntry.Missing), model.GetExplorerTarget(backup: false));
+                    Assert.Equal(new ExplorerTarget(backupFile, true), model.GetExplorerTarget(backup: true));
+
+                    var outside = Directory.CreateDirectory(Path.Combine(root, "Outside comparison")).FullName;
+                    var originalLink = Path.Combine(explorerSource, "blocked");
+                    var backupBlocked = Directory.CreateDirectory(Path.Combine(explorerTarget, "blocked"));
+                    var originalAccess = backupBlocked.GetAccessControl(AccessControlSections.Access);
+                    using var identity = WindowsIdentity.GetCurrent();
+                    var denied = backupBlocked.GetAccessControl(AccessControlSections.Access);
+                    denied.AddAccessRule(new FileSystemAccessRule(identity.User!, FileSystemRights.ListDirectory, AccessControlType.Deny));
+                    var junction = new ProcessStartInfo("cmd.exe") { UseShellExecute = false, RedirectStandardOutput = true, CreateNoWindow = true };
+                    foreach (var argument in new[] { "/d", "/c", "mklink", "/J", originalLink, outside })
+                        junction.ArgumentList.Add(argument);
+                    using var created = Process.Start(junction)!;
+                    var junctionOutput = await created.StandardOutput.ReadToEndAsync();
+                    await created.WaitForExitAsync();
+                    Assert.True(created.ExitCode == 0, junctionOutput);
+                    try
+                    {
+                        backupBlocked.SetAccessControl(denied);
+                        File.WriteAllText(Path.Combine(explorerSource, "ordinary.txt"), "still eligible");
+                        model.RunCommand("Compare");
+                        await WaitFor(() => model.Idle && model.Banner?.Title == "Review needed");
+                        model.RunCommand("ShowIssues");
+                        await WaitFor(() => model.Idle && model.Rows.Count == 1 && model.Rows[0].Name == "blocked");
+                        var blocked = Assert.Single(model.Rows);
+                        model.Highlight([blocked]);
+                        Assert.True(model.HasHighlightedIssue);
+                        Assert.Contains("link or placeholder", blocked.Detail, StringComparison.Ordinal);
+                        Assert.False(blocked.CanPick);
+                        Assert.True(model.Commands["Apply"].CanExecute(null));
+
+                        model.RunCommand("OriginalExplorer");
+                        Assert.Equal((explorerSource, false), Assert.Single(launches));
+                        Assert.Contains("link or placeholder", model.Status, StringComparison.Ordinal);
+                        launches.Clear();
+                        model.RunCommand("BackupExplorer");
+                        Assert.Equal((explorerTarget, false), Assert.Single(launches));
+                        Assert.Contains("denied access", model.Status, StringComparison.Ordinal);
+
+                        var inspectReview = dispatcher.InvokeAsync(() =>
+                        {
+                            var review = Assert.Single(app.Windows.OfType<Window>(), item => item.Owner == window);
+                            try
+                            {
+                                Assert.StartsWith("Review comparison item", review.Title, StringComparison.Ordinal);
+                                var layout = Assert.IsType<DockPanel>(review.Content);
+                                var body = Assert.IsType<StackPanel>(Assert.Single(layout.Children.OfType<ScrollViewer>()).Content);
+                                Assert.Contains(body.Children.OfType<TextBlock>(), text => text.Text.Contains("download it", StringComparison.Ordinal));
+                                var controls = Assert.Single(body.Children.OfType<WrapPanel>());
+                                var show = Assert.Single(controls.Children.OfType<Button>(), button => Equals(button.Content, "Show backup in Explorer"));
+                                launches.Clear();
+                                show.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                                Assert.Equal((explorerTarget, false), Assert.Single(launches));
+                                Assert.Contains(body.Children.OfType<TextBlock>(), text => text.Text.Contains("denied access", StringComparison.Ordinal));
+                                var actions = Assert.Single(layout.Children.OfType<StackPanel>());
+                                Assert.Contains(actions.Children.OfType<Button>(), button => Equals(button.Content, "Exclude this path…"));
+                                Assert.DoesNotContain(actions.Children.OfType<Button>(), button => Equals(button.Content, "Select original for backup"));
+                            }
+                            finally
+                            {
+                                review.Close();
+                            }
+                        }, DispatcherPriority.ApplicationIdle);
+                        model.RunCommand("ReviewIssue");
+                        await inspectReview;
+                    }
+                    finally
+                    {
+                        backupBlocked.SetAccessControl(originalAccess);
+                        Directory.Delete(originalLink);
+                    }
 
                     app.ApplyTheme(AppTheme.Light);
                     window.Close();

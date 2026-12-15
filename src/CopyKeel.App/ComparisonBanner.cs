@@ -4,16 +4,19 @@ namespace CopyKeel.App;
 
 internal enum ComparisonTone { Green, Yellow, Red }
 
-internal sealed record ComparisonBanner(ComparisonTone Tone, string Title, string Detail)
+internal sealed record ComparisonBanner(ComparisonTone Tone, string Title, string Detail, bool HasReviewItems = false)
 {
     public static ComparisonBanner FromSummary(ComparisonSummary summary, bool cancelled = false)
     {
         var needsBackup = summary[ComparisonStatus.New] + summary[ComparisonStatus.NewDirectory] +
-            summary[ComparisonStatus.Modified] > 0;
+            summary[ComparisonStatus.Modified] + summary.SelectedReviews > 0;
         if (summary[ComparisonStatus.Error] > 0)
-            return new(ComparisonTone.Red, "Comparison has errors", "Check the files or folders marked Error in the comparison results.");
-        if (summary[ComparisonStatus.Conflict] + summary[ComparisonStatus.Different] > 0)
-            return new(ComparisonTone.Red, "Review needed", "Check items marked Conflict or Different before copying files.");
+            return new(ComparisonTone.Red, "Comparison has errors",
+                "CopyKeel could not read some items marked Error. Open the review list for the cause and next step.", HasReviewItems: true);
+        if (summary[ComparisonStatus.Conflict] + summary[ComparisonStatus.Different] > summary.ApprovedReviews)
+            return new(ComparisonTone.Red, "Review needed",
+                "Items marked Conflict or Different need a decision or a fix before they can be copied. Other eligible files can still be backed up.",
+                HasReviewItems: true);
         if (cancelled || !summary.Complete)
         {
             var detail = cancelled ? "The comparison was cancelled. Run it again to finish checking both folders." :
@@ -23,7 +26,9 @@ internal sealed record ComparisonBanner(ComparisonTone Tone, string Title, strin
             return new(ComparisonTone.Yellow, "Comparison incomplete", detail);
         }
         if (needsBackup)
-            return new(ComparisonTone.Yellow, "Backup needed", "New or modified items are ready for you to review and copy.");
+            return new(ComparisonTone.Yellow, "Backup needed", summary.SelectedReviews > 0
+                ? "Reviewed files are selected. Use Apply selected changes to review the backup plan."
+                : "New or modified items are ready for you to review and copy.");
 
         var evidence = summary[ComparisonStatus.ProbablyIdentical] > 0
             ? "Some files matched by size and modification time."

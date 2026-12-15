@@ -15,10 +15,10 @@ public partial class MainWindow : Window
 
     public MainWindow() : this(new LocalState()) { }
 
-    internal MainWindow(LocalState store)
+    internal MainWindow(LocalState store, Action<string, bool>? launchExplorer = null)
     {
         InitializeComponent();
-        model = new(this, store);
+        model = new(this, store, launchExplorer);
         DataContext = model;
         foreach (var column in ResultGrid.Columns)
             if (column.SortMemberPath.Length > 0 && model.Settings.HiddenColumns.Contains(column.SortMemberPath))
@@ -94,10 +94,17 @@ public partial class MainWindow : Window
     {
         menu.PlacementTarget = control;
         menu.Placement = PlacementMode.Bottom;
+        UpdateMenuCommands(menu);
+        menu.IsOpen = true;
+    }
+
+    private void ResultsMenu_Opened(object sender, RoutedEventArgs e) => UpdateMenuCommands((ContextMenu)sender);
+
+    private void UpdateMenuCommands(ContextMenu menu)
+    {
         foreach (var item in menu.Items.OfType<MenuItem>())
             if (item.Tag is string action)
                 item.IsEnabled = model.Commands[action].CanExecute(null);
-        menu.IsOpen = true;
     }
 
     private void Action_Click(object sender, RoutedEventArgs e)

@@ -6,6 +6,8 @@ using Microsoft.Win32.SafeHandles;
 
 namespace CopyKeel.Infrastructure;
 
+public enum ExplorerEntry { Missing, File, Folder, Linked, AccessDenied, Unavailable }
+
 public sealed class WindowsFileSystem(RecoveryStore? recovery = null) : IScanFileSystem
 {
     internal const int BufferSize = 1 << 20;
@@ -139,6 +141,38 @@ public sealed class WindowsFileSystem(RecoveryStore? recovery = null) : IScanFil
         catch (DirectoryNotFoundException)
         {
             return null;
+        }
+    }
+
+    public ExplorerEntry InspectForExplorer(Endpoint root, string relative, OperationControl control)
+    {
+        try
+        {
+            var observed = Probe(root, relative, control);
+            if (observed?.Directory is { } expected)
+            {
+                using var directory = Pin(root, relative);
+                return IdentityOf(WindowsNative.Inspect(directory.Handle)) == expected
+                    ? ExplorerEntry.Folder : ExplorerEntry.Unavailable;
+            }
+            return observed?.Stamp switch
+            {
+                null => ExplorerEntry.Missing,
+                { Reparse: true } => ExplorerEntry.Linked,
+                _ => ExplorerEntry.File
+            };
+        }
+        catch (StorageException failure) when (failure.Code == 5)
+        {
+            return ExplorerEntry.AccessDenied;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return ExplorerEntry.AccessDenied;
+        }
+        catch (Exception failure) when (failure is IOException or ArgumentException)
+        {
+            return ExplorerEntry.Unavailable;
         }
     }
 
