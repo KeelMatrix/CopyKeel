@@ -379,7 +379,9 @@
                 <Border Grid.Row="1" BorderThickness="0,1,0,0" BorderBrush="{DynamicResource SubtleBorder}" Padding="12,8"
                         Visibility="{Binding Busy, Converter={StaticResource VisibleWhenTrue}}">
                     <StackPanel>
-                        <TextBlock Text="{Binding ProgressHeading}" TextTrimming="CharacterEllipsis" ToolTip="{Binding ProgressHeading}"/>
+                        <TextBlock Text="{Binding ProgressHeading}" FontWeight="SemiBold"/>
+                        <TextBlock Text="{Binding ProgressTiming}" Style="{StaticResource Caption}" Margin="0,2,0,0"
+                                   MinHeight="16" TextTrimming="CharacterEllipsis" ToolTip="{Binding ProgressTiming}"/>
                         <DockPanel Margin="0,5,0,0" MinHeight="12">
                             <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Margin="8,0,0,0">
                                 <Button Content="{Binding PauseLabel}" Margin="0,0,6,0" Command="{Binding Commands[Pause]}"/>

@@ -133,16 +133,6 @@ internal static class Text
     public static string Time(TimeSpan time) => time.TotalHours >= 1 ? $"{(int)time.TotalHours}h {time.Minutes}m" :
         time.TotalMinutes >= 1 ? $"{time.Minutes}m {time.Seconds}s" : $"{Math.Max(0, (int)time.TotalSeconds)}s";
 
-    public static string Eta(EtaRange eta)
-    {
-        if (eta is not { Minimum: { } from, Maximum: { } to })
-            return "Calculating estimate…";
-        var step = to.TotalMinutes >= 10 ? 300 : to.TotalMinutes >= 1 ? 30 : 5;
-        var lower = TimeSpan.FromSeconds(Math.Floor(from.TotalSeconds / step) * step);
-        var upper = TimeSpan.FromSeconds(Math.Ceiling(to.TotalSeconds / step) * step);
-        return $"About {Time(lower)}–{Time(upper)} remaining · {eta.Confidence} confidence";
-    }
-
     public static string Label<T>(T value) where T : Enum => value.ToString() switch
     {
         "MatchedDirectory" => "Matched folder",

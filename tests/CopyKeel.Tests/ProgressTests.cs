@@ -273,6 +273,25 @@ public sealed class ProgressTests
     }
 
     [Fact]
+    public void One_slow_worker_does_not_report_a_stall_while_another_worker_is_copying()
+    {
+        var plan = Plan(2, _ => 10_000_000, workers: 2);
+        var clock = new Clock();
+        var tracker = new ProgressTracker(plan, clock);
+        tracker.Begin(0, plan.Operations[0]);
+        tracker.Stage(0, OperationPhase.Flushing);
+        tracker.Begin(1, plan.Operations[1]);
+        tracker.Stage(1, OperationPhase.Copying);
+
+        clock.Advance(8);
+        tracker.Transfer(1, 1_000_000);
+        Assert.False(tracker.Snapshot().Stalled);
+
+        clock.Advance(5);
+        Assert.True(tracker.Snapshot().Stalled);
+    }
+
+    [Fact]
     public void Slow_flushes_increase_eta_without_reducing_measured_copy_bandwidth()
     {
         var plan = Plan(120, _ => 2_000_000, VerificationMode.Basic);

@@ -31,6 +31,8 @@ internal sealed class MainViewModel : Observable
     private CancellationTokenSource? projectionCancel;
     private OperationControl? control;
     private ProgressTracker? progress;
+    private CopyProgressDisplay? copyProgress;
+    private TimeSpan lastProgressDetailsAt;
     private ComparisonSession? session;
     private RunReport? lastReport;
     private Profile? activeProfile;
@@ -55,6 +57,7 @@ internal sealed class MainViewModel : Observable
     private double progressValue;
     private string status;
     private string progressHeading = "";
+    private string progressTiming = "";
     private string progressDetails = "";
     private string volumeText = "Choose a backup folder to identify its volume.";
     private string summary = "Choose folders and compare to review proposed changes.";
@@ -266,6 +269,7 @@ internal sealed class MainViewModel : Observable
     public bool Indeterminate { get => indeterminate; private set => Set(ref indeterminate, value); }
     public double ProgressValue { get => progressValue; private set => Set(ref progressValue, value); }
     public string ProgressHeading { get => progressHeading; private set => Set(ref progressHeading, value); }
+    public string ProgressTiming { get => progressTiming; private set => Set(ref progressTiming, value); }
     public string ProgressDetails { get => progressDetails; private set => Set(ref progressDetails, value); }
     public string PauseLabel => control?.IsPaused == true ? "Resume" : "Pause";
     public string PageLabel => $"{(resultIds.Length == 0 ? 0 : page + 1):N0} / {PageCount:N0} · {resultIds.LongLength:N0} rows";
@@ -1429,9 +1433,10 @@ internal sealed class MainViewModel : Observable
         var tracker = new ProgressTracker(plan, control: operation);
         control = operation;
         progress = tracker;
+        copyProgress = plan is null ? null : new(plan.IsArchiveTransfer ? "Transferring saved version" : "Backing up files");
         Busy = true;
         HasProgress = true;
-        RefreshProgress();
+        RefreshProgress(forceDetails: true);
         progressTimer.Start();
         try
         {
@@ -1461,10 +1466,11 @@ internal sealed class MainViewModel : Observable
         }
         finally
         {
-            RefreshProgress();
+            RefreshProgress(forceDetails: true);
             progressTimer.Stop();
             Indeterminate = false;
             progress = null;
+            copyProgress = null;
             control = null;
             cancel = null;
             Busy = false;
@@ -1481,7 +1487,7 @@ internal sealed class MainViewModel : Observable
             else
                 operation.Pause();
             Notify(nameof(PauseLabel));
-            RefreshProgress();
+            RefreshProgress(forceDetails: true);
         }
         return Task.CompletedTask;
     }
@@ -1492,35 +1498,33 @@ internal sealed class MainViewModel : Observable
         control?.Resume();
         progress?.Observe(OperationPhase.Cancelling, "");
         Status = "Cancelling at the next safe boundary.";
+        RefreshProgress(forceDetails: true);
         CommandManager.InvalidateRequerySuggested();
         return Task.CompletedTask;
     }
 
-    private void RefreshProgress()
+    private void RefreshProgress(bool forceDetails = false)
     {
         if (progress is not { } tracker)
             return;
         var snapshot = tracker.Snapshot();
         Indeterminate = snapshot.EstimatedWorkProgress is null && snapshot.Phase != OperationPhase.Finished;
         ProgressValue = (snapshot.EstimatedWorkProgress ?? 0) * 100;
-        var phase = cancel?.IsCancellationRequested == true ? "Cancelling" :
-            snapshot.Phase == OperationPhase.PauseRequested ? "Pause requested" : Text.Label(snapshot.Phase);
-        var estimate = snapshot.Phase is OperationPhase.Finished or OperationPhase.Error or OperationPhase.Cancelling ? "" :
-            snapshot.Stalled ? $"Waiting for storage or processing · {Text.Time(snapshot.SinceActivity)} since progress" :
-            snapshot.Phase == OperationPhase.Paused ? Text.Eta(snapshot.Eta) :
-            snapshot.Phase == OperationPhase.PauseRequested ? "Waiting for workers to reach a safe checkpoint" :
-            snapshot.PlannedBytes > 0 || snapshot.Pending > 0 ? Text.Eta(snapshot.Eta) : "ETA unknown";
-        ProgressHeading = phase + (estimate.Length == 0 ? "" : $"  ·  {estimate}") +
-            (snapshot.Path.Length == 0 ? "" : $"  ·  {snapshot.Path}");
-        var finish = snapshot.Phase is not (OperationPhase.Paused or OperationPhase.PauseRequested) &&
-            snapshot.Eta is { EarliestFinish: { } first, LatestFinish: { } last } ? $" · Finishes about {first:t}–{last:t}" : "";
+        var display = copyProgress?.Update(snapshot) ??
+            (Heading: CopyProgressDisplay.Heading(snapshot.Phase), Timing: snapshot.Stalled ? "Waiting for storage or processing" : "");
+        ProgressHeading = display.Heading;
+        ProgressTiming = display.Timing;
+        if (!forceDetails && snapshot.WallElapsed - lastProgressDetailsAt < TimeSpan.FromSeconds(1))
+            return;
+        lastProgressDetailsAt = snapshot.WallElapsed;
+        var item = snapshot.Path.Length == 0 ? "" : $"\nCurrent path  {snapshot.Path}";
         ProgressDetails = $"Discovered {snapshot.Discovered:N0} · Compared {snapshot.Compared:N0} · Completed {snapshot.CommittedFiles:N0} files / {snapshot.Directories:N0} folders · " +
             $"Pending {snapshot.Pending:N0} · Failed {snapshot.Failed:N0} · Skipped {snapshot.Skipped:N0}\n" +
             $"Buffered writes {Text.Bytes(snapshot.TransferredBytes)} · Awaiting flush {Text.Bytes(snapshot.CachePendingBytes)} · Planned {Text.Bytes(snapshot.PlannedBytes)} · Committed {Text.Bytes(snapshot.CommittedBytes)} · Verification read {Text.Bytes(snapshot.VerifiedBytes)}\n" +
             $"Current file {Text.Bytes(snapshot.CurrentBytes)} / {Text.Bytes(snapshot.CurrentSize)} · Buffered write rate {Text.Rate(snapshot.InstantBytesPerSecond)} · " +
             $"Smoothed {Text.Rate(snapshot.SmoothedBytesPerSecond)} · Average {Text.Rate(snapshot.AverageBytesPerSecond)} · Verify reads {Text.Rate(snapshot.VerifyBytesPerSecond)}\n" +
             $"{snapshot.FilesPerSecond:N1} files/s · {snapshot.DirectoriesPerSecond:N1} folders/s · Active {Text.Time(snapshot.ActiveElapsed)} · " +
-            $"Wall {Text.Time(snapshot.WallElapsed)} · Paused {Text.Time(snapshot.Paused)}{finish}";
+            $"Wall {Text.Time(snapshot.WallElapsed)} · Paused {Text.Time(snapshot.Paused)}{item}";
     }
 
     private async Task Safe(Task work)

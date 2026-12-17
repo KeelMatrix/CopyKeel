@@ -479,7 +479,8 @@ public sealed class ProgressTracker
             copying.Sample(now);
             verifying.Sample(now);
             occupied.Advance(now);
-            var idle = Math.Max(0, now - lastActivity);
+            var operationIdle = Math.Max(0, now - lastActivity);
+            var idle = operationIdle;
             long awaitingFlush = 0;
             foreach (var entry in active.Values)
             {
@@ -508,7 +509,7 @@ public sealed class ProgressTracker
                 now > 0 ? transferred / now : 0, now > 0 ? committed / now : 0, now > 0 ? directories / now : 0,
                 TimeSpan.FromSeconds(now), TimeSpan.FromSeconds(wall), TimeSpan.FromSeconds(Math.Max(0, wall - now)),
                 TimeSpan.FromSeconds(idle), finished ? 1 : estimatedProgress, eta,
-                !terminalAt.HasValue && !pauseStart.HasValue && idle >= 4,
+                !terminalAt.HasValue && !pauseStart.HasValue && operationIdle >= 4,
                 verifying.Instant, awaitingFlush);
         }
     }
