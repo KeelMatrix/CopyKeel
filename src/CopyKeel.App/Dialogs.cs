@@ -121,7 +121,7 @@ internal sealed partial class Dialogs(Window owner)
         var target = Field(body, "Check a rule or path", "");
         body.Children.Add(new TextBlock
         {
-            Text = "Paste a rule to check its syntax. For a path, choose Check as file for src/node_modules/package.json, or Check as folder for src/node_modules. Skipping a folder also skips its contents.",
+            Text = "Paste a rule to check it, or enter a path like src/node_modules to see whether your rules would skip it.",
             TextWrapping = TextWrapping.Wrap,
             Margin = new Thickness(0, 0, 0, 8)
         });
@@ -131,26 +131,15 @@ internal sealed partial class Dialogs(Window owner)
         AutomationProperties.SetLiveSetting(feedback, AutomationLiveSetting.Polite);
         body.Children.Add(feedback);
         string[]? valid = null;
-        var checkRule = AddButton(checkControls, "Check rule", () => CheckInput(isFolder: false));
-        var checkFile = AddButton(checkControls, "Check as file", () => CheckInput(isFolder: false));
-        var checkFolder = AddButton(checkControls, "Check as folder", () => CheckInput(isFolder: true));
-        UpdateCheckButtons();
-        target.TextChanged += (_, _) =>
-        {
-            UpdateCheckButtons();
-            feedback.Text = "";
-        };
+        AddButton(checkControls, "Check", CheckInput);
+        target.TextChanged += (_, _) => feedback.Text = "";
         rules.TextChanged += (_, _) => feedback.Text = "";
         target.PreviewKeyDown += (_, args) =>
         {
             if (args.Key == Key.Enter)
             {
                 args.Handled = true;
-                var input = target.Text.Trim();
-                if (input.Length == 0 || IsRule(input))
-                    CheckInput(isFolder: false);
-                else
-                    feedback.Text = "Choose Check as file or Check as folder for this path.";
+                CheckInput();
             }
         };
         AddButton(buttons, "Cancel", () => window.DialogResult = false, cancel: true);
@@ -169,18 +158,11 @@ internal sealed partial class Dialogs(Window owner)
         }, primary: true);
         return window.ShowDialog() == true ? valid : null;
 
-        void UpdateCheckButtons()
-        {
-            var isRule = IsRule(target.Text.Trim());
-            checkRule.Visibility = isRule ? Visibility.Visible : Visibility.Collapsed;
-            checkFile.Visibility = checkFolder.Visibility = isRule ? Visibility.Collapsed : Visibility.Visible;
-        }
-
-        void CheckInput(bool isFolder)
+        void CheckInput()
         {
             try
             {
-                feedback.Text = CheckExclusion(ReadRules(), target.Text, isFolder);
+                feedback.Text = CheckExclusion(ReadRules(), target.Text);
             }
             catch (ArgumentException failure)
             {
@@ -193,7 +175,7 @@ internal sealed partial class Dialogs(Window owner)
 
     private static bool IsRule(string text) => text.StartsWith('/') || text.Contains('*') || text.Contains('?');
 
-    internal static string CheckExclusion(string[] rules, string example, bool isFolder)
+    internal static string CheckExclusion(string[] rules, string example)
     {
         var input = example.Trim();
         if (input.Length == 0)
@@ -219,11 +201,13 @@ internal sealed partial class Dialogs(Window owner)
         }
 
         var exclusions = new Exclusions(rules);
-        if (exclusions.Matches(path, isFolder ? FileAttributes.Directory : FileAttributes.Normal))
+        if (exclusions.Matches(path, FileAttributes.Normal))
             return "This path matches a rule and would be skipped in both folders.";
         for (var parent = RelativePath.Parent(path); parent.Length > 0; parent = RelativePath.Parent(parent))
             if (exclusions.Matches(parent, FileAttributes.Directory))
                 return $"This path would be skipped because its parent folder “{parent}” matches a rule.";
+        if (exclusions.Matches(path, FileAttributes.Directory))
+            return "If this path is a folder, it and its contents would be skipped. A file at this path would be kept.";
         return "This path matches no exclusion rule in the list above.";
     }
 
