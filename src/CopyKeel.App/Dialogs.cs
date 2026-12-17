@@ -121,36 +121,36 @@ internal sealed partial class Dialogs(Window owner)
         var target = Field(body, "Check a rule or path", "");
         body.Children.Add(new TextBlock
         {
-            Text = "Paste a pattern like **/node_modules/** to check the rule, or enter src/node_modules/package.json to see if the rules above would skip that file.",
+            Text = "Paste a rule to check its syntax. For a path, choose Check as file for src/node_modules/package.json, or Check as folder for src/node_modules. Skipping a folder also skips its contents.",
             TextWrapping = TextWrapping.Wrap,
             Margin = new Thickness(0, 0, 0, 8)
         });
-        var directory = new CheckBox
-        {
-            Content = "Path is a folder", Margin = new Thickness(6, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center
-        };
         var checkControls = new WrapPanel();
         body.Children.Add(checkControls);
         var feedback = new TextBlock { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 5, 0, 0) };
         AutomationProperties.SetLiveSetting(feedback, AutomationLiveSetting.Polite);
         body.Children.Add(feedback);
         string[]? valid = null;
-        AddButton(checkControls, "Check", CheckInput);
-        checkControls.Children.Add(directory);
+        var checkRule = AddButton(checkControls, "Check rule", () => CheckInput(isFolder: false));
+        var checkFile = AddButton(checkControls, "Check as file", () => CheckInput(isFolder: false));
+        var checkFolder = AddButton(checkControls, "Check as folder", () => CheckInput(isFolder: true));
+        UpdateCheckButtons();
         target.TextChanged += (_, _) =>
         {
-            directory.IsEnabled = !IsRule(target.Text.Trim());
+            UpdateCheckButtons();
             feedback.Text = "";
         };
         rules.TextChanged += (_, _) => feedback.Text = "";
-        directory.Checked += (_, _) => feedback.Text = "";
-        directory.Unchecked += (_, _) => feedback.Text = "";
         target.PreviewKeyDown += (_, args) =>
         {
             if (args.Key == Key.Enter)
             {
                 args.Handled = true;
-                CheckInput();
+                var input = target.Text.Trim();
+                if (input.Length == 0 || IsRule(input))
+                    CheckInput(isFolder: false);
+                else
+                    feedback.Text = "Choose Check as file or Check as folder for this path.";
             }
         };
         AddButton(buttons, "Cancel", () => window.DialogResult = false, cancel: true);
@@ -169,11 +169,18 @@ internal sealed partial class Dialogs(Window owner)
         }, primary: true);
         return window.ShowDialog() == true ? valid : null;
 
-        void CheckInput()
+        void UpdateCheckButtons()
+        {
+            var isRule = IsRule(target.Text.Trim());
+            checkRule.Visibility = isRule ? Visibility.Visible : Visibility.Collapsed;
+            checkFile.Visibility = checkFolder.Visibility = isRule ? Visibility.Collapsed : Visibility.Visible;
+        }
+
+        void CheckInput(bool isFolder)
         {
             try
             {
-                feedback.Text = CheckExclusion(ReadRules(), target.Text, directory.IsChecked == true);
+                feedback.Text = CheckExclusion(ReadRules(), target.Text, isFolder);
             }
             catch (ArgumentException failure)
             {
