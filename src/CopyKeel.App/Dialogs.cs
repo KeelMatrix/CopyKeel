@@ -111,7 +111,13 @@ internal sealed partial class Dialogs(Window owner)
         rules.AcceptsReturn = true;
         rules.Height = 140;
         rules.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
-        var target = Field(body, "Test relative path", @"Photos\thumb.tmp");
+        var target = Field(body, "Example file or folder path", @"src\node_modules\package.json");
+        body.Children.Add(new TextBlock
+        {
+            Text = "Enter a path inside the original or backup folder, such as src/node_modules/package.json. Put wildcard patterns in Exclusion rules above.",
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 0, 0, 8)
+        });
         var directory = new CheckBox
         {
             Content = "Test as a folder", Margin = new Thickness(0, 0, 0, 10),
@@ -119,6 +125,7 @@ internal sealed partial class Dialogs(Window owner)
         };
         body.Children.Add(directory);
         var feedback = new TextBlock { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 5, 0, 0) };
+        AutomationProperties.SetLiveSetting(feedback, AutomationLiveSetting.Polite);
         body.Children.Add(feedback);
         string[]? valid = null;
         AddButton(buttons, "Test", () =>
@@ -127,7 +134,15 @@ internal sealed partial class Dialogs(Window owner)
             {
                 var tester = new Exclusions(ReadRules());
                 var testPath = target.Text.Trim().Replace('/', '\\');
-                RelativePath.Validate(testPath);
+                try
+                {
+                    RelativePath.Validate(testPath);
+                }
+                catch (ArgumentException)
+                {
+                    feedback.Text = "Enter a file or folder path without a drive letter or wildcards, such as src/node_modules/package.json.";
+                    return;
+                }
                 feedback.Text = tester.Matches(testPath, directory.IsChecked == true ? FileAttributes.Directory : FileAttributes.Normal)
                     ? "Matched. Both original and backup entries would be excluded."
                     : "No exclusion matched this path.";
