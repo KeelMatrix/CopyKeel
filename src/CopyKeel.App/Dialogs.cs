@@ -3,6 +3,7 @@ using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Data;
+using System.Windows.Input;
 using CopyKeel.Core;
 using CopyKeel.Infrastructure;
 using Microsoft.Win32;
@@ -87,9 +88,18 @@ internal sealed partial class Dialogs(Window owner)
 
     public string[]? Exclusions(string[] initial)
     {
-        var (window, body, buttons) = Layout("Exclusions", 560, 550);
-        var examples = new TextBlock { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 12) };
-        examples.Inlines.Add("Enter one rule per line to skip matches in both the original and the backup.");
+        var (window, body, buttons) = Layout("Exclusions", 580, 560);
+        body.Children.Add(new TextBlock
+        {
+            Text = "Enter one rule per line. When you save, CopyKeel skips matches in both folders. A skipped folder and its contents stay out of the comparison.",
+            TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 10)
+        });
+        var rules = Field(body, "Exclusion rules", string.Join('\n', initial));
+        rules.AcceptsReturn = true;
+        rules.Height = 130;
+        rules.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
+
+        var examples = new TextBlock { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(6) };
         foreach (var (pattern, meaning) in new[]
         {
             ("Thumbs.db", "This exact name in any folder"),
@@ -99,59 +109,50 @@ internal sealed partial class Dialogs(Window owner)
             ("report-?.txt", "One character after the dash, such as report-1.txt")
         })
         {
-            examples.Inlines.Add(new System.Windows.Documents.LineBreak());
+            if (examples.Inlines.Count != 0)
+                examples.Inlines.Add(new System.Windows.Documents.LineBreak());
             examples.Inlines.Add(new System.Windows.Documents.Run(pattern) { FontFamily = new("Consolas") });
             examples.Inlines.Add("  —  " + meaning);
         }
         examples.Inlines.Add(new System.Windows.Documents.LineBreak());
         examples.Inlines.Add("Use Settings to exclude files and folders marked hidden or system.");
-        body.Children.Add(examples);
+        body.Children.Add(new Expander { Header = "Rule examples", Content = examples, Margin = new Thickness(0, 0, 0, 16) });
 
-        var rules = Field(body, "Exclusion rules", string.Join('\n', initial));
-        rules.AcceptsReturn = true;
-        rules.Height = 140;
-        rules.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
-        var target = Field(body, "Example file or folder path", @"src\node_modules\package.json");
+        var target = Field(body, "Check a rule or path", "");
         body.Children.Add(new TextBlock
         {
-            Text = "Enter a path inside the original or backup folder, such as src/node_modules/package.json. Put wildcard patterns in Exclusion rules above.",
+            Text = "Paste a pattern like **/node_modules/** to check the rule, or enter src/node_modules/package.json to see if the rules above would skip that file.",
             TextWrapping = TextWrapping.Wrap,
             Margin = new Thickness(0, 0, 0, 8)
         });
         var directory = new CheckBox
         {
-            Content = "Test as a folder", Margin = new Thickness(0, 0, 0, 10),
-            ToolTip = "Check this when the test path refers to a folder."
+            Content = "Path is a folder", Margin = new Thickness(6, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center
         };
-        body.Children.Add(directory);
+        var checkControls = new WrapPanel();
+        body.Children.Add(checkControls);
         var feedback = new TextBlock { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 5, 0, 0) };
         AutomationProperties.SetLiveSetting(feedback, AutomationLiveSetting.Polite);
         body.Children.Add(feedback);
         string[]? valid = null;
-        AddButton(buttons, "Test", () =>
+        AddButton(checkControls, "Check", CheckInput);
+        checkControls.Children.Add(directory);
+        target.TextChanged += (_, _) =>
         {
-            try
+            directory.IsEnabled = !IsRule(target.Text.Trim());
+            feedback.Text = "";
+        };
+        rules.TextChanged += (_, _) => feedback.Text = "";
+        directory.Checked += (_, _) => feedback.Text = "";
+        directory.Unchecked += (_, _) => feedback.Text = "";
+        target.PreviewKeyDown += (_, args) =>
+        {
+            if (args.Key == Key.Enter)
             {
-                var tester = new Exclusions(ReadRules());
-                var testPath = target.Text.Trim().Replace('/', '\\');
-                try
-                {
-                    RelativePath.Validate(testPath);
-                }
-                catch (ArgumentException)
-                {
-                    feedback.Text = "Enter a file or folder path without a drive letter or wildcards, such as src/node_modules/package.json.";
-                    return;
-                }
-                feedback.Text = tester.Matches(testPath, directory.IsChecked == true ? FileAttributes.Directory : FileAttributes.Normal)
-                    ? "Matched. Both original and backup entries would be excluded."
-                    : "No exclusion matched this path.";
+                args.Handled = true;
+                CheckInput();
             }
-            catch (ArgumentException failure)
-            {
-                feedback.Text = failure.Message;
-            }
-        });
+        };
         AddButton(buttons, "Cancel", () => window.DialogResult = false, cancel: true);
         AddButton(buttons, "Save rules", () =>
         {
@@ -168,7 +169,55 @@ internal sealed partial class Dialogs(Window owner)
         }, primary: true);
         return window.ShowDialog() == true ? valid : null;
 
+        void CheckInput()
+        {
+            try
+            {
+                feedback.Text = CheckExclusion(ReadRules(), target.Text, directory.IsChecked == true);
+            }
+            catch (ArgumentException failure)
+            {
+                feedback.Text = failure.Message;
+            }
+        }
+
         string[] ReadRules() => rules.Text.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+    }
+
+    private static bool IsRule(string text) => text.StartsWith('/') || text.Contains('*') || text.Contains('?');
+
+    internal static string CheckExclusion(string[] rules, string example, bool isFolder)
+    {
+        var input = example.Trim();
+        if (input.Length == 0)
+            return "Enter a rule or a file or folder path to check.";
+        if (IsRule(input))
+        {
+            if (input.StartsWith('/') && (input.Contains('*') || input.Contains('?')))
+                return "A rule starting with / names one exact path. For a wildcard pattern, use a rule like src/*.tmp.";
+            _ = new Exclusions([input]);
+            return rules.Contains(input, StringComparer.OrdinalIgnoreCase)
+                ? "Valid rule. It is in the list above and will be applied when you save."
+                : "Valid rule. Add it to Exclusion rules above to apply it when you save.";
+        }
+
+        var path = input.Replace('/', '\\');
+        try
+        {
+            RelativePath.Validate(path);
+        }
+        catch (ArgumentException)
+        {
+            return "Use a path inside the original or backup folder without a drive letter, such as src/report.txt.";
+        }
+
+        var exclusions = new Exclusions(rules);
+        if (exclusions.Matches(path, isFolder ? FileAttributes.Directory : FileAttributes.Normal))
+            return "This path matches a rule and would be skipped in both folders.";
+        for (var parent = RelativePath.Parent(path); parent.Length > 0; parent = RelativePath.Parent(parent))
+            if (exclusions.Matches(parent, FileAttributes.Directory))
+                return $"This path would be skipped because its parent folder “{parent}” matches a rule.";
+        return "This path matches no exclusion rule in the list above.";
     }
 
     public Window CreateSettingsWindow(AppSettings settings, ComparisonOptions comparison, CopyOptions copy,
