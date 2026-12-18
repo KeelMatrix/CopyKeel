@@ -12,7 +12,7 @@ public sealed class CopyProgressDisplayTests
     {
         var display = new CopyProgressDisplay("Backing up files");
         foreach (var step in new[] { OperationPhase.Setup, OperationPhase.Copying, OperationPhase.Verifying,
-                     OperationPhase.Flushing, OperationPhase.Committing, OperationPhase.Finalizing })
+                     OperationPhase.Flushing, OperationPhase.Committing, OperationPhase.Cleanup, OperationPhase.Finalizing })
             Assert.Equal("Backing up files", display.Update(Initial with { Phase = step, Path = $"{step}.txt" }).Heading);
 
         Assert.Equal(("Pause requested", "Waiting for a safe point to pause"),

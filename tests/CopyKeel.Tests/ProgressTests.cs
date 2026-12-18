@@ -273,6 +273,181 @@ public sealed class ProgressTests
     }
 
     [Fact]
+    public void Mixed_sizes_learn_per_file_overhead_and_bulk_speed_for_unseen_large_files()
+    {
+        const long mib = 1_048_576;
+        const double rate = 80 * mib;
+        const int observed = 82;
+        var plan = Plan(92, index => index < 80 ? 4096 : index < observed ? 8 * mib : 512 * mib, VerificationMode.Basic);
+        var clock = new Clock();
+        var tracker = new ProgressTracker(plan, clock);
+        for (var index = 0; index < observed; index++)
+        {
+            var operation = plan.Operations[index];
+            tracker.Begin(index, operation);
+            Step(OperationPhase.Setup, 0.003);
+            tracker.Stage(index, OperationPhase.Copying);
+            tracker.Transfer(index, checked((int)operation.Size));
+            Step(OperationPhase.Copying, 0.003 + operation.Size / rate, operation.Size);
+            Step(OperationPhase.Metadata, 0.001);
+            Step(OperationPhase.Flushing, 0.004);
+            Step(OperationPhase.Committing, 0.003);
+            Step(OperationPhase.Cleanup, 0.002);
+            tracker.Complete(index, OperationOutcome.Completed);
+
+            void Step(OperationPhase phase, double duration, long bytes = 0)
+            {
+                tracker.Stage(index, phase);
+                clock.Advance(duration);
+                tracker.Record(phase, operation.Size, duration, bytes);
+            }
+        }
+
+        var actual = 10 * (512 * mib / rate + 0.016);
+        // Substantial per-file I/O overhead on 4 KiB files must not be multiplied by each large file's bytes.
+        Assert.InRange(Midpoint(tracker.Snapshot()), actual * 0.90, actual * 1.15);
+    }
+
+    [Fact]
+    public void A_lone_large_file_sets_the_minimum_remaining_parallel_work()
+    {
+        const long size = 1_500_000_000;
+        const int rate = 100_000_000;
+        var plan = Plan(2, index => index == 0 ? size : 4096, VerificationMode.Basic, workers: 2);
+        var clock = new Clock();
+        var tracker = new ProgressTracker(plan, clock);
+        tracker.Begin(0, plan.Operations[0]);
+        tracker.Stage(0, OperationPhase.Copying);
+        tracker.Begin(1, plan.Operations[1]);
+        tracker.Stage(1, OperationPhase.Flushing);
+        for (var second = 0; second < 6; second++)
+        {
+            clock.Advance(1);
+            tracker.Transfer(0, rate);
+            _ = tracker.Snapshot();
+        }
+        var snapshot = tracker.Snapshot();
+        var actual = (size - snapshot.CurrentBytes) / (double)rate;
+        Assert.InRange(Midpoint(snapshot), actual, actual * 1.40);
+    }
+
+    [Fact]
+    public void Waiting_large_files_inherit_a_confirmed_live_slowdown()
+    {
+        const long size = 1_500_000_000;
+        const int fast = 500_000_000;
+        const int slow = 80_000_000;
+        var plan = Plan(29, _ => size, VerificationMode.Basic);
+        var clock = new Clock();
+        var tracker = new ProgressTracker(plan, clock);
+        for (var index = 0; index < 24; index++)
+        {
+            Work(plan, tracker, clock, index, fast, 0.008);
+            _ = tracker.Snapshot();
+        }
+        tracker.Begin(24, plan.Operations[24]);
+        tracker.Stage(24, OperationPhase.Copying);
+        for (var second = 0; second < 9; second++)
+        {
+            clock.Advance(1);
+            tracker.Transfer(24, slow);
+            _ = tracker.Snapshot();
+        }
+        var snapshot = tracker.Snapshot();
+        var actual = (5 * size - snapshot.CurrentBytes) / (double)slow;
+        Assert.InRange(Midpoint(snapshot), actual * 0.72, actual * 1.25);
+    }
+
+    [Fact]
+    public void Completed_file_times_adapt_to_overhead_missing_from_stage_measurements()
+    {
+        var plan = Plan(200, _ => 0, VerificationMode.Basic);
+        var clock = new Clock();
+        var tracker = new ProgressTracker(plan, clock);
+        for (var index = 0; index < 100; index++)
+        {
+            tracker.Begin(index, plan.Operations[index]);
+            clock.Advance(0.003);
+            tracker.Record(OperationPhase.Setup, 0, 0.003);
+            tracker.Stage(index, OperationPhase.Committing);
+            clock.Advance(0.047);
+            tracker.Record(OperationPhase.Committing, 0, 0.003);
+            tracker.Complete(index, OperationOutcome.Completed);
+        }
+        Assert.InRange(Midpoint(tracker.Snapshot()), 4.0, 5.5);
+    }
+
+    [Fact]
+    public void Repeated_slow_disk_operations_contribute_their_full_cost_to_the_queue_estimate()
+    {
+        var plan = Plan(200, _ => 0, VerificationMode.Basic);
+        var clock = new Clock();
+        var tracker = new ProgressTracker(plan, clock);
+        for (var index = 0; index < 100; index++)
+        {
+            tracker.Begin(index, plan.Operations[index]);
+            clock.Advance(0.002);
+            tracker.Record(OperationPhase.Setup, 0, 0.002);
+            tracker.Stage(index, OperationPhase.Flushing);
+            var duration = index % 10 == 9 ? 0.22 : 0.003;
+            clock.Advance(duration);
+            tracker.Record(OperationPhase.Flushing, 0, duration);
+            tracker.Complete(index, OperationOutcome.Completed);
+        }
+        var actual = 90 * 0.005 + 10 * 0.222;
+        Assert.InRange(Midpoint(tracker.Snapshot()), actual * 0.80, actual * 1.2);
+    }
+
+    [Fact]
+    public void Sparse_file_estimate_uses_processed_bytes_while_write_counters_stay_exact()
+    {
+        const long size = 1_000_000_000;
+        const int rate = 100_000_000;
+        var plan = Plan(1, _ => size, VerificationMode.Basic);
+        var clock = new Clock();
+        var tracker = new ProgressTracker(plan, clock);
+        tracker.Begin(0, plan.Operations[0]);
+        tracker.Stage(0, OperationPhase.Copying);
+        for (var second = 0; second < 5; second++)
+        {
+            clock.Advance(1);
+            tracker.Transfer(0, rate, 0);
+            _ = tracker.Snapshot();
+        }
+        var snapshot = tracker.Snapshot();
+        Assert.Equal(0, snapshot.TransferredBytes);
+        Assert.Equal(0, snapshot.SmoothedBytesPerSecond);
+        Assert.Equal(5L * rate, snapshot.CurrentBytes);
+        Assert.InRange(Midpoint(snapshot), 4, 7);
+    }
+
+    [Fact]
+    public void Durable_cleanup_cost_contributes_to_small_file_estimates()
+    {
+        var plan = Plan(200, _ => 0, VerificationMode.Basic);
+        var clock = new Clock();
+        var tracker = new ProgressTracker(plan, clock);
+        for (var index = 0; index < 100; index++)
+        {
+            tracker.Begin(index, plan.Operations[index]);
+            Step(OperationPhase.Setup, 0.003);
+            Step(OperationPhase.Metadata, 0.001);
+            Step(OperationPhase.Flushing, 0.005);
+            Step(OperationPhase.Committing, 0.003);
+            Step(OperationPhase.Cleanup, 0.04);
+            tracker.Complete(index, OperationOutcome.Completed);
+
+            void Step(OperationPhase phase, double duration)
+            {
+                tracker.Stage(index, phase);
+                clock.Advance(duration);
+                tracker.Record(phase, 0, duration);
+            }
+        }
+        Assert.InRange(Midpoint(tracker.Snapshot()), 5.1, 5.6);
+    }
+
+    [Fact]
     public void One_slow_worker_does_not_report_a_stall_while_another_worker_is_copying()
     {
         var plan = Plan(2, _ => 10_000_000, workers: 2);

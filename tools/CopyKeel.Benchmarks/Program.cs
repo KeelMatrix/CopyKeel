@@ -143,13 +143,50 @@ internal static class Program
                 var tracker = new ProgressTracker(plan, control: control);
                 var timings = new CopyTimings();
                 Console.WriteLine($"copy configuration: {options.CopyKind}, {options.Verification}, versions {options.Versions}, {options.Workers} workers");
+                var forecasts = new List<(double Elapsed, double Lower, double Upper)>();
+                using var sampling = new CancellationTokenSource();
+                var sampler = Task.Run(async () =>
+                {
+                    using var timer = new PeriodicTimer(TimeSpan.FromSeconds(1));
+                    try
+                    {
+                        while (await timer.WaitForNextTickAsync(sampling.Token))
+                        {
+                            var snapshot = tracker.Snapshot();
+                            if (snapshot.Eta is { Minimum: { } lower, Maximum: { } upper })
+                                forecasts.Add((snapshot.ActiveElapsed.TotalSeconds, lower.TotalSeconds, upper.TotalSeconds));
+                        }
+                    }
+                    catch (OperationCanceledException) when (sampling.IsCancellationRequested) { }
+                });
                 watch.Restart();
-                var result = new CopyEngine(windows, state.Recovery, timings).Execute(plan.Approve(session), control, tracker);
-                var copy = watch.Elapsed;
+                RunReport result;
+                TimeSpan copy;
+                try
+                {
+                    result = new CopyEngine(windows, state.Recovery, timings).Execute(plan.Approve(session), control, tracker);
+                    copy = watch.Elapsed;
+                }
+                finally
+                {
+                    sampling.Cancel();
+                    sampler.GetAwaiter().GetResult();
+                }
                 var final = tracker.Snapshot();
                 Console.WriteLine($"copy + durable staging: {final.CommittedFiles:N0} files, {final.CommittedBytes:N0} bytes in " +
                     $"{copy.TotalSeconds:N2} s ({final.CommittedFiles / Math.Max(copy.TotalSeconds, 0.0001):N0} files/s, " +
                     $"{final.CommittedBytes / Math.Max(copy.TotalSeconds, 0.0001) / 1_048_576:N2} MiB/s), errors {final.Failed:N0}");
+                var errors = forecasts
+                    .Where(sample => final.ActiveElapsed.TotalSeconds - sample.Elapsed >= 1)
+                    .Select(sample => (Actual: final.ActiveElapsed.TotalSeconds - sample.Elapsed, sample.Lower, sample.Upper))
+                    .ToArray();
+                if (errors.Length > 0)
+                {
+                    var relativeErrors = errors.Select(sample =>
+                        Math.Abs((sample.Lower + sample.Upper) / 2 - sample.Actual) / sample.Actual).Order().ToArray();
+                    Console.WriteLine($"ETA measured copy: {errors.Length:N0} observations, median midpoint error {relativeErrors[errors.Length / 2]:P1}, " +
+                        $"range coverage {(double)errors.Count(sample => sample.Actual >= sample.Lower && sample.Actual <= sample.Upper) / errors.Length:P1}");
+                }
                 foreach (var sample in timings.Snapshot().Where(sample => sample.Count > 0))
                     Console.WriteLine($"  {sample.Stage,-17} {sample.Count,7:N0} calls {sample.WorkerTime.TotalMilliseconds,9:N1} worker ms");
                 if (!result.Successful)

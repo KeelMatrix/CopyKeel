@@ -376,10 +376,13 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
                 StageAndInstall(plan, operation, index, control, run, Save, state => record = state, () => installed = true);
             if (record is not null)
             {
+                run.Progress.Stage(index, OperationPhase.Cleanup);
+                var started = run.Progress.ActiveSeconds;
                 Checkpoint?.Invoke(CopyCheckpoint.BeforeRecordRemoval, operation.RelativePath);
                 var cleanup = StartTiming();
                 recovery.Forget(record.Id);
                 RecordTiming(CopyStage.RecoveryCleanup, cleanup);
+                run.Progress.Record(OperationPhase.Cleanup, operation.Size, run.Progress.ActiveSeconds - started);
             }
             return (RunStatus.Completed, null);
         }
@@ -425,7 +428,7 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
     private void StageLink(SyncPlan plan, PlannedOperation operation, int index, OperationControl control, Run run,
         Action<ActiveMutation> save, Action<ActiveMutation> remember, Action onInstalled)
     {
-        run.Progress.Stage(index, OperationPhase.Setup);
+        var started = SetPhase(OperationPhase.Setup);
         using var sourceParent = WindowsFileSystem.Pin(plan.Original, RelativePath.Parent(operation.InputPath));
         PlannedPaths.Require(sourceParent, operation.OriginalParent, operation.RelativePath);
         using var source = OpenPlannedLink(plan, operation, sourceParent);
@@ -454,7 +457,8 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
             save(record);
             Checkpoint?.Invoke(CopyCheckpoint.StagingCreated, operation.RelativePath);
             control.Checkpoint();
-            run.Progress.Stage(index, OperationPhase.Copying);
+            Measure(OperationPhase.Setup, started);
+            started = SetPhase(OperationPhase.Metadata);
             try
             {
                 WindowsNative.WriteLink(stage, data);
@@ -466,17 +470,19 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
                     : "Windows could not create the link. Use a local NTFS backup folder. If it is already on NTFS, enable Windows Developer Mode or ask your administrator for permission to create symbolic links.", failure);
             }
             WindowsNative.SetMetadata(stage, WindowsNative.Inspect(source), operation.Original.IsDirectoryObject);
-            run.Progress.Stage(index, OperationPhase.Flushing);
+            Measure(OperationPhase.Metadata, started);
+            started = SetPhase(OperationPhase.Flushing);
             WindowsNative.Flush(stage);
             var prepared = WindowsNative.InspectLinkAware(stage);
             if (prepared.Stamp.Link != operation.Original.Link ||
                 prepared.Stamp.IsDirectoryObject != operation.Original.IsDirectoryObject || prepared.Links != 1)
                 throw new SafetyException("The temporary link did not match the original link. The backup location was left unchanged.");
+            Measure(OperationPhase.Flushing, started);
+            started = SetPhase(OperationPhase.Committing);
             record = record with { Stage = MutationStage.Prepared, Temporary = RecoveryFile.Capture(prepared) };
             save(record);
             Checkpoint?.Invoke(CopyCheckpoint.Prepared, operation.RelativePath);
             control.Checkpoint();
-            run.Progress.Stage(index, OperationPhase.Committing);
             lock (run.CommitGate)
             {
                 run.RequireSafe();
@@ -497,6 +503,7 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
             }
             save(record);
             Checkpoint?.Invoke(CopyCheckpoint.InstalledRecorded, operation.RelativePath);
+            Measure(OperationPhase.Committing, started);
         }
         catch (Exception failure) when (Expected(failure) || failure is OperationCanceledException)
         {
@@ -515,6 +522,15 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
             }
             throw;
         }
+
+        double SetPhase(OperationPhase phase)
+        {
+            run.Progress.Stage(index, phase);
+            return run.Progress.ActiveSeconds;
+        }
+
+        void Measure(OperationPhase phase, double from) =>
+            run.Progress.Record(phase, operation.Size, run.Progress.ActiveSeconds - from);
     }
 
     private static SafeFileHandle OpenPlannedLink(SyncPlan plan, PlannedOperation operation,

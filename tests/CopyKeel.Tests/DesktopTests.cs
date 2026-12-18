@@ -148,6 +148,7 @@ public sealed class DesktopTests
                     Assert.Contains("1 files", model.Selection, StringComparison.Ordinal);
                     await AssertComparisonLayout(window);
                     await AssertComparisonColumnsScroll(window);
+                    await AssertFixedProgressArea(window);
                     model.RunCommand("DryRun");
                     await WaitFor(() => model.ReportSummary.Contains("1 validated", StringComparison.Ordinal));
                     Assert.Equal(1, model.ResultTab);
@@ -382,6 +383,24 @@ public sealed class DesktopTests
                     yield return descendant;
             }
         }
+    }
+
+    private static async Task AssertFixedProgressArea(MainWindow window)
+    {
+        var expander = Assert.IsType<Expander>(window.FindName("ProgressDetailsExpander"));
+        var area = Assert.IsType<Grid>(window.FindName("ProgressDetailsArea"));
+        var path = Assert.IsType<TextBlock>(window.FindName("ProgressCurrentPath"));
+        expander.IsExpanded = true;
+        await window.Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ContextIdle);
+        path.SetCurrentValue(TextBlock.TextProperty, "file.txt");
+        window.UpdateLayout();
+        var height = area.ActualHeight;
+        Assert.True(height > 0);
+        path.SetCurrentValue(TextBlock.TextProperty, new string('a', 1_000) + "\\file.txt");
+        window.UpdateLayout();
+        Assert.Equal(height, area.ActualHeight);
+        path.GetBindingExpression(TextBlock.TextProperty)?.UpdateTarget();
+        expander.IsExpanded = false;
     }
 
     private static async Task AssertComparisonLayout(MainWindow window)
