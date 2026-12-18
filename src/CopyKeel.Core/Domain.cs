@@ -100,7 +100,7 @@ public readonly record struct FileStamp(long Size, long LastWriteTicks, FileAttr
 public readonly record struct DiskEntry(string Name, FileStamp Stamp);
 public readonly record struct DirectoryIdentity(ulong FileId, long CreationTime);
 public sealed record DirectoryListing(List<DiskEntry> Entries, bool CaseSensitive, DirectoryIdentity? Identity = null);
-public readonly record struct PathObservation(FileStamp Stamp, DirectoryIdentity? Directory = null);
+public readonly record struct PathObservation(FileStamp Stamp, DirectoryIdentity? Identity = null);
 
 public interface IScanFileSystem
 {

@@ -139,7 +139,7 @@ public sealed class FileAdvisories(IScanFileSystem fileSystem)
         {
             control.Checkpoint();
             var item = session.Get(id);
-            if (item.Scan != ScanState.Complete || item.IsDirectory ||
+            if (item.Scan != ScanState.Complete || item.IsDirectory || item.Original?.Reparse == true || item.Backup?.Reparse == true ||
                 item.Result.Status == ComparisonStatus.Excluded ||
                 item.Result.Action is ProposedAction.Block or ProposedAction.Report)
                 continue;

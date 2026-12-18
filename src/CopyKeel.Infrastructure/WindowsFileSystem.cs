@@ -151,7 +151,7 @@ public sealed class WindowsFileSystem(RecoveryStore? recovery = null) : IScanFil
             if (child is null)
                 return null;
             var info = WindowsNative.InspectLinkAware(child);
-            return new(info.Stamp, info.Stamp.IsDirectory && !info.Stamp.Reparse ? IdentityOf(info) : null);
+            return new(info.Stamp, IdentityOf(info));
         }
         catch (DirectoryNotFoundException)
         {
@@ -164,7 +164,7 @@ public sealed class WindowsFileSystem(RecoveryStore? recovery = null) : IScanFil
         try
         {
             var observed = Probe(root, relative, control);
-            if (observed?.Directory is { } expected)
+            if (observed is { Stamp: { IsDirectory: true, Reparse: false }, Identity: { } expected })
             {
                 using var directory = Pin(root, relative);
                 return IdentityOf(WindowsNative.Inspect(directory.Handle)) == expected

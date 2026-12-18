@@ -24,6 +24,9 @@ public sealed class SymbolicLinkTests : IDisposable
 
         var session = Compare(original, backup);
         Assert.Equal(3, session.Summarize()[ComparisonStatus.New]);
+        var advisories = new FileAdvisories(disk).Analyze(session, duplicates: true, confirmRenames: true, control, new());
+        Assert.Empty(advisories.Errors);
+        Assert.Empty(advisories.Groups);
         Assert.DoesNotContain(session.Traverse(), id => session.Get(id).Name == "outside.txt");
         var plan = PlanBuilder.Build(session, Guid.NewGuid(), new() { Verification = VerificationMode.Sha256 }, 4096);
         var report = new CopyEngine(disk, state.Recovery).Execute(plan.Approve(session), control, new(plan));
@@ -73,7 +76,7 @@ public sealed class SymbolicLinkTests : IDisposable
     }
 
     [Fact]
-    public void An_existing_backup_folder_is_kept_and_the_link_can_be_copied_after_moving_it()
+    public void Existing_folder_is_kept_beside_the_link_after_approval()
     {
         var (original, backup, state) = Prepare();
         GiveLink(original, "lib64", SymbolicLinkStamp.WindowsTag, "lib", directory: true);
@@ -81,18 +84,175 @@ public sealed class SymbolicLinkTests : IDisposable
         File.WriteAllText(Path.Combine(occupying, "keep.txt"), "keep this folder");
 
         var session = Compare(original, backup);
-        var conflict = session.Get(Assert.Single(session.Traverse()));
-        Assert.Equal(ProposedAction.Block, conflict.Result.Action);
-        Assert.Contains("rename or move", ComparisonIssue.For(conflict)!.NextStep, StringComparison.Ordinal);
+        var id = Assert.Single(session.Traverse());
+        var item = session.Get(id);
+        Assert.True(item.KeepsBoth);
+        Assert.False(item.IsDirectory);
+        Assert.Null(ComparisonIssue.For(item));
+        Assert.Equal(ComparisonTone.Yellow, ComparisonBanner.FromSummary(session.Summarize()).Tone);
+        Assert.Contains("Keep both (1)", ComparisonBanner.FromSummary(session.Summarize()).Detail);
+        session.Select([id], false);
         Assert.Empty(PlanBuilder.Build(session, Guid.NewGuid(), new(), 4096).Operations);
-
-        var moved = Path.Combine(backup.DisplayPath, "old-lib64");
-        Directory.Move(occupying, moved);
-        session = Compare(original, backup);
+        session.Select([id], true);
         var plan = PlanBuilder.Build(session, Guid.NewGuid(), new(), 4096);
-        Assert.True(new CopyEngine(disk, state.Recovery).Execute(plan.Approve(session), control, new(plan)).Successful);
+        var kept = Assert.Single(plan.Operations).Keep!;
+        var moved = Path.Combine(backup.DisplayPath, KeptBackup.Name("lib64", kept.Id));
+        var engine = new CopyEngine(disk, state.Recovery);
+        Assert.True(engine.DryRun(plan, control, new(plan)).Successful);
+        Assert.True(File.Exists(Path.Combine(occupying, "keep.txt")));
+        Assert.False(Directory.Exists(moved));
+        var report = engine.Execute(plan.Approve(session), control, new(plan));
+        Assert.True(report.Successful, string.Join(Environment.NewLine, report.Issues));
         Assert.Equal("lib", new DirectoryInfo(occupying).LinkTarget);
         Assert.Equal("keep this folder", File.ReadAllText(Path.Combine(moved, "keep.txt")));
+        Assert.Empty(PlanBuilder.Build(Compare(original, backup), Guid.NewGuid(), new(), 4096).Operations);
+        Assert.Empty(state.Recovery.Reconcile().Warnings);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Different_link_or_regular_file_is_preserved_without_following_it(bool otherLink)
+    {
+        var (original, backup, state) = Prepare();
+        GiveLink(original, "python", SymbolicLinkStamp.WslTag, "/usr/bin/python3");
+        if (otherLink)
+            GiveLink(backup, "python", SymbolicLinkStamp.WslTag, "/usr/bin/python2");
+        else
+            File.WriteAllText(Path.Combine(backup.DisplayPath, "python"), "saved data");
+        var old = otherLink ? Link(backup, "python") : null;
+        var session = Compare(original, backup);
+        var plan = PlanBuilder.Build(session, Guid.NewGuid(), new() { PreserveVersions = true }, 4096);
+        var saved = KeptBackup.Name("python", Assert.Single(plan.Operations).Keep!.Id);
+        var result = new CopyEngine(disk, state.Recovery).Execute(plan.Approve(session), control, new(plan));
+        Assert.True(result.Successful, string.Join(Environment.NewLine, result.Issues));
+        Assert.Equal(Link(original, "python"), Link(backup, "python"));
+        if (otherLink)
+            Assert.Equal(old, Link(backup, saved));
+        else
+            Assert.Equal("saved data", File.ReadAllText(Path.Combine(backup.DisplayPath, saved)));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Interruption_keeps_the_folder_and_recovers_the_correct_name(bool installed)
+    {
+        var (original, backup, state) = Prepare();
+        GiveLink(original, "lib64", SymbolicLinkStamp.WindowsTag, "lib", directory: true);
+        var folder = Directory.CreateDirectory(Path.Combine(backup.DisplayPath, "lib64")).FullName;
+        File.WriteAllText(Path.Combine(folder, "keep.txt"), "safe");
+        var session = Compare(original, backup);
+        var plan = PlanBuilder.Build(session, Guid.NewGuid(), new(), 4096);
+        var saved = KeptBackup.Name("lib64", Assert.Single(plan.Operations).Keep!.Id);
+        var engine = new CopyEngine(disk, state.Recovery)
+        {
+            Checkpoint = (stage, _) =>
+            {
+                if (stage == (installed ? CopyCheckpoint.Renamed : CopyCheckpoint.PreviousMoved))
+                    throw new InvalidOperationException("Simulated interruption.");
+            }
+        };
+        Assert.Throws<AggregateException>(() => engine.Execute(plan.Approve(session), control, new(plan)));
+        var recovery = state.Recovery.Reconcile();
+        Assert.True(recovery.Resolved == 1, string.Join(Environment.NewLine, recovery.Warnings));
+        Assert.Equal("safe", File.ReadAllText(Path.Combine(backup.DisplayPath, installed ? saved : "lib64", "keep.txt")));
+        Assert.Equal(installed ? "lib" : null, new DirectoryInfo(folder).LinkTarget);
+        Assert.Empty(state.Recovery.Reconcile().Warnings);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Change_to_either_destination_prevents_rename(bool siblingAppeared)
+    {
+        var (original, backup, state) = Prepare();
+        GiveLink(original, "lib64", SymbolicLinkStamp.WindowsTag, "lib", directory: true);
+        var folder = Directory.CreateDirectory(Path.Combine(backup.DisplayPath, "lib64"));
+        var session = Compare(original, backup);
+        var plan = PlanBuilder.Build(session, Guid.NewGuid(), new(), 4096);
+        var saved = Path.Combine(backup.DisplayPath, KeptBackup.Name("lib64", Assert.Single(plan.Operations).Keep!.Id));
+        if (siblingAppeared)
+            File.WriteAllText(saved, "occupied");
+        else
+        {
+            var modified = folder.LastWriteTimeUtc;
+            Directory.Move(folder.FullName, Path.Combine(backup.DisplayPath, "moved"));
+            Directory.CreateDirectory(folder.FullName).LastWriteTimeUtc = modified;
+        }
+        var engine = new CopyEngine(disk, state.Recovery);
+        Assert.False(engine.DryRun(plan, control, new(plan)).Successful);
+        Assert.False(engine.Execute(plan.Approve(session), control, new(plan)).Successful);
+        Assert.True(Directory.Exists(folder.FullName));
+        Assert.Null(new DirectoryInfo(folder.FullName).LinkTarget);
+        if (siblingAppeared)
+            Assert.Equal("occupied", File.ReadAllText(saved));
+        Assert.Empty(state.Recovery.Reconcile().Warnings);
+    }
+
+    [Fact]
+    public void Multi_worker_backup_keeps_all_existing_items_in_one_approved_plan()
+    {
+        var (original, backup, state) = Prepare();
+        for (var i = 0; i < 27; i++)
+        {
+            var name = $"link-{i}";
+            var target = Path.Combine(backup.DisplayPath, name);
+            if (i % 2 == 0)
+            {
+                GiveLink(original, name, SymbolicLinkStamp.WindowsTag, "lib", directory: true);
+                Directory.CreateDirectory(target);
+                File.WriteAllText(Path.Combine(target, "contents"), name);
+            }
+            else
+            {
+                GiveLink(original, name, SymbolicLinkStamp.WslTag, "/usr/bin/python3");
+                File.WriteAllText(target, name);
+                File.SetCreationTimeUtc(target, DateTime.UtcNow.AddYears(-1));
+            }
+        }
+        var session = Compare(original, backup);
+        var plan = PlanBuilder.Build(session, Guid.NewGuid(), new() { Workers = 4 }, 4096);
+        Assert.Equal(27, plan.Operations.Length);
+        var report = new CopyEngine(disk, state.Recovery).Execute(plan.Approve(session), control, new(plan));
+        Assert.True(report.Successful, string.Join(Environment.NewLine, report.Issues.Where(issue => !issue.Warning)));
+        foreach (var operation in plan.Operations)
+        {
+            var name = operation.RelativePath;
+            Assert.Equal(Link(original, name), Link(backup, name));
+            var kept = Path.Combine(backup.DisplayPath, KeptBackup.Name(name, operation.Keep!.Id));
+            Assert.Equal(name, File.ReadAllText(operation.Original.IsDirectoryObject ? Path.Combine(kept, "contents") : kept));
+        }
+        Assert.Empty(state.Recovery.Review());
+        Assert.Equal(27, Compare(original, backup).Summarize().Unchanged);
+    }
+
+    [Fact]
+    public void Interrupted_install_keeps_changed_backup_folder_for_review()
+    {
+        var (original, backup, state) = Prepare();
+        GiveLink(original, "lib64", SymbolicLinkStamp.WindowsTag, "lib", directory: true);
+        Directory.CreateDirectory(Path.Combine(backup.DisplayPath, "lib64"));
+        var session = Compare(original, backup);
+        var plan = PlanBuilder.Build(session, Guid.NewGuid(), new(), 4096);
+        var saved = Path.Combine(backup.DisplayPath, KeptBackup.Name("lib64", Assert.Single(plan.Operations).Keep!.Id));
+        var engine = new CopyEngine(disk, state.Recovery)
+        {
+            Checkpoint = (stage, _) =>
+            {
+                if (stage == CopyCheckpoint.InstalledRecorded)
+                    throw new InvalidOperationException("Simulated interruption.");
+            }
+        };
+        Assert.Throws<AggregateException>(() => engine.Execute(plan.Approve(session), control, new(plan)));
+        File.WriteAllText(Path.Combine(saved, "extra.txt"), "keep");
+        Directory.SetLastWriteTimeUtc(saved, DateTime.UtcNow.AddDays(-1));
+        Assert.Single(state.Recovery.Reconcile().Warnings);
+        var review = Assert.Single(state.Recovery.Review());
+        Assert.EndsWith(Path.GetFileName(saved), review.Previous.Location);
+        Assert.DoesNotContain(RecoveryReviewAction.Complete, review.AvailableActions);
+        Assert.Equal("keep", File.ReadAllText(Path.Combine(saved, "extra.txt")));
+        Assert.Equal(Link(original, "lib64"), Link(backup, "lib64"));
     }
 
     private (Endpoint Original, Endpoint Backup, LocalState State) Prepare()
@@ -112,7 +272,7 @@ public sealed class SymbolicLinkTests : IDisposable
         return WindowsNative.ReadLink(handle)!.Value.Stamp;
     }
 
-    private static void GiveLink(Endpoint root, string name, uint tag, string target, bool directory = false)
+    internal static void GiveLink(Endpoint root, string name, uint tag, string target, bool directory = false)
     {
         using var parent = WindowsFileSystem.Pin(root);
         using var handle = WindowsNative.OpenChild(parent.Handle, name, WindowsNative.GenericRead | WindowsNative.GenericWrite,

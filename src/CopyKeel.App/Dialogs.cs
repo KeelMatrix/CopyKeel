@@ -54,6 +54,31 @@ internal sealed partial class Dialogs(Window owner)
             "Duration will be estimated from measured performance once copying begins.";
         if (summary.Warnings.Length > 0)
             details += "\n\n" + string.Join("\n", summary.Warnings);
+        var kept = plan.Operations.Where(item => item.Keep is not null).ToArray();
+        if (kept.Length > 0)
+        {
+            var (window, body, buttons) = Layout("Approve backup changes", 700, 560);
+            body.Children.Add(new TextBlock
+            {
+                Text = $"Keep both at {kept.Length:N0} location(s)", FontWeight = FontWeights.SemiBold
+            });
+            body.Children.Add(new TextBlock
+            {
+                Text = "The original contains links where the backup already has an item. CopyKeel will rename each existing item in its own folder, keeping its contents, then copy the link under the original name. Opening that name will now follow the link. Cancel and untick any Keep both rows you want to skip.",
+                TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 6, 0, 8)
+            });
+            var paths = new ListBox
+            {
+                ItemsSource = kept.Select(item => $"{item.RelativePath}  →  {KeptBackup.Name(item.RelativePath, item.Keep!.Id)}"),
+                MaxHeight = 160, Margin = new Thickness(0, 0, 0, 12)
+            };
+            AutomationProperties.SetName(paths, "Backup items and their new names");
+            body.Children.Add(paths);
+            body.Children.Add(new TextBlock { Text = details, TextWrapping = TextWrapping.Wrap, LineHeight = 21 });
+            AddButton(buttons, "Cancel", () => window.DialogResult = false, cancel: true);
+            AddButton(buttons, "Keep both and apply changes", () => window.DialogResult = true, primary: true).IsDefault = false;
+            return window.ShowDialog() == true;
+        }
         return Confirm(plan.IsArchiveTransfer ? "Approve version transfer" : retry ? "Approve remaining changes" : "Approve backup changes",
             details, plan.IsArchiveTransfer ? "Transfer file" : "Apply changes");
     }

@@ -277,7 +277,7 @@ internal sealed class MainViewModel : Observable
     public string PauseLabel => control?.IsPaused == true ? "Resume" : "Pause";
     public string PageLabel => $"{(resultIds.Length == 0 ? 0 : page + 1):N0} / {PageCount:N0} · {resultIds.LongLength:N0} rows";
     public IReadOnlyList<ResultRow> Rows { get => rows; private set => Set(ref rows, value); }
-    public IReadOnlyList<RunIssue> Issues => lastReport?.Issues ?? [];
+    public IReadOnlyList<RunIssue> Issues { get; private set; } = [];
     public string ReportSummary { get; private set; } = "Run a dry run or backup to see its results.";
     public int ResultTab { get => resultTab; set => Set(ref resultTab, value); }
     public AppSettings Settings => settings;
@@ -389,7 +389,7 @@ internal sealed class MainViewModel : Observable
         catch (Exception failure) when (failure is IOException or UnauthorizedAccessException or ArgumentException)
         {
             if (text == BackupPath && saved == ActiveProfile && Idle)
-                VolumeText = failure.Message;
+                VolumeText = ComparisonIssue.Explain(failure.Message);
         }
     }
 
@@ -478,7 +478,7 @@ internal sealed class MainViewModel : Observable
         }
         catch (Exception failure)
         {
-            Banner = ComparisonBanner.Failed(failure.Message);
+            Banner = ComparisonBanner.Failed(ComparisonIssue.Explain(failure.Message));
             throw;
         }
         comparisonInterrupted = interrupted;
@@ -548,7 +548,7 @@ internal sealed class MainViewModel : Observable
                     }
                     catch (Exception failure) when (failure is IOException or ArgumentException or UnauthorizedAccessException)
                     {
-                        summaries.Add($"{profile.Name} · Comparison failed · {failure.Message}");
+                        summaries.Add($"{profile.Name} · Comparison failed · {ComparisonIssue.Explain(failure.Message)}");
                     }
                 }
                 return true;
@@ -806,7 +806,7 @@ internal sealed class MainViewModel : Observable
         }
         catch (Exception failure)
         {
-            Banner = ComparisonBanner.Failed(failure.Message);
+            Banner = ComparisonBanner.Failed(ComparisonIssue.Explain(failure.Message));
             throw;
         }
         comparisonInterrupted = interrupted;
@@ -966,6 +966,8 @@ internal sealed class MainViewModel : Observable
     private void SetReport(RunReport report)
     {
         lastReport = report;
+        Issues = report.Issues.Select(issue => issue.Warning || issue.Message.Contains("Recovery record", StringComparison.Ordinal)
+            ? issue : issue with { Message = ComparisonIssue.Explain(issue.Message) }).ToArray();
         var counts = report.Results.GroupBy(result => result).ToDictionary(group => group.Key, group => group.LongCount());
         ReportSummary = $"{(report.DryRun ? "Dry run" : "Backup")} · {report.Outcome} · " +
             $"{counts.GetValueOrDefault(RunStatus.Completed):N0} {(report.DryRun ? "validated" : "completed")} · " +
@@ -1569,7 +1571,7 @@ internal sealed class MainViewModel : Observable
 
     private void Error(Exception failure)
     {
-        Status = failure.Message;
+        Status = ComparisonIssue.Explain(failure.Message);
         store.Log(failure.ToString());
         if (session is null)
             Rows = [];

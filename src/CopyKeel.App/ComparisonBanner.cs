@@ -25,6 +25,9 @@ internal sealed record ComparisonBanner(ComparisonTone Tone, string Title, strin
                 detail += " The scanned items include changes to back up.";
             return new(ComparisonTone.Yellow, "Comparison incomplete", detail);
         }
+        if (summary.KeepBothCount > 0)
+            return new(ComparisonTone.Yellow, "Backup needed",
+                $"Keep both ({summary.KeepBothCount:N0}) saves existing backup items under new names so the original links can go in their place. Choose Apply selected changes to review the names.");
         if (needsBackup)
             return new(ComparisonTone.Yellow, "Backup needed", summary.SelectedReviews > 0
                 ? "Reviewed files are selected. Use Apply selected changes to review the backup plan."

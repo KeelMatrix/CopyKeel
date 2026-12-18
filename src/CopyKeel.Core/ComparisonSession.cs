@@ -5,12 +5,16 @@ public readonly record struct ComparisonEntry(
     ComparisonResult Result, ScanState Scan, bool Selected, bool Approved, int SelectedCount,
     int CandidateCount, string? Detail)
 {
-    public bool IsDirectory => Original?.IsDirectory == true || Backup?.IsDirectory == true;
+    // A link occupies a single name even when a real folder is currently there.
+    public bool IsDirectory => Original?.Reparse != true && Backup?.Reparse != true &&
+        (Original?.IsDirectory == true || Backup?.IsDirectory == true);
+    public bool KeepsBoth => Original?.Link is not null && Result.Action == ProposedAction.Update;
     public bool Eligible => Result.Action is ProposedAction.Copy or ProposedAction.Update or ProposedAction.Prepare ||
         (Result.Action == ProposedAction.Review && Approved);
 }
 
-public sealed record ComparisonSummary(long[] Counts, bool Complete, long ApprovedReviews = 0, long SelectedReviews = 0)
+public sealed record ComparisonSummary(long[] Counts, bool Complete, long ApprovedReviews = 0, long SelectedReviews = 0,
+    long KeepBothCount = 0)
 {
     public long this[ComparisonStatus status] => Counts[(int)status];
     public long Unchanged => this[ComparisonStatus.ProbablyIdentical] + this[ComparisonStatus.ContentIdentical];
@@ -178,12 +182,14 @@ public sealed class ComparisonSession
     public ComparisonSummary Summarize(CancellationToken cancellationToken = default)
     {
         var counts = new long[Enum.GetValues<ComparisonStatus>().Length];
-        long approvedReviews = 0, selectedReviews = 0;
+        long approvedReviews = 0, selectedReviews = 0, keepBoth = 0;
         foreach (var id in Traverse())
         {
             cancellationToken.ThrowIfCancellationRequested();
             var n = nodes[id];
             counts[(int)n.Result.Status]++;
+            if (n.Result.Action == ProposedAction.Update && n.Original.Link is not null)
+                keepBoth++;
             if (n.Result.Action == ProposedAction.Review && (n.Flags & Approved) != 0)
             {
                 approvedReviews++;
@@ -195,7 +201,7 @@ public sealed class ComparisonSession
         }
         if (nodes[0].Scan == ScanState.Failed)
             counts[(int)ComparisonStatus.Error]++;
-        return new(counts, nodes[0].Scan == ScanState.Complete, approvedReviews, selectedReviews);
+        return new(counts, nodes[0].Scan == ScanState.Complete, approvedReviews, selectedReviews, keepBoth);
     }
 
     public void Select(IEnumerable<int> ids, bool? include, bool subtree = false)

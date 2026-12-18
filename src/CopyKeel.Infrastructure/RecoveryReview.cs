@@ -302,7 +302,7 @@ public sealed partial class RecoveryStore
         var result = new List<RecoveryObservation>
         {
             ObserveFile(parent, parentPath, finalName, pinned, record.LinkSource.HasValue),
-            record.Version is null ? ObserveFile(parent, parentPath, record.RollbackName, pinned) :
+            record.Version is null ? ObserveFile(parent, parentPath, record.RollbackName, pinned, record.KeepsBoth) :
                 version is not null ? ObserveFile(version, version.Canonical, VersionVault.DataName, pinned) :
                 new(PreviousLocation(record), null, versionError ?? "Version storage is unavailable."),
             ObserveFile(parent, parentPath, record.TempName, pinned, record.LinkSource.HasValue)
@@ -372,7 +372,7 @@ public sealed partial class RecoveryStore
             !IsInstalled(record, observations[0].File))
             return "The destination file is changed or unidentified.";
         if (observations[0].File is not null && observations[1].File is not null &&
-            record.Version is null && (record.Sha256 is null || record.Displaced is null))
+            record.Version is null && !record.KeepsBoth && (record.Sha256 is null || record.Displaced is null))
             return "There is insufficient recorded evidence to remove the previous backup automatically.";
         return "Automatic reconciliation needs another attempt or the files need explicit review.";
     }
@@ -426,7 +426,7 @@ public sealed partial class RecoveryStore
             !moves.Any(move => move.Part == RecoveryPart.Installed))
             selected.Add(RecoveryPart.Installed);
         if (previous is not null && (!IsPreviousArtifact(record, previous) ||
-                (record.Version is null && !finalRejected && IsInstalled(record, final))) &&
+                (record.Version is null && !record.KeepsBoth && !finalRejected && IsInstalled(record, final))) &&
             !moves.Any(move => move.Part is RecoveryPart.Previous or RecoveryPart.Restore))
             selected.Add(RecoveryPart.Previous);
         if (observations[2].File is not null && !moves.Any(move => move.Part == RecoveryPart.Temporary))
@@ -440,7 +440,7 @@ public sealed partial class RecoveryStore
         var final = observations[0].File;
         var previous = observations[1].File;
         if (IsRejectedFinal(record, observations) || !observations[2].IsAbsent ||
-            (previous is not null && (record.Version is null || !IsPreviousArtifact(record, previous))) ||
+            (previous is not null && ((record.Version is null && !record.KeepsBoth) || !IsPreviousArtifact(record, previous))) ||
             (final is not null && !IsFinalPrevious(record, final) && !IsInstalled(record, final)) ||
             moves.Select((move, index) => (move, index)).Any(item => item.move.After is null ||
                 observations[item.index + 3].File != item.move.After))
@@ -464,7 +464,7 @@ public sealed partial class RecoveryStore
     private static bool IsInstalled(ActiveMutation record, RecoveryFile? actual) =>
         actual is { } file && record.Stage >= MutationStage.Prepared &&
         (record.Installed is { } installed ? installed == file :
-            (record.Sha256 is not null || record.LinkSource.HasValue) && record.Temporary is { } prepared && SameFile(prepared, file));
+            (record.Sha256 is not null || record.LinkSource.HasValue) && record.MatchesPrepared(file));
 
     private static bool SameFile(RecoveryFile left, RecoveryFile right) =>
         left.Identity == right.Identity && left.Stamp == right.Stamp && left.Links == right.Links;

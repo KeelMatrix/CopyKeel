@@ -274,7 +274,7 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
         var name = RelativePath.Name(operation.RelativePath);
         if (operation.Original.Link is not null)
         {
-            RequireEmptyLinkName(dest, name);
+            using var existing = OpenLinkDestination(dest, operation);
             return;
         }
         using var current = operation.Type == OperationType.CreateDirectory
@@ -437,10 +437,13 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
         var parentInfo = WindowsNative.Inspect(parent.Handle);
         PlannedPaths.Require(parentInfo, operation.BackupParent, operation.RelativePath);
         var name = RelativePath.Name(operation.RelativePath);
-        RequireEmptyLinkName(parent, name);
+        using var existing = OpenLinkDestination(parent, operation);
+        RecoveryFile? prior = existing is null ? null : RecoveryFile.Capture(WindowsNative.InspectLinkAware(existing));
+        if (prior?.Stamp != operation.ExpectedBackup)
+            throw new StaleDataException("The backup item changed. Compare the folders again.");
         CheckSpace(plan.Backup, data.Length);
 
-        var record = new ActiveMutation(Guid.NewGuid(), plan.Backup, operation.RelativePath, parentInfo.Identity, null,
+        var record = new ActiveMutation(operation.Keep?.Id ?? Guid.NewGuid(), plan.Backup, operation.RelativePath, parentInfo.Identity, prior,
             LinkSource: operation.Original);
         run.RequireSafe();
         control.Checkpoint();
@@ -490,6 +493,19 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
                 _ = ReadPlannedLink(source, operation);
                 if (!record.Temporary.Value.Matches(WindowsNative.InspectLinkAware(stage)))
                     throw new SafetyException("The temporary link changed before it could be installed.");
+                if (existing is not null && prior is { } before)
+                {
+                    if (!before.Matches(WindowsNative.InspectLinkAware(existing)))
+                        throw new StaleDataException("The backup item changed. Compare the folders again.");
+                    RequireEmptyLinkName(parent, record.RollbackName);
+                    WindowsNative.Rename(existing, parent.Handle, record.RollbackName);
+                    Checkpoint?.Invoke(CopyCheckpoint.PreviousMoved, operation.RelativePath);
+                    var saved = WindowsNative.InspectLinkAware(existing);
+                    if (!before.Matches(saved, allowRename: true))
+                        throw new SafetyException("The saved backup item changed. Review the interrupted backup.");
+                    record = record with { Displaced = RecoveryFile.Capture(saved) };
+                    save(record);
+                }
                 RequireEmptyLinkName(parent, name);
                 WindowsNative.Rename(stage, parent.Handle, name);
                 renamed = true;
@@ -497,12 +513,17 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
                 Checkpoint?.Invoke(CopyCheckpoint.Renamed, operation.RelativePath);
                 using var final = WindowsNative.OpenChild(parent.Handle, name, WindowsNative.ReadAttributes,
                     FileShare.ReadWrite | FileShare.Delete, exactCase: WindowsFileSystem.CheckCase(parent, name));
-                if (final is null || !record.Temporary.Value.Matches(WindowsNative.InspectLinkAware(final), allowRename: true))
+                var installed = final is null ? null : (HandleInfo?)WindowsNative.InspectLinkAware(final);
+                if (installed is null || installed.Value.Identity != WindowsNative.Inspect(stage).Identity ||
+                    !record.MatchesPrepared(RecoveryFile.Capture(installed.Value)))
                     throw new SafetyException("The installed link could not be confirmed. Review the interrupted backup.");
-                record = record with { Stage = MutationStage.Installed, Installed = RecoveryFile.Capture(WindowsNative.InspectLinkAware(final)) };
+                record = record with { Stage = MutationStage.Installed, Installed = RecoveryFile.Capture(installed.Value) };
             }
             save(record);
             Checkpoint?.Invoke(CopyCheckpoint.InstalledRecorded, operation.RelativePath);
+            if (record.KeepsBoth)
+                run.Issue(operation.RelativePath, OperationPhase.Committing,
+                    $"Copied the link. The previous backup item was kept beside it as {record.RollbackName}.", warning: true);
             Measure(OperationPhase.Committing, started);
         }
         catch (Exception failure) when (Expected(failure) || failure is OperationCanceledException)
@@ -536,9 +557,12 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
     private static SafeFileHandle OpenPlannedLink(SyncPlan plan, PlannedOperation operation,
         WindowsFileSystem.DirectoryLease sourceParent)
     {
-        if (plan.Backup.Volume.FileSystem != "NTFS" || operation.ExpectedBackup is not null ||
-            operation.Type != OperationType.CopyFile || plan.IsArchiveTransfer)
-            throw new SafetyException("CopyKeel can copy a symbolic link only to an unused name on an NTFS backup drive.");
+        var validDestination = operation.Keep is null
+            ? operation.Type == OperationType.CopyFile && operation.ExpectedBackup is null
+            : operation.Type == OperationType.UpdateFile && operation.ExpectedBackup is { } prior &&
+                (!prior.Reparse || prior.Link is not null) && operation.BackupParent.HasValue && operation.Keep.Id != Guid.Empty;
+        if (plan.Backup.Volume.FileSystem != "NTFS" || !validDestination || plan.IsArchiveTransfer)
+            throw new SafetyException("Choose an NTFS backup folder and compare again before copying this link.");
         var name = RelativePath.Name(operation.InputPath);
         return WindowsNative.OpenChild(sourceParent.Handle, name, WindowsNative.ReadAttributes, FileShare.Read,
             exactCase: WindowsFileSystem.CheckCase(sourceParent, name))
@@ -556,12 +580,38 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
         throw new StaleDataException("The original link changed. Compare the folders again.");
     }
 
+    private static SafeFileHandle? OpenLinkDestination(WindowsFileSystem.DirectoryLease parent, PlannedOperation operation)
+    {
+        var name = RelativePath.Name(operation.RelativePath);
+        if (operation.Keep is not { } keep)
+        {
+            RequireEmptyLinkName(parent, name);
+            return null;
+        }
+        RequireEmptyLinkName(parent, KeptBackup.Name(operation.RelativePath, keep.Id));
+        var existing = WindowsNative.OpenChild(parent.Handle, name, WindowsNative.GenericRead | WindowsNative.Delete,
+            FileShare.Read, exactCase: WindowsFileSystem.CheckCase(parent, name))
+            ?? throw new StaleDataException("The existing backup item disappeared. Compare again.");
+        try
+        {
+            var info = WindowsNative.InspectLinkAware(existing);
+            if (PlannedPaths.Capture(info) != keep.Identity || info.Stamp != operation.ExpectedBackup)
+                throw new StaleDataException("The existing backup item changed. Compare again.");
+            return existing;
+        }
+        catch
+        {
+            existing.Dispose();
+            throw;
+        }
+    }
+
     private static void RequireEmptyLinkName(WindowsFileSystem.DirectoryLease parent, string name)
     {
         using var present = WindowsNative.OpenChild(parent.Handle, name, WindowsNative.ReadAttributes,
             FileShare.ReadWrite, exactCase: WindowsFileSystem.CheckCase(parent, name));
         if (present is not null)
-            throw new StaleDataException("The backup name is already in use. Rename or move that item, then compare again.");
+            throw new StaleDataException("Another item appeared in the backup. Compare again to choose a fresh name.");
     }
 
     private void StageAndInstall(SyncPlan plan, PlannedOperation operation, int index, OperationControl control,

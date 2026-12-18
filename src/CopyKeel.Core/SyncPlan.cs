@@ -2,11 +2,24 @@ using System.Collections.Immutable;
 
 namespace CopyKeel.Core;
 
+public sealed record KeptBackup(Guid Id, DirectoryIdentity Identity)
+{
+    public static string Name(string relativePath, Guid id)
+    {
+        var name = RelativePath.Name(relativePath);
+        var suffix = $" (saved {id.ToString("N")[..12]})";
+        var length = Math.Min(name.Length, 255 - suffix.Length);
+        if (char.IsHighSurrogate(name[length - 1]))
+            length--;
+        return name[..length] + suffix;
+    }
+}
+
 public readonly record struct PlannedOperation(
     OperationType Type, string RelativePath, FileStamp Original, FileStamp? ExpectedBackup,
     bool ConflictApproved, int ParentOperation, bool Implicit, string? ArchiveSource = null,
     DirectoryIdentity? OriginalParent = null, DirectoryIdentity? BackupParent = null,
-    DirectoryIdentity? OriginalDirectory = null)
+    DirectoryIdentity? OriginalDirectory = null, KeptBackup? Keep = null)
 {
     public long Size => Type == OperationType.CreateDirectory ? 0 : Original.Size;
     public string InputPath => ArchiveSource ?? RelativePath;
@@ -106,9 +119,11 @@ public static class PlanBuilder
                 continue;
             }
 
+            var keep = entry.KeepsBoth ? new KeptBackup(Guid.NewGuid(), session.GetDirectoryIdentity(id, backup: true)
+                ?? throw new StaleDataException("The backup item needs to be checked again. Compare the folders.")) : null;
             operations.Add(new(entry.Backup is null ? OperationType.CopyFile : OperationType.UpdateFile,
                 relative, original, entry.Backup, entry.Approved, dependency, false,
-                OriginalParent: sourceParent, BackupParent: backupParent));
+                OriginalParent: sourceParent, BackupParent: backupParent, Keep: keep));
         }
 
         var partial = session.Get(0).Scan != ScanState.Complete;
@@ -194,7 +209,7 @@ public static class PlanBuilder
             {
                 incoming += original.Size;
                 var allocation = Allocate(original.Size, allocationUnit);
-                var old = options.PreserveVersions ? 0 : Allocate(operation.ExpectedBackup?.Size ?? 0, allocationUnit);
+                var old = options.PreserveVersions || operation.Keep is not null ? 0 : Allocate(operation.ExpectedBackup?.Size ?? 0, allocationUnit);
                 peak = Math.Max(peak, reservedGrowth + allocation);
                 growth += allocation - old;
                 reservedGrowth += Math.Max(0, allocation - old);

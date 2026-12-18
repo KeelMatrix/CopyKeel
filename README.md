@@ -15,7 +15,9 @@ CopyKeel is a Windows x64 desktop application for manual Original → Backup syn
 
 When the comparison asks for review, choose **Show items to review**, select a row, then choose **Review selected item**. The review explains the cause and what to do next. Use the Explorer buttons to inspect either side. For a link, a missing item, or an item Windows will not let CopyKeel inspect, Explorer opens the nearest folder CopyKeel can verify. You can correct names or permissions and compare again, or exclude a path you want to leave out. For differing copies that can be replaced, selecting the original adds it to the backup plan for separate approval.
 
-You can also choose **Review…** directly in a row that needs attention. CopyKeel installs Windows and WSL symbolic links at unused names on local NTFS backup drives. The copy points to the same target recorded in the original link. A Linux link can appear as a zero-byte file in Windows. If a folder is already in the way, move or rename it on the backup side and compare again. Junctions and other unsupported link or placeholder types still need review.
+You can also choose **Review…** directly in a row that needs attention. On local NTFS backup drives CopyKeel copies Windows and WSL symbolic links themselves. A link points to another location. The copy keeps that target path, which may lead outside the backup or require Linux. Matching links are skipped.
+
+**Keep both** appears when a link needs a name already used by a backup file, folder or different supported link. Choose **Apply selected changes** to review all proposed names together. After you confirm, CopyKeel prepares and checks the new link, renames the existing item in the same folder (for example, `lib64 (saved 182b45a7dd03)`), then installs the link as `lib64`. The saved item stays beside the link even with version preservation enabled. Untick a row to skip it. Junctions and unsupported placeholders in the original still need review. CopyKeel leaves extra links in the backup alone.
 
 ## Comparison and exclusions
 

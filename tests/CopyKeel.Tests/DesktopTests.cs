@@ -345,6 +345,40 @@ public sealed class DesktopTests
                         Directory.Delete(originalLink);
                     }
 
+                    SymbolicLinkTests.GiveLink(disk.Identify(explorerSource), "blocked", SymbolicLinkStamp.WindowsTag, "lib", directory: true);
+                    model.Filter = model.Filters[0];
+                    model.RunCommand("Compare");
+                    await WaitFor(() => model.Idle && model.Rows.Any(row => row.Action == "Keep both"));
+                    var keep = Assert.Single(model.Rows, row => row.Action == "Keep both");
+                    Assert.Equal("Link", keep.OriginalSize);
+                    Assert.True(keep.Picked);
+                    Assert.False(keep.CanExpand);
+                    Assert.False(keep.NeedsReview);
+                    var linkSession = new ComparisonService(disk).Compare(disk.Identify(explorerSource), disk.Identify(explorerTarget),
+                        new(), new(CancellationToken.None), new());
+                    var linkPlan = PlanBuilder.Build(linkSession, Guid.NewGuid(), new(), 4096);
+                    var inspectPlan = dispatcher.InvokeAsync(() =>
+                    {
+                        var approval = Assert.Single(app.Windows.OfType<Window>(), candidate => candidate.Owner == window);
+                        try
+                        {
+                            var layout = Assert.IsType<DockPanel>(approval.Content);
+                            var body = Assert.IsType<StackPanel>(Assert.Single(layout.Children.OfType<ScrollViewer>()).Content);
+                            var names = Assert.Single(body.Children.OfType<ListBox>());
+                            Assert.Contains("blocked  →  blocked (saved ", Assert.IsType<string>(Assert.Single(names.Items.Cast<object>())));
+                            var buttons = Assert.Single(layout.Children.OfType<StackPanel>());
+                            Assert.Contains(buttons.Children.OfType<Button>(), button =>
+                                Equals(button.Content, "Keep both and apply changes") && !button.IsDefault);
+                        }
+                        finally
+                        {
+                            approval.Close();
+                        }
+                    }, DispatcherPriority.ApplicationIdle);
+                    Assert.False(new Dialogs(window).ConfirmPlan(linkPlan));
+                    await inspectPlan;
+                    Assert.Null(new DirectoryInfo(backupBlocked.FullName).LinkTarget);
+
                     app.ApplyTheme(AppTheme.Light);
                     window.Close();
                     complete.TrySetResult();

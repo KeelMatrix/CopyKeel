@@ -219,8 +219,10 @@ public sealed class ComparisonService(IScanFileSystem fileSystem)
             var item = session.Get(folder.Id);
             var (result, scan, detail) = Classify(session, exclusions, RelativePath.Parent(folder.Path), item.Name,
                 original?.Stamp, backup?.Stamp, collision: false);
+            if (original?.Stamp.Link is not null && result.Action == ProposedAction.Update && backup?.Identity is null)
+                throw new StaleDataException("Could not identify the existing backup item. Compare again.");
             session.UpdateDirectory(folder.Id, original?.Stamp, backup?.Stamp, result, scan, detail,
-                original?.Directory, backup?.Directory);
+                original?.Identity, backup?.Identity);
             return CanScan(session.Get(folder.Id));
         }
         catch (Exception failure) when (IsFileError(failure))
@@ -335,9 +337,34 @@ public sealed class ComparisonService(IScanFileSystem fileSystem)
             if ((++constructed & 511) == 0)
                 control.Checkpoint();
             var (result, scan, detail) = Classify(session, exclusions, folder.Path, name, source, destination, collision);
+            DirectoryIdentity? kept = null;
+            if (source?.Link is not null && result.Action == ProposedAction.Update)
+            {
+                try
+                {
+                    var existingItem = fileSystem.Probe(session.Backup, RelativePath.Join(folder.Path, name), control);
+                    if (existingItem is not { Identity: { } identity, Stamp: var observed } || destination is not { } listed)
+                        throw new StaleDataException("The backup item changed. Compare again.");
+                    // NTFS directory listings can cache a folder's old timestamp. Use the opened
+                    // folder's timestamp and identity together for approval and execution checks.
+                    if (listed.IsDirectory)
+                        listed = listed with { LastWriteTicks = observed.LastWriteTicks };
+                    if (listed != observed)
+                        throw new StaleDataException("The backup item changed. Compare again.");
+                    destination = observed;
+                    kept = identity;
+                }
+                catch (Exception failure) when (IsFileError(failure))
+                {
+                    result = new(ComparisonStatus.Error, ProposedAction.Report);
+                    detail = failure.Message;
+                }
+            }
             var directory = source?.IsDirectory == true || destination?.IsDirectory == true;
             var id = session.Upsert(existing.Remove(name, out var prior) ? prior : -1, folder.Id, name,
                 source, destination, result, scan, detail, retainDirectory: !invalidateBoundary);
+            if (kept.HasValue)
+                session.SetDirectoryIdentities(id, null, kept);
             children.Add(id);
             if (!directory && result.Action is not (ProposedAction.Block or ProposedAction.Skip) &&
                 source.HasValue && destination.HasValue && source.Value.Link is null && destination.Value.Link is null &&
@@ -388,9 +415,14 @@ public sealed class ComparisonService(IScanFileSystem fileSystem)
                 if (sourceLink == backup?.Link && original.Value.IsDirectoryObject == backup.Value.IsDirectoryObject)
                     return (new(ComparisonStatus.ContentIdentical, ProposedAction.Skip, VerificationState.Sha256Match),
                         ScanState.Complete, "Both links point to the same target.");
+                if (backup is { } existing && (!existing.Reparse || existing.Link is not null) &&
+                    session.Backup.Volume.FileSystem == "NTFS")
+                    return (new(ComparisonStatus.Modified, ProposedAction.Update), ScanState.Complete,
+                        "Copy the link here and keep the existing backup item beside it under a new name.");
             }
-            if (original is null && backup?.Link is not null)
-                return (new(ComparisonStatus.BackupOnly, ProposedAction.Keep), ScanState.Complete, "Extra symbolic link in the backup.");
+            if (original is null)
+                return (new(ComparisonStatus.BackupOnly, ProposedAction.Keep), ScanState.Complete,
+                    "This extra link or placeholder stays in the backup. Its contents were not scanned.");
             return (new(ComparisonStatus.Conflict, ProposedAction.Block), ScanState.Complete, "The link or its destination needs review.");
         }
         var result = ComparisonResult.Classify(original, backup, TimeSpan.FromMilliseconds(session.Options.ToleranceMilliseconds).Ticks);

@@ -6,6 +6,19 @@ namespace CopyKeel.Tests;
 public sealed class ComparisonBannerTests
 {
     [Theory]
+    [InlineData(5, "denied access")]
+    [InlineData(32, "Close the file")]
+    [InlineData(1167, "Reconnect the drive")]
+    [InlineData(112, "Free up space")]
+    [InlineData(206, "Shorten a folder name")]
+    public void Windows_failures_offer_a_next_step(int code, string nextStep)
+    {
+        var detail = $"Operation failed (Windows error {code}).";
+        Assert.Contains(nextStep, ComparisonIssue.Explain(detail));
+        Assert.Equal(detail + " Review recovery.", ComparisonIssue.Explain(detail + " Review recovery."));
+    }
+
+    [Theory]
     [InlineData(ComparisonStatus.ProbablyIdentical, true, "No backup needed", "size and modification time")]
     [InlineData(ComparisonStatus.ContentIdentical, true, "No backup needed", "SHA-256")]
     [InlineData(ComparisonStatus.BackupOnly, true, "No backup needed", "Extra items")]

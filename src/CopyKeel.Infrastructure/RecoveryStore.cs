@@ -24,7 +24,19 @@ internal sealed record ActiveMutation(
     ManualRecovery? Manual = null, string? StreamsSha256 = null, FileStamp? LinkSource = null)
 {
     public string TempName => $".copykeel-tmp-{Id:N}";
-    public string RollbackName => $".copykeel-rollback-{Id:N}";
+    public bool KeepsBoth => LinkSource.HasValue && Prior.HasValue;
+    public string RollbackName => KeepsBoth ? KeptBackup.Name(RelativePath, Id) : $".copykeel-rollback-{Id:N}";
+
+    public bool MatchesPrepared(RecoveryFile final)
+    {
+        if (Temporary is not { } prepared || final.Identity.Id != prepared.Identity.Id ||
+            final.Stamp != prepared.Stamp || final.Links != prepared.Links)
+            return false;
+        // NTFS can carry the previous creation time over to a link installed at a just-vacated name.
+        // Accept only that recorded time, with the same file ID, metadata and exact link payload digest.
+        return final.Identity.Created == prepared.Identity.Created ||
+            (KeepsBoth && Displaced.HasValue && final.Identity.Created == Prior!.Value.Identity.Created);
+    }
 }
 
 public sealed record RecoveryResult(int Resolved, IReadOnlyList<string> Warnings);
@@ -190,7 +202,7 @@ public sealed partial class RecoveryStore
         using var final = OpenRecoveryItem(parent, name, WindowsNative.GenericRead, record.LinkSource.HasValue);
         using var versionParent = record.Version is null ? null : VersionVault.PinExisting(record.Backup, record.Version);
         using var previous = record.Version is null
-            ? OpenArtifact(parent, record.RollbackName, record.Displaced ?? record.Prior, record.Displaced is null)
+            ? OpenArtifact(parent, record.RollbackName, record.Displaced ?? record.Prior, record.Displaced is null, record.KeepsBoth)
             : OpenArtifact(versionParent!, VersionVault.DataName, record.Displaced ?? record.Prior, record.Displaced is null);
 
         var disposition = RecoveryDisposition.Aborted;
@@ -199,12 +211,12 @@ public sealed partial class RecoveryStore
         // A changed temporary artifact can still block retirement of the record below.
         if (previous is not null && finalInfo is null)
         {
-            var move = new RecoveryMove(RecoveryPart.Restore, Guid.NewGuid(), RecoveryFile.Capture(WindowsNative.Inspect(previous)));
+            var move = new RecoveryMove(RecoveryPart.Restore, Guid.NewGuid(), RecoveryFile.Capture(InspectRecoveryItem(previous, record.KeepsBoth)));
             Save(record with { Manual = new([move]) });
             cancellationToken.ThrowIfCancellationRequested();
             WindowsFileSystem.CheckCase(parent, name);
             WindowsNative.Rename(previous, parent.Handle, name);
-            var restored = RecoveryFile.Capture(WindowsNative.Inspect(previous));
+            var restored = RecoveryFile.Capture(InspectRecoveryItem(previous, record.KeepsBoth));
             if (!SameMovedFile(move.Before, restored))
                 throw new SafetyException("The restored file's identity or metadata changed. Review the recovery evidence.");
             Save(record with { Manual = new([move with { After = restored }]) });
@@ -218,7 +230,7 @@ public sealed partial class RecoveryStore
                 RequireInstalled(parent, name, final!, installedInfo, record, cancellationToken);
                 if (temp is not null)
                     throw new SafetyException($"Recovery retained an unexpected staging file for {record.RelativePath}.");
-                if (record.Version is null)
+                if (record.Version is null && !record.KeepsBoth)
                 {
                     // A valid-looking identity and file length cannot prove payload integrity after an interruption.
                     // Only strong evidence for both copies authorizes destructive rollback cleanup.
@@ -235,7 +247,7 @@ public sealed partial class RecoveryStore
         }
         else if (finalInfo is { } info && record.Prior?.Matches(info, allowRename: true) != true)
         {
-            if (record.Prior.HasValue && (record.Stage != MutationStage.Installed || record.Version is not null))
+            if (record.Prior.HasValue && (record.Stage != MutationStage.Installed || record.Version is not null || record.KeepsBoth))
                 throw new SafetyException($"Recovery could not identify the previous backup for {record.RelativePath}.");
             RequireInstalled(parent, name, final!, info, record, cancellationToken);
             disposition = RecoveryDisposition.Installed;
@@ -261,7 +273,7 @@ public sealed partial class RecoveryStore
     {
         if (record.Stage < MutationStage.Prepared ||
             !(record.Installed?.Matches(info) ??
-              ((record.Sha256 is not null || record.LinkSource.HasValue) && record.Temporary?.Matches(info, allowRename: true) == true)))
+              ((record.Sha256 is not null || record.LinkSource.HasValue) && record.MatchesPrepared(RecoveryFile.Capture(info)))))
             throw new SafetyException($"Recovery retained backup data for {record.RelativePath}. The installed file is changed, unidentified, or lacks verification evidence.");
         if (record.LinkSource is { } source &&
             (source.Link != info.Stamp.Link || source.IsDirectoryObject != info.Stamp.IsDirectoryObject))
@@ -334,8 +346,11 @@ public sealed partial class RecoveryStore
         if (record.Version is { } version)
             VersionVault.Validate(version, record.RelativePath);
         if (record.LinkSource is { } source &&
-            (record.Prior is not null || record.Version is not null || record.Backup.Volume.FileSystem != "NTFS" ||
-             record.Sha256 is not null || record.Displaced is not null || !source.Reparse ||
+            (record.Prior is { Stamp: { Reparse: true, Link: null } } || record.Version is not null || record.Backup.Volume.FileSystem != "NTFS" ||
+             record.Sha256 is not null || !source.Reparse ||
+             (record.Displaced is { } saved && (record.Stage < MutationStage.Prepared ||
+                 record.Prior is not { } prior || !SameMovedFile(prior, saved))) ||
+             (record.KeepsBoth && record.Stage == MutationStage.Installed && record.Displaced is null) ||
              source.Link is not { Tag: SymbolicLinkStamp.WindowsTag or SymbolicLinkStamp.WslTag, Sha256.Length: 64 } link ||
              !link.Sha256.All(char.IsAsciiHexDigit) ||
              (record.Stage >= MutationStage.Prepared &&

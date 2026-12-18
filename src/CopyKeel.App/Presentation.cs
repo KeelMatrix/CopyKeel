@@ -82,14 +82,20 @@ internal sealed class ResultRow
     public string Name => Entry.Id == 0 ? "Compared folders" : Entry.Name;
     public string RelativePath { get; }
     public string Status => Text.Label(Entry.Result.Status);
-    public string Action => Entry.Original?.Link is not null && Entry.Result.Action == ProposedAction.Copy
+    public string Action => Entry.KeepsBoth ? "Keep both" : Entry.Original?.Link is not null && Entry.Result.Action == ProposedAction.Copy
         ? "Copy link" : Text.Label(Entry.Result.Action);
     public string Verified => Text.Label(Entry.Result.Verification);
     public string Scan => Text.Label(Entry.Scan);
     public string? Detail => ComparisonIssue.For(Entry)?.Title ?? Entry.Detail ??
         (Entry.Scan == ScanState.Unscanned ? "Expand to compare immediate contents." : null);
-    public string OriginalSize => Entry.Original is { IsDirectory: false } value ? Text.Bytes(value.Size) : "—";
-    public string BackupSize => Entry.Backup is { IsDirectory: false } value ? Text.Bytes(value.Size) : "—";
+    public string OriginalSize => Size(Entry.Original);
+    public string BackupSize => Size(Entry.Backup);
+    private static string Size(FileStamp? stamp) => stamp switch
+    {
+        { Link: not null } => "Link",
+        { IsDirectory: false } file => Text.Bytes(file.Size),
+        _ => "—"
+    };
     public string OriginalTime => Entry.Original?.LastWriteUtc.ToLocalTime().ToString("g") ?? "—";
     public string BackupTime => Entry.Backup?.LastWriteUtc.ToLocalTime().ToString("g") ?? "—";
     public string Icon => Entry.IsDirectory ? "\uE8B7" : "\uE7C3";

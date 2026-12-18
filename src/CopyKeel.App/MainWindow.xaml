@@ -216,7 +216,14 @@
                         <DataGrid.Columns>
                             <DataGridTextColumn Header="Path" Binding="{Binding Path}" Width="2*"/>
                             <DataGridTextColumn Header="Phase" Binding="{Binding Phase}" Width="116"/>
-                            <DataGridTextColumn Header="Message" Binding="{Binding Message}" Width="3*"/>
+                            <DataGridTextColumn Header="Message" Binding="{Binding Message}" Width="3*">
+                                <DataGridTextColumn.ElementStyle>
+                                    <Style TargetType="TextBlock">
+                                        <Setter Property="TextWrapping" Value="Wrap"/>
+                                        <Setter Property="Padding" Value="4"/>
+                                    </Style>
+                                </DataGridTextColumn.ElementStyle>
+                            </DataGridTextColumn>
                             <DataGridCheckBoxColumn Header="Warning" Binding="{Binding Warning}" Width="78"/>
                         </DataGrid.Columns>
                     </DataGrid>
