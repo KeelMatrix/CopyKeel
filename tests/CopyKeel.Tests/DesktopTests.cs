@@ -137,6 +137,40 @@ public sealed class DesktopTests
                     await checkSettings.Task.Unwrap();
                     Assert.Equal(250, model.Settings.PageSize);
 
+                    var disk = new WindowsFileSystem();
+                    var bound = new Profile
+                    {
+                        Name = "Saved folder pair", OriginalPath = disk.Identify(source).DisplayPath,
+                        Destination = disk.Identify(target).Binding, Copy = new() { PreserveVersions = true }
+                    };
+                    store.SaveProfiles([bound]);
+                    model.Profiles.Add(bound);
+                    model.ActiveProfile = bound;
+                    var otherSource = Directory.CreateDirectory(Path.Combine(root, "OtherOriginal")).FullName;
+                    var otherTarget = Directory.CreateDirectory(Path.Combine(root, "OtherBackup")).FullName;
+                    File.WriteAllText(Path.Combine(otherSource, "other.txt"), "different folder pair");
+                    model.OriginalPath = otherSource;
+                    model.BackupPath = otherTarget;
+                    model.RunCommand("Compare");
+                    await WaitFor(() => model.Idle && model.Rows.Any(row => row.Name == "other.txt"));
+                    Assert.Null(model.ActiveProfile);
+                    Assert.Equal(bound, Assert.Single(model.Profiles));
+                    var persisted = Assert.Single(store.LoadProfiles().Value);
+                    Assert.Equal(bound.Id, persisted.Id);
+                    Assert.Equal(bound.Name, persisted.Name);
+                    Assert.Equal(bound.OriginalPath, persisted.OriginalPath);
+                    Assert.Equal(bound.Destination, persisted.Destination);
+                    Assert.Equal(bound.Copy, persisted.Copy);
+                    Assert.Equal(bound.LastCompared, persisted.LastCompared);
+                    Assert.Equal(bound.LastSynchronized, persisted.LastSynchronized);
+                    Assert.Contains("Versions off", model.OptionsText);
+                    model.ActiveProfile = bound;
+                    model.RunCommand("Compare");
+                    await WaitFor(() => model.Idle && model.Rows.Any(row => row.Name == "ui-test.txt"));
+                    Assert.Equal(bound.Id, model.ActiveProfile?.Id);
+                    model.ActiveProfile = null;
+                    model.Profiles.Clear();
+
                     model.OriginalPath = source;
                     model.BackupPath = target;
                     model.RunCommand("Compare");

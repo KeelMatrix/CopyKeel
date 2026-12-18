@@ -46,6 +46,7 @@ internal sealed class MainViewModel : Observable
     private bool sessionApplied;
     private bool loadingProfile;
     private bool backupTouched;
+    private string? displayedProfileBackup;
     private long resultRevision = -1;
     private long summaryRevision = -1;
     private bool displayedFlat;
@@ -198,6 +199,7 @@ internal sealed class MainViewModel : Observable
                 OriginalPath = value?.OriginalPath ?? OriginalPath;
                 BackupPath = value is null ? BackupPath : "";
                 backupTouched = false;
+                displayedProfileBackup = null;
                 Mode = comparison.Mode;
                 Depth = Depths.FirstOrDefault(item => !item.Custom && item.Depth == comparison.Depth) ?? Depths[^1];
                 if (Depth.Custom)
@@ -362,22 +364,24 @@ internal sealed class MainViewModel : Observable
             return;
         var text = BackupPath;
         var saved = ActiveProfile;
+        var edited = backupTouched;
+        var displayedBackup = displayedProfileBackup;
         try
         {
             var result = await Task.Run(() =>
             {
-                if (string.IsNullOrWhiteSpace(text) && saved?.Destination is null)
+                if (string.IsNullOrWhiteSpace(text) && (saved?.Destination is null || edited))
                     return ((Endpoint?)null, (VolumeDetails?)null);
-                var endpoint = string.IsNullOrWhiteSpace(text) ? disk.Resolve(saved!.Destination!) : disk.Identify(text.Trim());
+                var endpoint = ResolveBackup(text, saved, edited, displayedBackup);
                 return (endpoint, disk.Details(endpoint));
             });
-            if (text != BackupPath || saved != ActiveProfile || Busy)
+            if (text != BackupPath || saved != ActiveProfile || edited != backupTouched || Busy)
                 return;
             if (result.Item1 is { } target && result.Item2 is { } details)
             {
                 if (string.IsNullOrWhiteSpace(text))
                     ShowBackupPath(target.DisplayPath);
-                VolumeText = VolumeLabel(details) + (saved?.Destination is { } binding && binding != target.Binding ? " · Rebind required" : "");
+                VolumeText = VolumeLabel(details) + (saved?.Destination is { } binding && binding != target.Binding ? " · New folder pair; saved profile kept" : "");
             }
             else
                 VolumeText = "Choose a backup folder to identify its volume.";
@@ -397,6 +401,7 @@ internal sealed class MainViewModel : Observable
     {
         backupPath = path;
         backupTouched = false;
+        displayedProfileBackup = ActiveProfile is null ? null : path;
         Notify(nameof(BackupPath));
     }
 
@@ -414,17 +419,17 @@ internal sealed class MainViewModel : Observable
         return options;
     }
 
-    private Endpoint ResolveBackup(string input, Profile? profile, bool edited)
+    private Endpoint ResolveBackup(string input, Profile? profile, bool edited, string? displayedBackup)
     {
+        if (edited && string.IsNullOrWhiteSpace(input))
+            throw new ArgumentException("Choose a backup folder to compare.");
         if (profile?.Destination is not { } binding)
             return disk.Identify(input.Trim());
-        var resolved = disk.Resolve(binding);
-        if (edited && !string.IsNullOrWhiteSpace(input) &&
-            !disk.Identify(input.Trim()).Binding.Equals(resolved.Binding))
-        {
-            throw new SafetyException("The edited backup location requires explicit profile rebinding.");
-        }
-        return resolved;
+        if (edited && (displayedBackup is null || !string.Equals(
+            Path.TrimEndingDirectorySeparator(Path.GetFullPath(input.Trim())),
+            Path.TrimEndingDirectorySeparator(displayedBackup), StringComparison.OrdinalIgnoreCase)))
+            return disk.Identify(input.Trim());
+        return disk.Resolve(binding);
     }
 
     private async Task Compare(bool integrity = false)
@@ -433,11 +438,13 @@ internal sealed class MainViewModel : Observable
         var backup = BackupPath;
         var edited = backupTouched;
         var profile = ActiveProfile;
+        var displayedBackup = displayedProfileBackup;
         ClearSession();
         ResultTab = 0;
         ComparisonSession? scanned = null;
         VolumeDetails? volume = null;
         var interrupted = false;
+        var detached = false;
         try
         {
             var options = CurrentComparison();
@@ -447,7 +454,7 @@ internal sealed class MainViewModel : Observable
             {
                 tracker.Observe(OperationPhase.Discovering, original);
                 var source = disk.Identify(original.Trim());
-                var target = ResolveBackup(backup, profile, edited);
+                var target = ResolveBackup(backup, profile, edited, displayedBackup);
                 WindowsFileSystem.ValidateRoots(source, target);
                 volume = disk.Details(target);
                 scanned = new(source, target, options);
@@ -477,6 +484,18 @@ internal sealed class MainViewModel : Observable
         comparisonInterrupted = interrupted;
         if (scanned is not null)
         {
+            if (profile is not null && (scanned.Backup.Binding != profile.Destination ||
+                !string.Equals(scanned.Original.DisplayPath, profile.OriginalPath, StringComparison.OrdinalIgnoreCase)))
+            {
+                // A manually chosen folder pair is an independent session. Keep the profile and its versions intact.
+                activeProfile = null;
+                Notify(nameof(ActiveProfile));
+                copy = copy with { PreserveVersions = false };
+                Notify(nameof(OptionsText));
+                CommandManager.InvalidateRequerySuggested();
+                profile = null;
+                detached = true;
+            }
             session = scanned;
             ShowBackupPath(scanned.Backup.DisplayPath);
             if (volume is not null)
@@ -488,6 +507,7 @@ internal sealed class MainViewModel : Observable
         else if (interrupted)
             Banner = new(ComparisonTone.Yellow, "Comparison incomplete", "The comparison was cancelled. Run it again to check both folders.");
         Status = interrupted ? "Comparison cancelled. Discovered results are partial." :
+            detached ? "Comparison finished. Using the new folders. Your saved profile is kept. Save a new profile to preserve versions." :
             integrity ? "SHA-256 integrity comparison finished." : "Comparison finished.";
     }
 

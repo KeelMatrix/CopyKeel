@@ -249,12 +249,12 @@
                                 <ComboBox x:Name="ProfileBox" ItemsSource="{Binding Profiles}" SelectedItem="{Binding ActiveProfile}"
                                           DisplayMemberPath="Name" AutomationProperties.Name="Saved backup profile"
                                           ToolTipService.ShowOnDisabled="True"
-                                          ToolTip="Load saved folders and settings. Use the Profiles menu to save a setup."/>
+                                          ToolTip="Load saved folders and settings. To compare different folders, edit the paths and click Compare. Your saved profile is kept. Use Profiles to save a new setup."/>
                                 <TextBlock x:Name="ProfilePlaceholder" Margin="10,0,28,0" VerticalAlignment="Center"
                                            IsHitTestVisible="False" TextTrimming="CharacterEllipsis">
                                     <TextBlock.Style>
                                         <Style TargetType="TextBlock" BasedOn="{StaticResource Caption}">
-                                            <Setter Property="Text" Value="Select a saved profile"/>
+                                            <Setter Property="Text" Value="Manual folder selection"/>
                                             <Setter Property="Visibility" Value="Collapsed"/>
                                             <Style.Triggers>
                                                 <DataTrigger Binding="{Binding SelectedItem, ElementName=ProfileBox}" Value="{x:Null}">
