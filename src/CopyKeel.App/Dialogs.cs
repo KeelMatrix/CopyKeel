@@ -2,7 +2,6 @@ using System.IO;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
-using System.Windows.Data;
 using System.Windows.Input;
 using CopyKeel.Core;
 using CopyKeel.Infrastructure;
@@ -111,73 +110,12 @@ internal sealed partial class Dialogs(Window owner)
         return window.ShowDialog() == true;
     }
 
-    public bool ConfirmPlan(SyncPlan plan, out SyncPlan approved, bool retry = false, string? freshItem = null)
-    {
-        approved = plan;
-        var summary = plan.Summary;
-        var options = plan.Options;
-        var original = freshItem is null ? plan.Original.DisplayPath : Path.Combine(plan.Original.DisplayPath, freshItem);
-        var backup = freshItem is null ? plan.Backup.DisplayPath : Path.Combine(plan.Backup.DisplayPath, freshItem);
-        var details = $"Original  {original}\nBackup  {backup}\n\n" +
-            $"{summary.Files:N0} files · {summary.Directories:N0} folders · {summary.Reviewed:N0} reviewed replacements\n" +
-            $"Incoming {Text.Bytes(summary.Space.Incoming)} · storage growth {Text.Bytes(summary.Space.Growth)}\n" +
-            $"Peak additional space {Text.Bytes(summary.Space.Peak)} including {Text.Bytes(summary.Space.Margin)} reserve\n" +
-            $"Verification {Text.Label(options.Verification)} · Previous versions {(options.PreserveVersions ? "On" : "Off")}\n" +
-            "Duration will be estimated from measured performance once copying begins.";
-        if (summary.Warnings.Length > 0)
-            details += "\n\n" + string.Join("\n", summary.Warnings);
-        var kept = plan.Operations.Where(item => item.Keep is not null).ToArray();
-        if (kept.Length > 0)
-        {
-            var (window, body, buttons) = Layout("Approve backup changes", 700, 560);
-            body.Children.Add(new TextBlock
-            {
-                Text = $"Links and existing backup items at {kept.Length:N0} location(s)", FontWeight = FontWeights.SemiBold
-            });
-            body.Children.Add(new TextBlock
-            {
-                Text = "The original contains links where the backup already has an item. Choose whether to keep the old items under the names shown below, or permanently delete the old items after copying and checking the links. Cancel and untick any rows you want to skip.",
-                TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 6, 0, 8)
-            });
-            var paths = new ListBox
-            {
-                ItemsSource = kept.Select(item => $"{item.RelativePath}  →  {KeptBackup.Name(item.RelativePath, item.Keep!.Id)}"),
-                MaxHeight = 160, Margin = new Thickness(0, 0, 0, 12)
-            };
-            AutomationProperties.SetName(paths, "Backup items and their new names");
-            body.Children.Add(paths);
-            body.Children.Add(new TextBlock { Text = details, TextWrapping = TextWrapping.Wrap, LineHeight = 21 });
-            AddButton(buttons, "Cancel", () => window.DialogResult = false, cancel: true);
-            var remove = false;
-            AddButton(buttons, "Replace links and delete old items…", () =>
-            {
-                if (!Confirm("Permanently delete existing backup items",
-                    $"Delete the entire existing item (including any files and subfolders inside it) at all {kept.Length:N0} listed backup locations after installing the links? These deletions bypass the Recycle Bin and previous versions. Any backup-only contents in these folders will be lost.",
-                    "Delete old items and apply changes", defaultAction: false))
-                    return;
-                remove = true;
-                window.DialogResult = true;
-            });
-            AddButton(buttons, "Keep both and apply changes", () => window.DialogResult = true, primary: true).IsDefault = false;
-            if (window.ShowDialog() != true)
-                return false;
-            approved = plan.WithLinkConflictRemoval(remove);
-            return true;
-        }
-        return Confirm(freshItem is not null ? "Approve fresh backup" :
-            plan.IsArchiveTransfer ? "Approve version transfer" : retry ? "Approve remaining changes" : "Approve backup changes",
-            details, freshItem is not null ? "Create backup" : plan.IsArchiveTransfer ? "Transfer file" : "Apply changes");
-    }
-
     public void Read(string title, string content)
     {
-        var (window, body, buttons) = Layout(title, 720, 410);
-        var text = new TextBox
-        {
-            Text = content, IsReadOnly = true, TextWrapping = TextWrapping.Wrap, AcceptsReturn = true,
-            Height = 300, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Padding = new Thickness(12)
-        };
-        body.Children.Add(text);
+        var (window, frame, buttons) = Frame(title, 720, 415, "ReadDetails");
+        var text = Copyable(content, title);
+        text.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
+        frame.Children.Add(text);
         AddButton(buttons, "Close", window.Close, cancel: true);
         window.ShowDialog();
     }
@@ -480,43 +418,6 @@ internal sealed partial class Dialogs(Window owner)
                 Margin = new Thickness(0, 0, 0, 10)
             });
             return Identify(control, id);
-        }
-    }
-
-    public (SavedVersion Item, string Action)? Versions(VersionInventory inventory)
-    {
-        var (window, body, buttons) = Layout("Previous backup versions", 820, 530);
-        body.Children.Add(new TextBlock
-        {
-            Text = $"{inventory.Versions.Count:N0} saved versions. Restore writes to the backup location.",
-            TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 10)
-        });
-        var grid = new DataGrid
-        {
-            AutoGenerateColumns = false, IsReadOnly = true, ItemsSource = inventory.Versions,
-            Height = 345, EnableRowVirtualization = true, SelectionMode = DataGridSelectionMode.Single
-        };
-        grid.Columns.Add(new DataGridTextColumn { Header = "Backup relative path", Binding = new Binding("RelativePath"),
-            Width = new DataGridLength(1, DataGridLengthUnitType.Star) });
-        grid.Columns.Add(new DataGridTextColumn { Header = "Saved (UTC)", Binding = new Binding("SavedUtc") { StringFormat = "yyyy-MM-dd HH:mm:ss" } });
-        grid.Columns.Add(new DataGridTextColumn { Header = "Bytes", Binding = new Binding("Bytes") { StringFormat = "N0" } });
-        body.Children.Add(grid);
-        if (inventory.Warnings.Count > 0)
-            body.Children.Add(new TextBlock { Text = string.Join("\n", inventory.Warnings.Take(3)), TextWrapping = TextWrapping.Wrap });
-        (SavedVersion, string)? result = null;
-        AddButton(buttons, "Close", window.Close, cancel: true);
-        AddButton(buttons, "Clean up", () => Choose("Remove"));
-        AddButton(buttons, "Export…", () => Choose("Export"));
-        AddButton(buttons, "Restore to backup…", () => Choose("Restore"), primary: true);
-        return window.ShowDialog() == true ? result : null;
-
-        void Choose(string action)
-        {
-            if (grid.SelectedItem is SavedVersion version)
-            {
-                result = (version, action);
-                window.DialogResult = true;
-            }
         }
     }
 
