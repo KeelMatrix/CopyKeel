@@ -31,8 +31,8 @@ public sealed record PlanSummary(long Files, long Directories, long Reviewed, Sp
 {
     public long Replacements { get; init; }
     public long Links { get; init; }
-    public int LinkConflicts { get; init; }
-    public ImmutableArray<PlannedOperation> LinkPreview { get; init; } = [];
+    public int LinkConflicts => LinkIndexes.Length;
+    public ImmutableArray<int> LinkIndexes { get; init; } = [];
     public long? AvailableBytes { get; init; }
     public ImmutableArray<string> Notes { get; init; } = [];
 }
@@ -210,16 +210,16 @@ public static class PlanBuilder
     {
         long files = 0, directories = 0, reviewed = 0, incoming = 0, growth = 0, peak = 0, reservedGrowth = 0;
         long replacements = 0, links = 0, versionSpace = 0;
-        var conflicts = 0;
-        var preview = ImmutableArray.CreateBuilder<PlannedOperation>();
+        var linkIndexes = ImmutableArray.CreateBuilder<int>();
         var transient = new PriorityQueue<long, long>();
         var special = false;
         var encrypted = false;
         var ntfs = backup.Volume.FileSystem == "NTFS";
         allocationUnit = Math.Max(allocationUnit, 512);
-        foreach (var operation in operations)
+        for (var index = 0; index < operations.Length; index++)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            var operation = operations[index];
             if (operation.Type == OperationType.CreateDirectory)
             {
                 directories++;
@@ -230,11 +230,7 @@ public static class PlanBuilder
             reviewed += operation.ConflictApproved ? 1 : 0;
             links += original.Link is null ? 0 : 1;
             if (operation.Keep is not null)
-            {
-                conflicts++;
-                if (preview.Count < 100)
-                    preview.Add(operation);
-            }
+                linkIndexes.Add(index);
             else if (operation.Type == OperationType.UpdateFile)
                 replacements++;
             if (!ntfs && FileRestriction(backup.Volume.FileSystem, original, operation.ExpectedBackup) is { } problem)
@@ -295,7 +291,7 @@ public static class PlanBuilder
         return new(files, directories, reviewed, new(incoming, checked(growth + overhead), checked(peak + margin), margin),
             partial, warnings.ToImmutable())
         {
-            Replacements = replacements, Links = links, LinkConflicts = conflicts, LinkPreview = preview.ToImmutable(),
+            Replacements = replacements, Links = links, LinkIndexes = linkIndexes.ToImmutable(),
             AvailableBytes = availableBytes, Notes = notes.ToImmutable()
         };
     }

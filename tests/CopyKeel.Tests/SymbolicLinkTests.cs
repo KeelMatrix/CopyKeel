@@ -273,6 +273,10 @@ public sealed class SymbolicLinkTests : IDisposable
         var session = Compare(original, backup);
         var plan = PlanBuilder.Build(session, Guid.NewGuid(), new() { Workers = 4 }, 4096);
         Assert.Equal(27, plan.Operations.Length);
+        Assert.Equal(27, plan.Summary.Links);
+        Assert.Equal(27, plan.Summary.LinkConflicts);
+        Assert.Equal(0, plan.Summary.Replacements);
+        Assert.Equal(Enumerable.Range(0, 27), plan.WithLinkConflictRemoval(true).Summary.LinkIndexes);
         var report = new CopyEngine(disk, state.Recovery).Execute(plan.Approve(session), control, new(plan));
         Assert.True(report.Successful, string.Join(Environment.NewLine, report.Issues.Where(issue => !issue.Warning)));
         foreach (var operation in plan.Operations)
