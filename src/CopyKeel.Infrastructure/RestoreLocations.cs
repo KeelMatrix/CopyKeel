@@ -6,7 +6,8 @@ namespace CopyKeel.Infrastructure;
 /// Grants a restore a write scope independent of backup and saved-version transfers.
 /// The selected source, profile backups and application state stay outside that scope.
 /// </summary>
-public sealed class RestoreLocations(LocalState state, IEnumerable<VolumeBinding> protectedBackups)
+public sealed class RestoreLocations(LocalState state, IEnumerable<VolumeBinding> protectedBackups,
+    string? manualBackup = null)
 {
     private readonly VolumeBinding[] known = protectedBackups.Distinct().ToArray();
     private readonly WindowsFileSystem disk = new(state.Recovery);
@@ -98,6 +99,8 @@ public sealed class RestoreLocations(LocalState state, IEnumerable<VolumeBinding
             if (local.Overlaps(source) || local.Binding.Overlaps(destination))
                 throw new SafetyException("Choose folders separate from CopyKeel settings and recovery storage.");
 
+            if (WindowsFileSystem.ManualBackupOn(manualBackup, target) is { } entered && destination.Overlaps(entered))
+                throw new SafetyException("The restore folder overlaps the backup folder entered in the main window. Choose a separate folder.");
             var profiles = state.LoadProfiles();
             if (profiles.Warning is not null)
                 throw new SafetyException("CopyKeel cannot check protected backup locations. " + profiles.Warning);

@@ -64,10 +64,48 @@ public sealed class WindowsFileSystem(RecoveryStore? recovery = null) : IScanFil
             throw new SafetyException("Choose a file outside the original folders.");
     }
 
+    // A manual folder can be missing or partly typed. Only disregard invalid input
+    // or another drive. Access failures on the destination volume must stop writes.
+    internal static VolumeBinding? ManualBackupOn(string? input, Endpoint target)
+    {
+        if (string.IsNullOrWhiteSpace(input))
+            return null;
+        string drive, relative;
+        try
+        {
+            (_, drive, relative) = LocalPath(input.Trim());
+        }
+        catch (Exception error) when (error is ArgumentException or NotSupportedException or SafetyException or PathTooLongException)
+        {
+            return null;
+        }
+
+        DirectoryLease root;
+        try
+        {
+            root = OpenVolume(drive, null);
+        }
+        catch (StorageException error) when (error.Code is 2 or 3 or 15 or 21 or 55 or 433 or 1006 or 1110 or 1167 &&
+            !drive.Equals(Path.GetPathRoot(target.DisplayPath), StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+        using (root)
+        {
+            var volume = WindowsNative.Volume(root.Handle).Key;
+            return volume.Id.Equals(target.Volume.Id, StringComparison.OrdinalIgnoreCase)
+                ? ResolveExistingPrefix(root, volume, relative) : null;
+        }
+    }
+
     internal static VolumeBinding ResolveExistingPrefix(string drive, string relative, VolumeKey? expected = null)
     {
         using var directory = OpenVolume(drive, expected);
-        var volume = WindowsNative.Volume(directory.Handle).Key;
+        return ResolveExistingPrefix(directory, WindowsNative.Volume(directory.Handle).Key, relative);
+    }
+
+    private static VolumeBinding ResolveExistingPrefix(DirectoryLease directory, VolumeKey volume, string relative)
+    {
         var root = volume.Id;
         if (!string.Equals(directory.Canonical.TrimEnd('\\'), root, StringComparison.OrdinalIgnoreCase))
             throw new SafetyException("The protected folder uses a substituted drive or volume alias.");
