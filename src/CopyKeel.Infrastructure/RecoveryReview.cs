@@ -6,7 +6,8 @@ using Microsoft.Win32.SafeHandles;
 namespace CopyKeel.Infrastructure;
 
 public enum RecoveryReviewAction { RetryAutomatic, RestorePrevious, PreserveConflicts, Complete }
-public sealed record RecoveryReviewFile(string Location, string Evidence);
+public enum RecoveryFileState { Unavailable, Absent, Present }
+public sealed record RecoveryReviewFile(string Location, string Evidence, RecoveryFileState State = RecoveryFileState.Unavailable);
 public sealed record RecoveryReviewOutcome(bool Resolved, string Message);
 public sealed record RecoveryReviewItem(
     Guid Id, string DestinationPath, string ExpectedVolume, string Stage,
@@ -14,6 +15,7 @@ public sealed record RecoveryReviewItem(
     string VerificationEvidence, string Reason, IReadOnlyList<string> PreservedFiles,
     IReadOnlyList<RecoveryReviewAction> AvailableActions, bool CanOpenDirectory)
 {
+    public string OriginalLocation { get; init; } = DestinationPath;
     internal string? RecordToken { get; init; }
     internal RecoveryObservation[] Observations { get; init; } = [];
 }
@@ -216,6 +218,7 @@ public sealed partial class RecoveryStore
             issue ?? GetReviewReason(record.Id) ?? Explain(record, observations), preserved,
             GetActions(record, observations), canOpen)
         {
+            OriginalLocation = Path.Combine(record.Backup.DisplayPath, record.RelativePath),
             RecordToken = ReviewToken(record),
             Observations = observations
         };
@@ -347,8 +350,8 @@ public sealed partial class RecoveryStore
         if (observation.Error is { } error)
             return new(observation.Location, error + recordedEvidence);
         if (observation.File is not { } file)
-            return new(observation.Location, "Absent." + recordedEvidence);
-        return new(observation.Location, $"Observed: {Evidence(file)}." + recordedEvidence);
+            return new(observation.Location, "Absent." + recordedEvidence, RecoveryFileState.Absent);
+        return new(observation.Location, $"Observed: {Evidence(file)}." + recordedEvidence, RecoveryFileState.Present);
     }
 
     private static string Evidence(RecoveryFile file) =>

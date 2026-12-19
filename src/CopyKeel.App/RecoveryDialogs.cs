@@ -11,54 +11,46 @@ internal sealed partial class Dialogs
 {
     public RecoveryDialogSelection? ReviewRecovery(IReadOnlyList<RecoveryReviewItem> items, string? feedback, Guid? selectedId)
     {
-        var (window, body, buttons) = Layout("Review interrupted changes", 840, 565);
+        var (window, body, buttons) = Layout("Review interrupted changes", 740, 575, id: "Recovery");
         if (!string.IsNullOrWhiteSpace(feedback))
-        {
-            body.Children.Add(new TextBlock
-            {
-                Text = feedback,
-                TextWrapping = TextWrapping.Wrap,
-                Margin = new Thickness(0, 0, 0, 10)
-            });
-        }
+            body.Children.Add(Paragraph(ComparisonIssue.Explain(feedback), emphasized: true));
 
-        var picker = new ComboBox
+        var picker = Identify(new ComboBox
         {
-            ItemsSource = items,
-            DisplayMemberPath = nameof(RecoveryReviewItem.DestinationPath),
+            ItemsSource = items, DisplayMemberPath = nameof(RecoveryReviewItem.OriginalLocation),
             Margin = new Thickness(0, 0, 0, 10)
-        };
-        body.Children.Add(new Label { Content = "_Interrupted change", Target = picker, Padding = new Thickness(0, 0, 0, 4) });
+        }, "RecoveryPicker");
+        body.Children.Add(new Label { Content = "_Backup location when interrupted", Target = picker, Padding = new Thickness(0, 0, 0, 4) });
         body.Children.Add(picker);
-        var evidence = new TextBox
-        {
-            IsReadOnly = true,
-            TextWrapping = TextWrapping.Wrap,
-            AcceptsReturn = true,
-            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-            Height = 300,
-            Padding = new Thickness(12)
-        };
-        AutomationProperties.SetName(evidence, "Recovery evidence");
-        body.Children.Add(evidence);
-        var actions = new WrapPanel { Margin = new Thickness(0, 12, 0, 0) };
-        body.Children.Add(actions);
+        var name = Identify(Paragraph("", emphasized: true), "RecoveryName");
+        var reason = Identify(Paragraph(""), "RecoveryReason");
+        var remaining = Identify(Paragraph(""), "RemainingFiles");
+        var guidance = Identify(Paragraph(""), "RecoveryAdvice");
+        AutomationProperties.SetLiveSetting(guidance, AutomationLiveSetting.Polite);
+        body.Children.Add(name);
+        body.Children.Add(reason);
+        body.Children.Add(remaining);
+        body.Children.Add(guidance);
 
+        var actions = new WrapPanel { Margin = new Thickness(0, 0, 0, 10) };
+        body.Children.Add(actions);
         RecoveryDialogSelection? result = null;
-        var retry = AddButton(actions, "Retry automatically…", () => Choose(RecoveryReviewAction.RetryAutomatic));
-        var restore = AddButton(actions, "Restore previous…", () => Choose(RecoveryReviewAction.RestorePrevious));
-        var preserve = AddButton(actions, "Preserve conflicts…", () => Choose(RecoveryReviewAction.PreserveConflicts));
-        var complete = AddButton(actions, "Mark resolved…", () => Choose(RecoveryReviewAction.Complete));
-        var explorer = AddButton(buttons, "Open folder in Explorer", () => Choose(null));
+        var retry = AddButton(actions, "Retry automatically…", () => Choose(RecoveryReviewAction.RetryAutomatic), id: "RetryRecovery");
+        var restore = AddButton(actions, "Restore previous…", () => Choose(RecoveryReviewAction.RestorePrevious), id: "RestorePrevious");
+        var preserve = AddButton(actions, "Preserve conflicts…", () => Choose(RecoveryReviewAction.PreserveConflicts), id: "PreserveConflicts");
+        var complete = AddButton(actions, "Mark resolved…", () => Choose(RecoveryReviewAction.Complete), id: "MarkResolved");
+        var evidence = Identify(Copyable("", "Recovery evidence"), "RecoveryEvidence");
+        var details = Identify(new Expander { Header = "Locations and technical evidence", Content = evidence }, "EvidenceDetails");
+        body.Children.Add(details);
+        var explorer = AddButton(buttons, "Open folder in Explorer", () => Choose(null), id: "RecoveryExplorer");
         AddButton(buttons, "Refresh", () =>
         {
             result = new(picker.SelectedItem as RecoveryReviewItem, null, Refresh: true);
             window.DialogResult = true;
-        });
+        }, id: "RefreshRecovery");
         AddButton(buttons, "Close", window.Close, cancel: true);
         picker.SelectionChanged += (_, _) => ShowSelected();
         picker.SelectedItem = items.FirstOrDefault(item => item.Id == selectedId) ?? items[0];
-        ShowSelected();
         return window.ShowDialog() == true ? result : null;
 
         void ShowSelected()
@@ -72,7 +64,30 @@ internal sealed partial class Dialogs
             if (item is null)
                 return;
 
-            evidence.Text = $"Affected destination\n{item.DestinationPath}\n\n" +
+            name.Text = System.IO.Path.GetFileName(item.OriginalLocation);
+            reason.Text = ComparisonIssue.Explain(item.Reason);
+            remaining.Text = $"Backup location   {State(item.Installed)}\nPrevious copy   {State(item.Previous)}\n" +
+                $"Temporary copy   {State(item.Temporary)}";
+            if (item.PreservedFiles.Count != 0)
+                remaining.Text += $"\n{item.PreservedFiles.Count:N0} items saved separately. See locations below.";
+            var options = new List<string>();
+            if (restore.IsEnabled)
+                options.Add("Restore previous returns the identified old copy to the empty location.");
+            if (preserve.IsEnabled)
+                options.Add("Preserve conflicts moves the uncertain items to unused names so you can keep and inspect them.");
+            if (complete.IsEnabled)
+                options.Add("Mark resolved keeps the files where they are and clears this record after a final check.");
+            if (retry.IsEnabled)
+                options.Add("Retry checks again and completes any repair the evidence allows.");
+            if (!explorer.IsEnabled)
+                options.Add(item.Id == Guid.Empty
+                    ? "CopyKeel cannot verify this record. Keep the record and files for inspection."
+                    : "Reconnect the backup drive, check that you have access, then choose Refresh.");
+            if (options.Count == 0)
+                options.Add("Inspect the files in Explorer and refresh this review. Keep every copy until you know which is correct.");
+            guidance.Text = string.Join("\n", options);
+            details.IsExpanded = false;
+            evidence.Text = $"Recorded location\n{item.OriginalLocation}\n\nAffected destination\n{item.DestinationPath}\n\n" +
                 $"Expected volume\n{item.ExpectedVolume}\n\nOperation stage\n{item.Stage}\n\n" +
                 $"Why automatic recovery stopped\n{item.Reason}\n\nVerification evidence\n{item.VerificationEvidence}\n\n" +
                 Section("Installed file", item.Installed) + Section("Previous backup", item.Previous) +
@@ -83,6 +98,13 @@ internal sealed partial class Dialogs
 
             bool Available(RecoveryReviewAction action) => item?.AvailableActions.Contains(action) == true;
         }
+
+        static string State(RecoveryReviewFile file) => file.State switch
+        {
+            RecoveryFileState.Present => "Item found",
+            RecoveryFileState.Absent => "Empty",
+            _ => "Could not check"
+        };
 
         void Choose(RecoveryReviewAction? action)
         {
@@ -103,7 +125,7 @@ internal sealed partial class Dialogs
         var (title, message) = action switch
         {
             RecoveryReviewAction.RetryAutomatic => ("Retry automatic recovery",
-                "Recheck this record and apply the repair supported by its evidence. Verified rollback cleanup can remove the previous file."),
+                "Recheck this record and apply the repair supported by its evidence. If the new copy is verified, CopyKeel may remove the previous file."),
             RecoveryReviewAction.RestorePrevious => ("Restore previous backup",
                 "Move the identified previous backup to the destination. The destination must be vacant."),
             RecoveryReviewAction.PreserveConflicts => ("Preserve conflicting files",
@@ -112,6 +134,6 @@ internal sealed partial class Dialogs
                 "Confirm that you reviewed the files for this record. CopyKeel will keep the files and remove the active record once every file is accounted for."),
             _ => throw new ArgumentOutOfRangeException(nameof(action))
         };
-        return Confirm(title, $"{item.DestinationPath}\n\n{message}", title, defaultAction: false);
+        return Confirm(title, $"{item.OriginalLocation}\n\n{message}\n\nChecked location\n{item.DestinationPath}", title);
     }
 }
