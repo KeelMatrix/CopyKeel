@@ -16,11 +16,19 @@ internal sealed class CopyProgressDisplay(string operation)
 
     public (string Heading, string Timing) Update(ProgressSnapshot snapshot)
     {
+        if (snapshot.Stalled || snapshot.RemovingDisplacedItems || snapshot.Eta.Minimum is null || snapshot.Eta.Maximum is null)
+        {
+            sampleCount = nextSample = 0;
+            sampledAt = publishedAt = double.NegativeInfinity;
+            displayedFinish = null;
+            estimate = "Estimating time remaining…";
+        }
         var timing = snapshot.Phase switch
         {
             OperationPhase.PauseRequested => "Waiting for a safe point to pause",
             OperationPhase.Paused or OperationPhase.Cancelling or OperationPhase.Finished or OperationPhase.Error => "",
             _ when snapshot.Stalled => "Waiting for storage or processing",
+            _ when snapshot.RemovingDisplacedItems => $"Removing old items · {snapshot.RemovedItems:N0} removed",
             _ => Estimate(snapshot.ActiveElapsed.TotalSeconds, snapshot.Eta)
         };
         return (Heading(snapshot.Phase, operation), timing);

@@ -68,7 +68,8 @@ internal sealed partial class MainViewModel : Observable
     private string backupError = "";
     private int validationVersion;
     private string progressCounts = "";
-    private string summary = "Choose folders and compare to review proposed changes.";
+    private long validationTotal;
+    private string summary = "";
     private ComparisonBanner? banner;
     private bool comparisonInterrupted;
     private string selection = "No changes selected";
@@ -101,7 +102,11 @@ internal sealed partial class MainViewModel : Observable
         flat = settings.FlatResults;
         status = savedSettings.Warning ?? savedProfiles.Warning ?? "Ready";
         progressTimer = new DispatcherTimer(TimeSpan.FromMilliseconds(125), DispatcherPriority.Background,
-            (_, _) => RefreshProgress(), dispatcher);
+            (_, _) =>
+            {
+                RefreshProgress();
+                HasProgress = progress is not null;
+            }, dispatcher);
         progressTimer.Stop();
         filterTimer = new DispatcherTimer(TimeSpan.FromMilliseconds(250), DispatcherPriority.Background,
             async (_, _) =>
@@ -146,13 +151,13 @@ internal sealed partial class MainViewModel : Observable
         Add("SelectRows", _ => SelectHighlighted(true), CanPickHighlighted);
         Add("ClearRows", _ => SelectHighlighted(false), CanPickHighlighted);
         Add("ToggleRows", _ => SelectHighlighted(null), CanPickHighlighted);
-        Add("Immediate", _ => OnDemand("immediate"), HasFolder);
-        Add("Extend", _ => OnDemand("extend"), HasFolder);
-        Add("Recursive", _ => OnDemand("recursive"), HasFolder);
-        Add("Rescan", _ => OnDemand("rescan"), HasHighlighted);
-        Add("Verify", _ => OnDemand("verify"), CanVerifyHighlighted);
+        Add("Immediate", _ => OnDemand(RefreshKind.Immediate), HasFolder);
+        Add("Extend", _ => OnDemand(RefreshKind.Extend), HasFolder);
+        Add("Recursive", _ => OnDemand(RefreshKind.Recursive), HasFolder);
+        Add("Rescan", _ => OnDemand(RefreshKind.Rescan), HasHighlighted);
+        Add("Verify", _ => OnDemand(RefreshKind.Verify), CanVerifyHighlighted);
         Add("VerifyProfile", _ => Compare(integrity: true));
-        Add("Prepare", _ => OnDemand("prepare"), () => !sessionApplied && HasFolder());
+        Add("Prepare", _ => OnDemand(RefreshKind.Prepare), () => !sessionApplied && HasFolder());
         Add("Exclude", _ => ExcludeRows(), () => !sessionApplied && HasHighlighted() && highlighted.All(item => item.Id != 0));
         Add("ShowIssues", _ => ShowIssues(), () => HasSession() && Banner?.HasReviewItems == true);
         Add("ReviewIssue", _ => ReviewIssue(), () => CanEditResults() && HasHighlightedIssue);
@@ -351,7 +356,7 @@ internal sealed partial class MainViewModel : Observable
     public string ProgressHeading { get => progressHeading; private set => Set(ref progressHeading, value); }
     public string ProgressTiming { get => progressTiming; private set => Set(ref progressTiming, value); }
     public string ProgressDetails { get => progressDetails; private set => Set(ref progressDetails, value); }
-    public string ProgressPath { get => progressPath; private set => Set(ref progressPath, value); }
+    public string ProgressPath { get => progressPath; private set { if (Set(ref progressPath, value)) Notify(nameof(CurrentItemName)); } }
     public string PauseLabel => control?.IsPaused == true ? "Resume" : "Pause";
     public string PageLabel => $"{(resultIds.Length == 0 ? 0 : page + 1):N0} / {PageCount:N0} · {resultIds.LongLength:N0} rows";
     private readonly HashSet<ResultRow> visible = [];
@@ -394,7 +399,7 @@ internal sealed partial class MainViewModel : Observable
     private bool ResultsReady() => HasSession() && !projectionDirty && resultRevision == session!.Revision;
     private bool CanEditResults() => ResultsReady() && !sessionApplied;
     private bool CanSelectMatching() => CanEditResults() && resultIds.Length > 0;
-    private bool CanApply() => CanEditResults() && session!.Get(0).SelectedCount > 0;
+    private bool CanApply() => ResultTab == 0 && CanEditResults() && session!.Get(0).SelectedCount > 0;
     private bool HasHighlighted() => ResultsReady() && highlighted.Length > 0 && highlighted.All(session!.Contains);
     private bool CanPickHighlighted() => !sessionApplied && HasHighlighted() &&
         highlighted.Any(item => session!.Get(item.Id).CandidateCount > 0);
@@ -540,7 +545,7 @@ internal sealed partial class MainViewModel : Observable
         BackupError = targetError;
         if (backup is not null && details is not null)
         {
-            if (string.IsNullOrWhiteSpace(text))
+            if (!edited && saved?.Destination is not null && !string.Equals(text, backup.DisplayPath, StringComparison.Ordinal))
                 ShowBackupPath(backup.DisplayPath);
             ShowVolume(details);
         }
@@ -822,22 +827,22 @@ internal sealed partial class MainViewModel : Observable
     private static string FormatTotals(ComparisonSummary totals)
     {
         var parts = new List<string>();
-        void Count(string label, long count)
+        void Count(string label, long count, string? singular = null)
         {
             if (count > 0)
-                parts.Add($"{count:N0} {label}");
+                parts.Add($"{count:N0} {(count == 1 ? singular ?? label : label)}");
         }
 
-        Count("new files", totals[ComparisonStatus.New]);
-        Count("new folders", totals[ComparisonStatus.NewDirectory]);
+        Count("new files", totals[ComparisonStatus.New], "new file");
+        Count("new folders", totals[ComparisonStatus.NewDirectory], "new folder");
         Count("modified", totals[ComparisonStatus.Modified]);
         Count("different", totals[ComparisonStatus.Different]);
-        Count("conflicts", totals[ComparisonStatus.Conflict]);
+        Count("conflicts", totals[ComparisonStatus.Conflict], "conflict");
         Count("inaccessible", totals[ComparisonStatus.Error]);
         Count("unscanned", totals[ComparisonStatus.Unscanned]);
         Count("backup only", totals[ComparisonStatus.BackupOnly]);
-        Count("matching files", totals.Unchanged);
-        Count("matching links", totals[ComparisonStatus.MatchingLink]);
+        Count("matching files", totals.Unchanged, "matching file");
+        Count("matching links", totals[ComparisonStatus.MatchingLink], "matching link");
         Count("excluded", totals[ComparisonStatus.Excluded]);
         if (parts.Count == 0)
             parts.Add("No file differences found");
@@ -929,8 +934,8 @@ internal sealed partial class MainViewModel : Observable
                             _ = Safe(Select([handle], pick, subtree: true));
                     });
             }).ToArray();
-        Rows = next;
         highlighted = next.Where(row => previous.Contains(row.Handle)).Select(row => row.Handle).ToArray();
+        Rows = next;
         Notify(nameof(HasHighlightedIssue));
         UpdateSelection(current);
         Notify(nameof(PageLabel));
@@ -964,7 +969,7 @@ internal sealed partial class MainViewModel : Observable
     {
         if (!CanEditResults() || session is not { } current || handles.Length == 0)
             return;
-        var filtered = FiltersApplied();
+        var filtered = HasFilters;
         var previous = current.Revision;
         await Mutate(() =>
         {
@@ -975,8 +980,6 @@ internal sealed partial class MainViewModel : Observable
         });
         await RefreshSelection(current, previous);
     }
-
-    private bool FiltersApplied() => Filter.Status.HasValue || Filter.NeedsAttentionOnly || !string.IsNullOrWhiteSpace(Search);
 
     private async Task Mutate(Action mutation)
     {
@@ -1043,18 +1046,18 @@ internal sealed partial class MainViewModel : Observable
         }
         highlighted = [item.Handle];
         if (item.Entry.Scan is ScanState.Unscanned or ScanState.Failed)
-            await OnDemand("immediate");
+            await OnDemand(RefreshKind.Immediate);
         else
             await RefreshRows();
     }
 
-    private async Task OnDemand(string action)
+    private async Task OnDemand(RefreshKind kind)
     {
         var current = session!;
         if (!HasHighlighted())
             return;
         var items = highlighted;
-        var kind = Enum.Parse<RefreshKind>(action, ignoreCase: true);
+
         var interrupted = false;
         try
         {
@@ -1076,7 +1079,7 @@ internal sealed partial class MainViewModel : Observable
             throw;
         }
         comparisonInterrupted |= interrupted;
-        if (action is "immediate" or "extend" or "recursive" or "prepare")
+        if (kind is RefreshKind.Immediate or RefreshKind.Extend or RefreshKind.Recursive or RefreshKind.Prepare)
             foreach (var handle in items.Where(current.Contains))
                 expanded.Add(handle);
         Status = sessionApplied ? "Compare again before copying. These results include an earlier backup." :
@@ -1210,6 +1213,8 @@ internal sealed partial class MainViewModel : Observable
         }
         if (await dialogs.ConfirmPlan(plan, retry) is not { } approvedPlan)
             return;
+        if (!ReferenceEquals(session, current) || Busy || options != copy || profile?.Id != ActiveProfile?.Id)
+            throw new StaleDataException("The setup changed during review. Compare again before copying.");
         plan = approvedPlan;
         var approval = plan.Approve(current);
         // A failure or cancellation may occur after the first installation. Only a fresh comparison clears this flag.
@@ -1266,7 +1271,7 @@ internal sealed partial class MainViewModel : Observable
         var target = await Track((operation, tracker) =>
         {
             var original = disk.Identify(paths.OriginalPath.Trim());
-            var backup = (!edited || string.IsNullOrWhiteSpace(paths.BackupPath)) && existing?.Destination is { } bound ?
+            var backup = !edited && existing?.Destination is { } bound ?
                 disk.Resolve(bound) : disk.Identify(paths.BackupPath.Trim());
             WindowsFileSystem.ValidateRoots(original, backup);
             return (original, backup, disk.Details(backup));
@@ -1711,16 +1716,24 @@ internal sealed partial class MainViewModel : Observable
         using var cancellation = new CancellationTokenSource();
         cancel = cancellation;
         var operation = new OperationControl(cancellation.Token);
-        var tracker = new ProgressTracker(plan, control: operation);
         control = operation;
-        progress = tracker;
-        copyProgress = plan is null ? null : new(plan.IsArchiveTransfer ? "Transferring saved version" : "Backing up files");
         Busy = true;
-        HasProgress = true;
-        RefreshProgress();
-        progressTimer.Start();
+        ProgressTracker? tracker = null;
         try
         {
+            // Initializing the cost buckets walks every planned operation.
+            tracker = plan is null || dryRun ? new ProgressTracker(control: operation)
+                : await Task.Run(() => new ProgressTracker(plan, control: operation));
+            progress = tracker;
+            validationTotal = dryRun ? plan!.Operations.Length : 0;
+            copyProgress = plan is null || dryRun ? null :
+                new(plan.IsArchiveTransfer ? "Transferring saved version" : "Backing up files");
+            if (plan is not null)
+            {
+                RefreshProgress();
+                HasProgress = true;
+            }
+            progressTimer.Start();
             var value = await Task.Run(() =>
             {
                 lock (modelGate)
@@ -1734,27 +1747,31 @@ internal sealed partial class MainViewModel : Observable
         }
         catch (OperationCanceledException)
         {
-            tracker.Observe(OperationPhase.Cancelling, "");
-            tracker.Finish(false);
+            tracker?.Observe(OperationPhase.Cancelling, "");
+            tracker?.Finish(false);
             Status = "Operation cancelled.";
             throw;
         }
         catch
         {
-            tracker.Observe(cancellation.IsCancellationRequested ? OperationPhase.Cancelling : OperationPhase.Error, "");
-            tracker.Finish(false);
+            tracker?.Observe(cancellation.IsCancellationRequested ? OperationPhase.Cancelling : OperationPhase.Error, "");
+            tracker?.Finish(false);
             throw;
         }
         finally
         {
             RefreshProgress();
             progressTimer.Stop();
+            HasProgress = false;
+            validationTotal = 0;
             Indeterminate = false;
             progress = null;
             copyProgress = null;
             control = null;
             cancel = null;
             Busy = false;
+            if (session is not null && projectionDirty)
+                filterTimer.Start();
             Notify(nameof(PauseLabel));
         }
     }
@@ -1791,24 +1808,64 @@ internal sealed partial class MainViewModel : Observable
         var snapshot = tracker.Snapshot();
         Indeterminate = snapshot.EstimatedWorkProgress is null && snapshot.Phase != OperationPhase.Finished;
         ProgressValue = (snapshot.EstimatedWorkProgress ?? 0) * 100;
+        var comparing = snapshot.Phase is OperationPhase.Discovering or OperationPhase.Enumerating
+            or OperationPhase.Comparing or OperationPhase.Hashing;
+        var heading = validationTotal > 0 ? "Checking the backup plan" : comparing ? "Comparing items" :
+            snapshot.Phase == OperationPhase.Planning ? "Preparing the plan" : null;
         var display = copyProgress?.Update(snapshot) ??
-            (Heading: CopyProgressDisplay.Heading(snapshot.Phase), Timing: snapshot.Stalled ? "Waiting for storage or processing" : "");
+            (Heading: CopyProgressDisplay.Heading(snapshot.Phase, heading),
+             Timing: snapshot.Stalled ? "Waiting for storage or processing" : "");
         ProgressHeading = display.Heading;
         ProgressTiming = display.Timing;
         ProgressPath = snapshot.Path;
-        var counts = copyProgress is null
-            ? $"Discovered {snapshot.Discovered:N0} · Compared {snapshot.Compared:N0}"
-            : $"Files {snapshot.CommittedFiles:N0} / {snapshot.PlannedFiles:N0} · Folders {snapshot.Directories:N0} / {snapshot.PlannedDirectories:N0}";
-        ProgressDetails = $"{counts}\n" +
-            $"Pending {snapshot.Pending:N0} · Failed {snapshot.Failed:N0} · Skipped {snapshot.Skipped:N0}\n" +
-            $"Backed up {Text.Bytes(snapshot.CommittedBytes)} / {Text.Bytes(snapshot.PlannedBytes)}\n" +
-            $"Current file {Text.Bytes(snapshot.CurrentBytes)} / {Text.Bytes(snapshot.CurrentSize)}\n" +
-            $"Writes {Text.Bytes(snapshot.TransferredBytes)} · Awaiting flush {Text.Bytes(snapshot.CachePendingBytes)}\n" +
-            $"Buffered write speed {Text.Rate(snapshot.InstantBytesPerSecond)} · Smoothed {Text.Rate(snapshot.SmoothedBytesPerSecond)}\n" +
-            $"Backup average {Text.Rate(snapshot.ActiveElapsed.TotalSeconds > 0 ? snapshot.CommittedBytes / snapshot.ActiveElapsed.TotalSeconds : 0)}\n" +
-            $"Verified {Text.Bytes(snapshot.VerifiedBytes)} · Read speed {Text.Rate(snapshot.VerifyBytesPerSecond)}\n" +
-            $"{snapshot.FilesPerSecond:N1} files/s · {snapshot.DirectoriesPerSecond:N1} folders/s · Active {Text.Time(snapshot.ActiveElapsed)} · " +
-            $"Wall {Text.Time(snapshot.WallElapsed)} · Paused {Text.Time(snapshot.Paused)}";
+
+        var details = new List<string>();
+        if (validationTotal > 0)
+        {
+            Indeterminate = false;
+            ProgressValue = Math.Min(snapshot.Phase == OperationPhase.Finished ? 100 : 99.9,
+                100d * snapshot.Compared / validationTotal);
+            ProgressCounts = $"Checked {snapshot.Compared:N0} of {validationTotal:N0}";
+            details.Add("Dry run · No files are written");
+        }
+        else if (copyProgress is null)
+        {
+            ProgressCounts = snapshot.Discovered + snapshot.Compared > 0
+                ? $"Discovered {snapshot.Discovered:N0} · Compared {snapshot.Compared:N0}"
+                : snapshot.VerifiedBytes > 0 ? $"Checked {Text.Bytes(snapshot.VerifiedBytes)}" : "";
+        }
+        else
+        {
+            var primary = snapshot.PlannedFiles > 0
+                ? $"Files {snapshot.CommittedFiles:N0} / {snapshot.PlannedFiles:N0}"
+                : $"Folders {snapshot.Directories:N0} / {snapshot.PlannedDirectories:N0}";
+            var rate = snapshot.ActiveElapsed.TotalSeconds > 0 ? snapshot.CommittedBytes / snapshot.ActiveElapsed.TotalSeconds : 0;
+            if (snapshot.PlannedBytes > 0)
+                primary += $"\n{Text.Bytes(snapshot.CommittedBytes)} / {Text.Bytes(snapshot.PlannedBytes)}" +
+                    (rate > 0 ? $" · {Text.Rate(rate)}" : "");
+            ProgressCounts = primary;
+            if (snapshot.PlannedDirectories > 0 && snapshot.PlannedFiles > 0)
+                details.Add($"Folders {snapshot.Directories:N0} / {snapshot.PlannedDirectories:N0}");
+            if (snapshot.Failed + snapshot.Skipped > 0)
+                details.Add($"Failed {snapshot.Failed:N0} · Skipped {snapshot.Skipped:N0}");
+            if (snapshot.CurrentSize > 0 && !snapshot.RemovingDisplacedItems)
+                details.Add($"Current file {Text.Bytes(snapshot.CurrentBytes)} / {Text.Bytes(snapshot.CurrentSize)}");
+            if (snapshot.TransferredBytes > 0)
+            {
+                details.Add($"Written {Text.Bytes(snapshot.TransferredBytes)} · Awaiting flush {Text.Bytes(snapshot.CachePendingBytes)}");
+                details.Add($"Write speed {Text.Rate(snapshot.InstantBytesPerSecond)} · Smoothed {Text.Rate(snapshot.SmoothedBytesPerSecond)}");
+            }
+            if (snapshot.RemovedItems > 0)
+                details.Add($"Old items removed {snapshot.RemovedItems:N0}");
+            if (snapshot.FilesPerSecond > 0)
+                details.Add($"{snapshot.FilesPerSecond:N1} files/s · {snapshot.Pending:N0} pending");
+        }
+        if (snapshot.VerifiedBytes > 0)
+            details.Add($"Checked {Text.Bytes(snapshot.VerifiedBytes)}" +
+                (snapshot.VerifyBytesPerSecond > 0 ? $" · {Text.Rate(snapshot.VerifyBytesPerSecond)}" : ""));
+        details.Add($"Active {Text.Time(snapshot.ActiveElapsed)} · Elapsed {Text.Time(snapshot.WallElapsed)}" +
+            (snapshot.Paused.TotalSeconds >= 1 ? $" · Paused {Text.Time(snapshot.Paused)}" : ""));
+        ProgressDetails = string.Join("\n", details);
     }
 
     private async Task Safe(Task work)

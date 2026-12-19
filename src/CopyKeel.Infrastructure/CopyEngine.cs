@@ -426,12 +426,15 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
                 RecordTiming(CopyStage.RecoveryCleanup, cleanup);
                 var committed = record;
                 record = null;
+                // Do not learn the cost of a potentially unbounded folder walk as ordinary file cleanup.
+                run.Progress.Record(OperationPhase.Cleanup, operation.Size, run.Progress.ActiveSeconds - started);
                 if (operation.Keep?.RemoveAfterInstall == true)
                 {
                     try
                     {
                         Checkpoint?.Invoke(CopyCheckpoint.BeforePreservedRemoval, operation.RelativePath);
-                        RemoveDisplacedLinkItem(plan, operation, committed, control);
+                        run.Progress.CleanupActivity(index, removed: false);
+                        RemoveDisplacedLinkItem(plan, operation, committed, control, run.Progress, index);
                     }
                     catch (Exception failure) when (Expected(failure) || failure is OperationCanceledException)
                     {
@@ -441,7 +444,6 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
                             $"The link was installed, but the old item could not be completely removed. Check {committed.RollbackName} in the backup folder. {failure.Message}");
                     }
                 }
-                run.Progress.Record(OperationPhase.Cleanup, operation.Size, run.Progress.ActiveSeconds - started);
             }
             return (RunStatus.Completed, null);
         }
@@ -617,7 +619,7 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
     }
 
     private static void RemoveDisplacedLinkItem(SyncPlan plan, PlannedOperation operation, ActiveMutation record,
-        OperationControl control)
+        OperationControl control, ProgressTracker progress, int index)
     {
         // The installation and both identities are already durable. Cleanup is deliberately
         // performed only during this approved run; recovery never resumes recursive deletion.
@@ -636,10 +638,10 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
             exactCase: WindowsFileSystem.CheckCase(parent, record.RollbackName));
         if (old is null || !displaced.Matches(WindowsNative.InspectLinkAware(old)))
             throw new StaleDataException("The previous backup item changed.");
-        DeleteTree(old, control);
+        DeleteTree(old, control, progress, index);
     }
 
-    private static void DeleteTree(SafeFileHandle root, OperationControl control)
+    private static void DeleteTree(SafeFileHandle root, OperationControl control, ProgressTracker progress, int index)
     {
         // Open every child relative to the held directory, with OPEN_REPARSE_POINT.
         // A link, junction or placeholder is a leaf, even if Windows reports it as a directory.
@@ -655,10 +657,12 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
                 {
                     var entries = WindowsFileSystem.Enumerate(WindowsNative.CanonicalPath(current)).GetEnumerator();
                     stack.Push((current, entries));
+                    progress.CleanupActivity(index, removed: false);
                 }
                 else
                 {
                     WindowsNative.DeleteOwned(current);
+                    progress.CleanupActivity(index, removed: true);
                     if (current != root)
                         current.Dispose();
                 }
@@ -677,6 +681,7 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
                     }
                     frame.Entries.Dispose();
                     WindowsNative.DeleteOwned(frame.Handle);
+                    progress.CleanupActivity(index, removed: true);
                     stack.Pop();
                     if (frame.Handle != root)
                         frame.Handle.Dispose();

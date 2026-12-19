@@ -68,6 +68,22 @@ public sealed class CopyProgressDisplayTests
         Assert.Equal("About 5m 30s–8m 0s remaining", display.Update(Sample(12, 348, 468)).Timing);
     }
 
+    [Fact]
+    public void Missing_estimates_and_unmeasured_cleanup_do_not_reuse_a_stale_deadline()
+    {
+        var display = new CopyProgressDisplay("Copying");
+        for (var i = 0; i < 4; i++)
+            display.Update(Sample(i, 50, 90));
+        Assert.Contains("About", display.Update(Sample(4, 45, 80)).Timing);
+        Assert.DoesNotContain("About", display.Update(Sample(5, 45, 80) with { Eta = default }).Timing);
+        Assert.DoesNotContain("About", display.Update(Sample(6, 45, 80)).Timing);
+        var cleaning = Sample(7, 45, 80) with { RemovingDisplacedItems = true, RemovedItems = 84 };
+        Assert.Contains("84", display.Update(cleaning).Timing);
+        Assert.DoesNotContain("remaining", display.Update(cleaning).Timing);
+        Assert.Contains("Waiting", display.Update(cleaning with { Stalled = true }).Timing);
+        Assert.DoesNotContain("About", display.Update(Sample(15, 100, 190)).Timing);
+    }
+
     private static ProgressSnapshot Sample(int elapsed, int minimum, int maximum) => Initial with
     {
         Phase = OperationPhase.Copying,

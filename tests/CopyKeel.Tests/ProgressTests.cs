@@ -21,6 +21,36 @@ public sealed class ProgressTests
         Assert.True(result.Stalled);
     }
 
+    [Fact]
+    public void Cleanup_activity_keeps_the_run_live_without_assuming_a_directory_size()
+    {
+        var plan = Plan(50, _ => 4_000_000);
+        var clock = new Clock();
+        var tracker = new ProgressTracker(plan, clock);
+        for (var i = 0; i < 10; i++)
+            Work(plan, tracker, clock, i, 5_000_000, 0.01);
+        Assert.NotNull(tracker.Snapshot().Eta.Maximum);
+        tracker.Begin(10, plan.Operations[10]);
+        tracker.Stage(10, OperationPhase.Cleanup);
+        tracker.CleanupActivity(10, false);
+        for (var i = 1; i <= 12; i++)
+        {
+            clock.Advance(2);
+            tracker.CleanupActivity(10, true);
+            var snapshot = tracker.Snapshot();
+            Assert.True(snapshot.RemovingDisplacedItems);
+            Assert.False(snapshot.Stalled);
+            Assert.Null(snapshot.Eta.Maximum);
+            Assert.Equal(i, snapshot.RemovedItems);
+            Assert.Equal(10, snapshot.CommittedFiles);
+        }
+        clock.Advance(5);
+        Assert.True(tracker.Snapshot().Stalled);
+        tracker.Complete(10, OperationOutcome.CommittedWithIssues);
+        Assert.False(tracker.Snapshot().RemovingDisplacedItems);
+        Assert.Equal(11, tracker.Snapshot().CommittedFiles);
+    }
+
     [Theory]
     [InlineData(0, 0)]
     [InlineData(1, 1)]

@@ -31,7 +31,8 @@ public sealed record ProgressSnapshot(
     long VerifiedBytes, long CurrentBytes, long CurrentSize, double InstantBytesPerSecond, double SmoothedBytesPerSecond,
     double AverageBytesPerSecond, double FilesPerSecond, double DirectoriesPerSecond, TimeSpan ActiveElapsed,
     TimeSpan WallElapsed, TimeSpan Paused, TimeSpan SinceActivity, double? EstimatedWorkProgress, EtaRange Eta,
-    bool Stalled, double VerifyBytesPerSecond, long CachePendingBytes, long PlannedFiles = 0, long PlannedDirectories = 0);
+    bool Stalled, double VerifyBytesPerSecond, long CachePendingBytes, long PlannedFiles = 0, long PlannedDirectories = 0,
+    long RemovedItems = 0, bool RemovingDisplacedItems = false);
 
 public sealed class ProgressTracker
 {
@@ -76,6 +77,7 @@ public sealed class ProgressTracker
         public long Written;
         public long Verify;
         public bool Flushed;
+        public bool RemovingItems;
         public double StartedAt;
         public double StageSince;
         public double LastActivity;
@@ -248,6 +250,7 @@ public sealed class ProgressTracker
     private double? pauseStart;
     private double paused;
     private double lastActivity;
+    private long removedItems;
     private double lastEtaAt = -10;
     private double? estimatedProgress;
     private EtaRange eta;
@@ -362,6 +365,22 @@ public sealed class ProgressTracker
             current = index;
             work.LastActivity = ActiveTime();
             SetActivity(OperationPhase.Verifying, work.Operation.RelativePath, work.LastActivity);
+        }
+    }
+
+    // A displaced directory has no known size. Observe the approved walk itself, never pre-enumerate it.
+    public void CleanupActivity(int index, bool removed)
+    {
+        lock (sync)
+        {
+            var work = active[index];
+            current = index;
+            work.RemovingItems = true;
+            if (removed)
+                removedItems++;
+            work.LastActivity = ActiveTime();
+            SetActivity(OperationPhase.Cleanup, work.Operation.RelativePath, work.LastActivity);
+            eta = default;
         }
     }
 
@@ -528,14 +547,16 @@ public sealed class ProgressTracker
             var operationIdle = Math.Max(0, now - lastActivity);
             var idle = operationIdle;
             long awaitingFlush = 0;
+            var removingItems = false;
             foreach (var entry in active.Values)
             {
+                removingItems |= entry.RemovingItems;
                 if (!entry.Flushed)
                     awaitingFlush += entry.Written;
                 if (entry.Phase is OperationPhase.Copying or OperationPhase.Verifying or OperationPhase.Flushing)
                     idle = Math.Max(idle, now - entry.LastActivity);
             }
-            if (exactTotal && !terminalAt.HasValue && phase is not OperationPhase.Cancelling && now - lastEtaAt >= 1)
+            if (!removingItems && exactTotal && !terminalAt.HasValue && phase is not OperationPhase.Cancelling && now - lastEtaAt >= 1)
             {
                 (eta, estimatedProgress) = Estimate(now, idle);
                 lastEtaAt = now;
@@ -556,7 +577,7 @@ public sealed class ProgressTracker
                 TimeSpan.FromSeconds(now), TimeSpan.FromSeconds(wall), TimeSpan.FromSeconds(Math.Max(0, wall - now)),
                 TimeSpan.FromSeconds(idle), finished ? 1 : estimatedProgress, eta,
                 !terminalAt.HasValue && !pauseStart.HasValue && operationIdle >= 4,
-                verifying.Instant, awaitingFlush, plannedFiles, plannedDirectories);
+                verifying.Instant, awaitingFlush, plannedFiles, plannedDirectories, removedItems, removingItems);
         }
     }
 
