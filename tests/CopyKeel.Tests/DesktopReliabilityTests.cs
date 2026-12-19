@@ -10,6 +10,45 @@ namespace CopyKeel.Tests;
 public sealed partial class DesktopTests
 {
     [Fact]
+    public Task Rescanning_a_sibling_never_copies_the_unchecked_replacement() => Scenario(async test =>
+    {
+        var model = test.Model;
+        var left = Directory.CreateDirectory(Path.Combine(test.Source, "outer", "inner")).FullName;
+        var right = Directory.CreateDirectory(Path.Combine(test.Target, "outer", "inner")).FullName;
+        foreach (var name in new[] { "skip", "take" })
+        {
+            File.WriteAllText(Path.Combine(left, name), "new");
+            File.WriteAllText(Path.Combine(right, name), "old");
+            File.SetLastWriteTimeUtc(Path.Combine(right, name), DateTime.UtcNow.AddDays(-1));
+        }
+        model.OriginalPath = test.Source;
+        model.BackupPath = test.Target;
+        model.Flat = true;
+        model.Mode = ComparisonMode.Strict;
+        model.RunCommand("Compare");
+        await WaitFor(() => model.Idle && model.Rows.Count == 4 && model.Commands["Apply"].CanExecute(null));
+        var skip = model.Rows.Single(row => row.Name == "skip");
+        model.Highlight([skip]);
+        model.RunCommand("ClearRows");
+        await WaitFor(() => model.Idle && !skip.Entry.Selected);
+        var revision = skip.Revision;
+        Directory.SetLastWriteTimeUtc(left, DateTime.UtcNow.AddHours(-3));
+        model.Highlight([model.Rows.Single(row => row.Name == "take")]);
+        model.RunCommand("Rescan");
+        await WaitFor(() => model.Idle && model.Rows.Count == 4 && model.Rows.All(row => row.Revision > revision));
+        Assert.False(model.Rows.Single(row => row.Name == "skip").Entry.Selected);
+        var plan = PlanBuilder.Build(SessionField(model)!, Guid.NewGuid(), new(), 4096);
+        var update = Assert.Single(plan.Operations);
+        Assert.Equal(@"outer\inner\take", update.RelativePath);
+        Assert.NotNull(update.Evidence);
+        await DriveDialogs(Application.Current, model, "Apply",
+            ("PlanReview", dialog => Click(ById<Button>(dialog, "ApprovePlan"))));
+        await WaitFor(() => model.Idle && model.ResultTab == 1);
+        Assert.Equal("old", File.ReadAllText(Path.Combine(right, "skip")));
+        Assert.Equal("new", File.ReadAllText(Path.Combine(right, "take")));
+    });
+
+    [Fact]
     public Task Insufficient_space_reaches_the_disabled_plan_in_apply_and_fresh_backup() => Scenario(async test =>
     {
         var disk = new WindowsFileSystem();
