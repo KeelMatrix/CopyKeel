@@ -79,8 +79,9 @@ internal sealed class AmbientPattern
 
     // One reusable point buffer for the entire visual. The caller closes the
     // last segment of a sculpture, whereas the ribbon reaches both endpoints.
-    internal void Trace(in Frame f, int strand, Point[] points)
+    internal void Trace(in Frame f, int strand, Point[] points, bool alternateSamples = false)
     {
+        var stride = alternateSamples ? 2 : 1;
         var u = 2d * strand / (Strands - 1) - 1;
         var v = u * f.Spread;
         var k = f.Variation;
@@ -93,7 +94,7 @@ internal sealed class AmbientPattern
                 var x3 = Wave.At(f.B - 0.60 * v);
                 var y3 = Wave.At(-f.B - 0.37 * v);
                 var y2 = Wave.At(f.C + 0.50 * v);
-                for (var i = 0; i < Samples; i++)
+                for (var i = 0; i < Samples; i += stride)
                 {
                     ref readonly var a = ref angles[i];
                     var x = (0.71 + k) * a.Two.Shift(x2) + (0.20 - k) * a.Three.Shift(x3);
@@ -105,7 +106,7 @@ internal sealed class AmbientPattern
                 var first = Wave.At(f.A + 0.88 * v);
                 var second = Wave.At(f.B - 0.65 * v);
                 var third = Wave.At(f.C + 0.45 * v + Math.PI / 2);
-                for (var i = 0; i <= Samples; i++)
+                for (var i = 0; i <= Samples; i += stride)
                 {
                     ref readonly var a = ref angles[i];
                     var y = (0.19 + k * 0.5) * a.One.Shift(first) +

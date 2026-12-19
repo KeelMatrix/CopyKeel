@@ -63,6 +63,52 @@ public sealed partial class DesktopTests
     });
 
     [Fact]
+    public Task Ambient_frames_advance_between_palette_steps_and_redraw_after_clear() => desktop.Run(_ =>
+    {
+        const int width = 480, height = 280;
+        var surface = Create();
+        var bitmap = new RenderTargetBitmap(width, height, 96, 96, PixelFormats.Pbgra32);
+        foreach (var design in Enum.GetValues<AmbientDesign>())
+        {
+            var pattern = new AmbientPattern(design, 155, 0);
+            Assert.True(surface.Draw(pattern, 9, false));
+            var first = Pixels(surface);
+            Assert.False(surface.Draw(pattern, 9, false));
+            Assert.True(surface.Draw(pattern, 9.05, false));
+            var next = Pixels(surface);
+            Assert.False(first.AsSpan().SequenceEqual(next));
+            var fresh = Create();
+            fresh.Draw(pattern, 9.05, false);
+            Assert.True(next.AsSpan().SequenceEqual(Pixels(fresh)));
+
+            Assert.True(surface.Draw(pattern, 9.05, true));
+            var dark = Pixels(surface);
+            Assert.False(next.AsSpan().SequenceEqual(dark));
+            surface.Clear();
+            Assert.True(surface.Draw(pattern, 9.05, true));
+            Assert.True(dark.AsSpan().SequenceEqual(Pixels(surface)));
+        }
+        return Task.CompletedTask;
+
+        static AmbientSurface Create()
+        {
+            var element = new AmbientSurface { Width = width, Height = height };
+            element.Measure(new Size(width, height));
+            element.Arrange(new Rect(0, 0, width, height));
+            return element;
+        }
+
+        byte[] Pixels(AmbientSurface element)
+        {
+            bitmap.Clear();
+            bitmap.Render(element);
+            var pixels = new byte[width * height * 4];
+            bitmap.CopyPixels(pixels, width * 4, 0);
+            return pixels;
+        }
+    });
+
+    [Fact]
     public Task Ambient_sculptures_render_in_both_themes_at_fixed_times() => desktop.Run(app =>
     {
         var output = Environment.GetEnvironmentVariable("COPYKEEL_TEST_RENDER");
