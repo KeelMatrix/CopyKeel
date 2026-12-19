@@ -7,12 +7,12 @@ public enum VerificationMode { Basic, Size, Sha256 }
 public enum ComparisonStatus : byte
 {
     MatchedDirectory, New, NewDirectory, Modified, Different, ProbablyIdentical,
-    ContentIdentical, Conflict, BackupOnly, Unscanned, Error, Excluded
+    ContentIdentical, MatchingLink, Conflict, BackupOnly, Unscanned, Error, Excluded
 }
 
 public enum ScanState : byte { Complete, Partial, Unscanned, Excluded, Failed }
 public enum ProposedAction : byte { Skip, Copy, Update, Prepare, Review, Keep, Block, Inspect, Report }
-public enum VerificationState : byte { None, Metadata, Sha256Match, Sha256Different, Revalidate }
+public enum VerificationState : byte { None, Metadata, SizeDifferent, LinkMatch, Sha256Match, Sha256Different, Revalidate }
 public enum OperationType : byte { CreateDirectory, CopyFile, UpdateFile }
 public enum AppTheme { System, Light, Dark }
 
@@ -332,9 +332,10 @@ public readonly record struct ComparisonResult(ComparisonStatus Status, Proposed
             return new(ComparisonStatus.Conflict, ProposedAction.Block);
         if (source.IsDirectory)
             return new(ComparisonStatus.MatchedDirectory, ProposedAction.Skip);
-        if (verified == true)
+        if (source.Size == destination.Size && verified == true)
             return new(ComparisonStatus.ContentIdentical, ProposedAction.Skip, VerificationState.Sha256Match);
-        var verification = verified == false ? VerificationState.Sha256Different : VerificationState.Metadata;
+        var verification = source.Size != destination.Size ? VerificationState.SizeDifferent :
+            verified == false ? VerificationState.Sha256Different : VerificationState.Metadata;
         var delta = source.LastWriteTicks - destination.LastWriteTicks;
         if (delta < -toleranceTicks)
             return new(ComparisonStatus.Conflict, ProposedAction.Review, verification);

@@ -110,6 +110,53 @@ public sealed class ComparisonTests
         Assert.Equal(hashes, disk.HashCount);
     }
 
+    [Theory]
+    [InlineData("FAT32")]
+    [InlineData("exFAT")]
+    public void Unsupported_writes_are_blocked_before_selection_but_equal_content_still_matches(string format)
+    {
+        var disk = new TestDisk();
+        var target = Target with { Volume = Target.Volume with { FileSystem = format } };
+        var changed = File with { LastWriteTicks = Now + TimeSpan.TicksPerMinute };
+        disk.Put(Source, "", new("allowed", File), new("archive", File with { Size = 1L << 32 }),
+            new("encrypted", File with { Attributes = FileAttributes.Encrypted }), new("update", changed), new("same", changed));
+        disk.Put(target, "", new("update", File), new("same", File));
+        disk.Content[(target.RootId, "update")] = "other";
+        var session = new ComparisonService(disk).Compare(Source, target, new() { Mode = ComparisonMode.Smart }, Control, new());
+        Assert.Equal(ComparisonStatus.ContentIdentical, Entry(session, "same").Result.Status);
+        Assert.Equal(VerificationState.Sha256Different, Entry(session, "update").Result.Verification);
+        foreach (var name in new[] { "update", "encrypted" })
+        {
+            var item = Entry(session, name);
+            Assert.Equal(ProposedAction.Block, item.Result.Action);
+            Assert.StartsWith(format, item.Detail, StringComparison.Ordinal);
+            Assert.Throws<InvalidOperationException>(() => session.ApproveReview(item.Id));
+        }
+        Assert.Equal(format == "exFAT", Entry(session, "archive").Eligible);
+        session.SelectAll(session.Traverse(), true);
+        var plan = PlanBuilder.Build(session, Guid.NewGuid(), new(), 4096);
+        Assert.Equal(format == "exFAT" ? 2 : 1, plan.Operations.Length);
+        Assert.All(plan.Operations, item => Assert.Equal(OperationType.CopyFile, item.Type));
+    }
+
+    [Fact]
+    public void Verifying_a_size_difference_rechecks_stamps_without_claiming_a_digest()
+    {
+        var disk = new TestDisk();
+        disk.Put(Source, "", new DiskEntry("changed", File));
+        disk.Put(Target, "", new DiskEntry("changed", File with { Size = 9 }));
+        var service = new ComparisonService(disk);
+        var session = service.Compare(Source, Target, new() { Mode = ComparisonMode.Strict }, Control, new());
+        var id = Assert.Single(session.Traverse());
+        Assert.Equal(VerificationState.SizeDifferent, session.Get(id).Result.Verification);
+        service.Verify(session, [id], Control, new());
+        Assert.Equal(VerificationState.SizeDifferent, session.Get(id).Result.Verification);
+        disk.Put(Target, "", new DiskEntry("changed", File with { Size = 8 }));
+        service.Verify(session, [id], Control, new());
+        Assert.Equal(VerificationState.Revalidate, session.Get(id).Result.Verification);
+        Assert.Equal(0, disk.HashCount);
+    }
+
     [Fact]
     public void Depth_and_on_demand_merge_preserve_selection_and_revoke_plan_approval()
     {

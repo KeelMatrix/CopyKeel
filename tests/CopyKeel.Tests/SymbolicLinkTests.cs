@@ -37,7 +37,17 @@ public sealed class SymbolicLinkTests : IDisposable
         Assert.Equal(Link(original, "python"), Link(backup, "python"));
         Assert.Empty(File.ReadAllBytes(Path.Combine(backup.DisplayPath, "empty")));
         Assert.Equal("outside the approved tree", File.ReadAllText(Path.Combine(outside, "outside.txt")));
-        Assert.Equal(3, Compare(original, backup).Summarize()[ComparisonStatus.ContentIdentical]);
+        var checkedLinks = Compare(original, backup);
+        Assert.Equal(2, checkedLinks.Summarize()[ComparisonStatus.MatchingLink]);
+        Assert.Equal(1, checkedLinks.Summarize().Unchanged);
+        Assert.All(checkedLinks.Traverse().Select(checkedLinks.Get).Where(item => item.Original?.Link is not null),
+            item => Assert.Equal(VerificationState.LinkMatch, item.Result.Verification));
+        ReportWriter.Comparison(backup, "links.csv", ReportFormat.Csv, checkedLinks, CancellationToken.None);
+        var export = File.ReadAllText(Path.Combine(backup.DisplayPath, "links.csv"));
+        Assert.Contains("MatchingLink", export, StringComparison.Ordinal);
+        Assert.Contains("LinkMatch", export, StringComparison.Ordinal);
+        Assert.DoesNotContain(export.Split('\n'), row => row.Contains("MatchingLink", StringComparison.Ordinal) &&
+            row.Contains("Sha256", StringComparison.Ordinal));
         Assert.Empty(state.Recovery.Reconcile().Warnings);
     }
 
@@ -164,7 +174,7 @@ public sealed class SymbolicLinkTests : IDisposable
         Assert.DoesNotContain(Directory.EnumerateFileSystemEntries(backup.DisplayPath), path => path == saved);
         Assert.Equal("keep", File.ReadAllText(Path.Combine(outside, "untouched.txt")));
         Assert.Empty(state.Recovery.Review());
-        Assert.Equal(1, Compare(original, backup).Summarize().Unchanged);
+        Assert.Equal(1, Compare(original, backup).Summarize()[ComparisonStatus.MatchingLink]);
     }
 
     [Fact]
@@ -287,7 +297,7 @@ public sealed class SymbolicLinkTests : IDisposable
             Assert.Equal(name, File.ReadAllText(operation.Original.IsDirectoryObject ? Path.Combine(kept, "contents") : kept));
         }
         Assert.Empty(state.Recovery.Review());
-        Assert.Equal(27, Compare(original, backup).Summarize().Unchanged);
+        Assert.Equal(27, Compare(original, backup).Summarize()[ComparisonStatus.MatchingLink]);
     }
 
     [Fact]

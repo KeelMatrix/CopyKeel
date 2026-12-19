@@ -21,10 +21,11 @@ public sealed class ComparisonBannerTests
     [Theory]
     [InlineData(ComparisonStatus.ProbablyIdentical, true, "No backup needed", "size and modification time")]
     [InlineData(ComparisonStatus.ContentIdentical, true, "No backup needed", "SHA-256")]
+    [InlineData(ComparisonStatus.MatchingLink, true, "No backup needed", "same targets")]
     [InlineData(ComparisonStatus.BackupOnly, true, "No backup needed", "Extra items")]
     [InlineData(ComparisonStatus.Excluded, true, "No backup needed", "Excluded items")]
     [InlineData(ComparisonStatus.Modified, true, "Backup needed", "modified")]
-    [InlineData(ComparisonStatus.NewDirectory, true, "Backup needed", "New")]
+    [InlineData(ComparisonStatus.NewDirectory, true, "Backup needed", "new")]
     [InlineData(ComparisonStatus.New, false, "Comparison incomplete", "changes to back up")]
     [InlineData(ComparisonStatus.Unscanned, false, "Comparison incomplete", "unscanned")]
     [InlineData(ComparisonStatus.Different, true, "Review needed", "Different")]
@@ -48,7 +49,8 @@ public sealed class ComparisonBannerTests
 
         Assert.Equal("Backup needed", banner.Title);
         Assert.False(banner.HasReviewItems);
-        Assert.Contains("Apply selected changes", banner.Detail, StringComparison.Ordinal);
+        Assert.Contains("Review and copy", banner.Detail, StringComparison.Ordinal);
+        Assert.Equal(ComparisonTone.Yellow, ComparisonBanner.FromSummary(summary with { SelectedReviews = 0 }).Tone);
     }
 
     [Fact]

@@ -445,7 +445,7 @@ public sealed class ComparisonService(IScanFileSystem fileSystem)
                 if (backup is null && session.Backup.Volume.FileSystem == "NTFS")
                     return (new(ComparisonStatus.New, ProposedAction.Copy), ScanState.Complete, "Copies the link itself.");
                 if (sourceLink == backup?.Link && original.Value.IsDirectoryObject == backup.Value.IsDirectoryObject)
-                    return (new(ComparisonStatus.ContentIdentical, ProposedAction.Skip, VerificationState.Sha256Match),
+                    return (new(ComparisonStatus.MatchingLink, ProposedAction.Skip, VerificationState.LinkMatch),
                         ScanState.Complete, "Both links point to the same target.");
                 if (backup is { } existing && (!existing.Reparse || existing.Link is not null) &&
                     session.Backup.Volume.FileSystem == "NTFS")
@@ -458,9 +458,23 @@ public sealed class ComparisonService(IScanFileSystem fileSystem)
             return (new(ComparisonStatus.Conflict, ProposedAction.Block), ScanState.Complete, "The link or its destination needs review.");
         }
         var result = ComparisonResult.Classify(original, backup, TimeSpan.FromMilliseconds(session.Options.ToleranceMilliseconds).Ticks);
+        // A timestamp difference alone can disappear after Smart or Strict comparison.
+        if (session.Options.Mode == ComparisonMode.Fast || original?.Size != backup?.Size)
+        {
+            if (Restriction(session, original, backup, result) is { } reason)
+                return (Blocked(result), ScanState.Complete, reason);
+        }
         return (result, unscanned, result.Action == ProposedAction.Block ?
             "A file and a directory occupy the same relative path." : null);
     }
+
+    private static string? Restriction(ComparisonSession session, FileStamp? original, FileStamp? backup, ComparisonResult result) =>
+        original is { IsDirectory: false } source && result.Action is ProposedAction.Copy or ProposedAction.Update or ProposedAction.Review
+            ? PlanBuilder.FileRestriction(session.Backup.Volume.FileSystem, source, backup)
+            : null;
+
+    private static ComparisonResult Blocked(ComparisonResult result) =>
+        new(ComparisonStatus.Conflict, ProposedAction.Block, result.Verification);
 
     private void VerifyFile(ComparisonSession session, ComparisonEntry item, string path, long tolerance,
         OperationControl control, ProgressTracker progress)
@@ -476,7 +490,7 @@ public sealed class ComparisonService(IScanFileSystem fileSystem)
         {
             control.Checkpoint();
             progress.Observe(OperationPhase.Hashing, path);
-            var equal = false;
+            bool? equal = null;
             var parents = session.DirectoryIdentities(entry.Parent);
             if (entry.Original!.Value.Size == entry.Backup!.Value.Size)
             {
@@ -487,7 +501,9 @@ public sealed class ComparisonService(IScanFileSystem fileSystem)
             if (fileSystem.ReadStamp(session.Original, path, parents.Original) != entry.Original ||
                 fileSystem.ReadStamp(session.Backup, path, parents.Backup) != entry.Backup)
                 throw new StaleDataException("A file changed during verification. Compare the directory again.");
-            return (ComparisonResult.Classify(entry.Original, entry.Backup, tolerance, equal), null);
+            var result = ComparisonResult.Classify(entry.Original, entry.Backup, tolerance, equal);
+            return Restriction(session, entry.Original, entry.Backup, result) is { } reason
+                ? (Blocked(result), reason) : (result, null);
         }
         catch (Exception failure) when (IsFileError(failure))
         {
