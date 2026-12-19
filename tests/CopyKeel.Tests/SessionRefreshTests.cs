@@ -44,6 +44,65 @@ public sealed class SessionRefreshTests
         Assert.Equal(0, session.Summarize()[ComparisonStatus.ContentIdentical]);
     }
 
+    [Theory]
+    [InlineData(RefreshKind.Rescan, false)]
+    [InlineData(RefreshKind.Recursive, false)]
+    [InlineData(RefreshKind.Rescan, true)]
+    public void Timestamp_change_does_not_reselect_a_nested_replacement(RefreshKind kind, bool outside)
+    {
+        var disk = new TestDisk();
+        var recent = FileStamp with { LastWriteTicks = TimeSpan.TicksPerMinute };
+        foreach (var side in new[] { Original, Backup })
+        {
+            disk.Put(side, "", 1, new DiskEntry("outer", DirectoryStamp));
+            disk.Put(side, "outer", 2, new("inner", DirectoryStamp), new("peer", FileStamp));
+            var stamp = side == Original ? recent : FileStamp;
+            disk.Put(side, @"outer\inner", 3, new("skip", stamp), new("take", stamp));
+        }
+        var service = new ComparisonService(disk);
+        var session = service.Compare(Original, Backup, new(), Control(), new());
+        var outer = Find(session, 0, "outer");
+        var inner = Find(session, outer, "inner");
+        var skip = session.Handle(Find(session, inner, "skip"));
+        session.Select([skip.Id], false);
+        disk.Put(Original, "outer", 2, new("inner", DirectoryStamp with { LastWriteTicks = 55 }), new("peer", FileStamp));
+        disk.Put(Original, @"outer\inner", 3, new("skip", recent), new("take", recent), new("more", recent));
+        var target = kind == RefreshKind.Recursive ? outer : outside ? Find(session, outer, "peer") : Find(session, inner, "take");
+        service.Refresh(session, [session.Handle(target)], kind, Control(), new());
+        Assert.True(session.Contains(skip));
+        Assert.False(session.Get(skip.Id).Selected);
+        var plan = PlanBuilder.Build(session, Guid.NewGuid(), new(), 4096);
+        Assert.Equal(outside ? [@"outer\inner\take"] : new[] { @"outer\inner\more", @"outer\inner\take" },
+            plan.Operations.Select(op => op.RelativePath));
+        Assert.Equal(OperationType.UpdateFile, plan.Operations.Last().Type);
+
+        disk.Put(Original, @"outer\inner", 3, new("skip", recent with { Size = 21 }), new("take", recent));
+        service.Rescan(session, Find(session, inner, "take"), Control(), new());
+        Assert.True(session.Get(Find(session, inner, "skip")).Selected);
+        Assert.Equal(2, PlanBuilder.Build(session, Guid.NewGuid(), new(), 4096).Operations.Length);
+    }
+
+    [Fact]
+    public void Sibling_rescan_drops_children_if_the_changed_folder_was_replaced()
+    {
+        var disk = new TestDisk();
+        disk.Put(Original, "", 1, new("folder", DirectoryStamp), new("peer", FileStamp));
+        disk.Put(Original, "folder", 2, new DiskEntry("nested", FileStamp));
+        disk.Put(Backup, "", 3);
+        var service = new ComparisonService(disk);
+        var session = service.Compare(Original, Backup, new(), Control(), new());
+        var folder = session.Handle(Find(session, 0, "folder"));
+        var nested = session.Handle(Find(session, folder.Id, "nested"));
+        disk.Put(Original, "", 1, new("folder", DirectoryStamp with { LastWriteTicks = 30 }), new("peer", FileStamp));
+        disk.Put(Original, "folder", 4, new DiskEntry("nested", FileStamp));
+        service.Rescan(session, Find(session, 0, "peer"), Control(), new());
+        Assert.False(session.Contains(folder));
+        Assert.False(session.Contains(nested));
+        var plan = PlanBuilder.Build(session, Guid.NewGuid(), new(), 4096);
+        Assert.True(plan.Summary.Partial);
+        Assert.Equal(new[] { "folder", "peer" }, plan.Operations.Select(op => op.RelativePath));
+    }
+
     [Fact]
     public void One_file_rescan_per_parent_preserves_unrelated_discovered_subtrees_and_skips_stale_handles()
     {

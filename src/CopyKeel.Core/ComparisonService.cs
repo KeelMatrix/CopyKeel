@@ -445,8 +445,35 @@ public sealed class ComparisonService(IScanFileSystem fileSystem)
                 }
             }
             var directory = source?.IsDirectory == true || destination?.IsDirectory == true;
-            var id = session.Upsert(existing.Remove(name, out var prior) ? prior : -1, folder.Id, name,
-                source, destination, result, scan, detail, retainDirectory: !invalidateBoundary);
+            var prior = existing.GetValueOrDefault(name, -1);
+            var replaced = false;
+            // A file rescan only lists its parent. Recheck changed sibling folders
+            // whose children we would retain without opening them in ScanFolder.
+            if (prior >= 0 && folder.Levels == 1 && !invalidateBoundary && directory &&
+                scan == ScanState.Unscanned && result.Action != ProposedAction.Block)
+            {
+                var old = session.Get(prior);
+                var identities = session.DirectoryIdentities(prior);
+                try
+                {
+                    replaced = Changed(session.Original, source, old.Original, identities.Original) ||
+                        Changed(session.Backup, destination, old.Backup, identities.Backup);
+                }
+                catch (Exception failure) when (IsFileError(failure))
+                {
+                    result = new(ComparisonStatus.Error, ProposedAction.Report);
+                    scan = ScanState.Failed;
+                    detail = failure.Message;
+                }
+
+                bool Changed(Endpoint side, FileStamp? current, FileStamp? before, DirectoryIdentity? identity) =>
+                    current != before && identity.HasValue &&
+                    fileSystem.Probe(side, RelativePath.Join(folder.Path, name), control)?.Identity != identity;
+            }
+            if (prior >= 0)
+                existing.Remove(name);
+            var id = session.Upsert(prior, folder.Id, name, source, destination, result, scan, detail,
+                retainDirectory: !invalidateBoundary, replaceIdentity: replaced);
             if (kept.HasValue)
                 session.SetDirectoryIdentities(id, null, kept);
             children.Add(id);

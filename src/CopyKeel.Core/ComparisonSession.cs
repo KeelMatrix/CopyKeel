@@ -390,8 +390,15 @@ public sealed class ComparisonSession
             (original?.IsDirectory == true || backup?.IsDirectory == true) ==
             ((previous.Original.IsDirectory && (previous.Flags & HasOriginal) != 0) ||
              (previous.Backup.IsDirectory && (previous.Flags & HasBackup) != 0));
+        // Listing a folder after adding a sibling can change only its timestamp.
+        // Keep choices while its open identities are retained. RefreshNode/ScanFolder
+        // invalidate the subtree if either directory has been replaced.
+        var knownDirectory = id >= 0 && scan == ScanState.Unscanned &&
+            directories.TryGetValue(id, out var identities) &&
+            (original is null || original.Value.IsDirectory && identities.Original.HasValue) &&
+            (backup is null || backup.Value.IsDirectory && identities.Backup.HasValue);
         var unchanged = !replaceIdentity && typeMatches && name == previous.Name && flags == (previous.Flags & (HasOriginal | HasBackup)) &&
-            original.GetValueOrDefault() == previous.Original && backup.GetValueOrDefault() == previous.Backup &&
+            (knownDirectory || original.GetValueOrDefault() == previous.Original && backup.GetValueOrDefault() == previous.Backup) &&
             result.Action == previous.Result.Action && result.Verification != VerificationState.Revalidate;
         if (unchanged)
             flags |= (byte)(previous.Flags & (Selected | Approved | HasSelection));
