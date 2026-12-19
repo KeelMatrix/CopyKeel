@@ -114,13 +114,16 @@ internal sealed class AmbientPattern
                 }
                 break;
             case AmbientDesign.Bloom:
-                var petals = Wave.At(f.A + 1.40 * v + Math.PI / 2);
+                // Deepen the folds gradually so the petals fan out and weave
+                // through the interior instead of leaving a large empty ring.
+                var depth = 0.283 + 0.028 * Math.Sin(f.C);
+                var petals = Wave.At(f.A + 2.08 * v + Math.PI / 2);
                 var folds = Wave.At(f.B - 0.80 * v);
                 for (var i = 0; i < Samples; i++)
                 {
                     ref readonly var a = ref angles[i];
-                    var r = 0.67 + (0.20 + k * 0.5) * a.Five.Shift(petals) +
-                        (0.084 - k * 0.5) * a.Three.Shift(folds) + 0.050 * u;
+                    var r = 0.86 - depth + (depth + k * 0.34) * a.Five.Shift(petals) +
+                        (0.080 - k * 0.34) * a.Three.Shift(folds) + 0.055 * u;
                     var radius = 0.47 * f.Width * r;
                     points[i] = new(cx + radius * a.One.Cos, cy + radius * a.One.Sin);
                 }
