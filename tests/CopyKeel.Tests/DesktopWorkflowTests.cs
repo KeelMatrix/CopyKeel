@@ -22,6 +22,7 @@ public sealed partial class DesktopTests
         model.RunCommand("Compare");
         await WaitFor(() => model.Idle && model.BackupError.Length != 0);
         Assert.False(model.HasComparison);
+        Assert.Empty(model.VolumeText);
         Assert.False(model.Commands["Report"].CanExecute(null));
         model.OriginalPath = Path.Combine(test.Root, "missing source");
         model.BackupPath = test.Target;
@@ -158,6 +159,7 @@ public sealed partial class DesktopTests
         model.RunCommand("DryRun");
         await WaitFor(() => model.Idle && model.HasReport);
         Assert.False(model.CanRetry);
+        Assert.False(model.Commands["Apply"].CanExecute(null));
         var report = Path.Combine(work, "validation.csv");
         await model.ExportActiveTab(report);
         Assert.Contains("Dry run", File.ReadAllText(report));
@@ -272,6 +274,11 @@ public sealed partial class DesktopTests
         Assert.True(model.Rows.Single(row => row.Name == offPage.Name).Picked);
         Assert.False(model.Rows.Single(row => row.Name == "new-001.txt").Picked);
         Assert.False(File.Exists(Path.Combine(target, "new-001.txt")));
+        model.Search = "item.txt";
+        await WaitFor(() => model.Rows.Count == 1 && model.Rows[0].Name == "item.txt");
+        Assert.False(model.Commands["SelectFiltered"].CanExecute(null));
+        model.RunCommand("ClearFilters");
+        await WaitFor(() => model.Rows.Count == 100);
     }
 
     private static async Task DriveDialogs(Application app, MainViewModel model, string command,

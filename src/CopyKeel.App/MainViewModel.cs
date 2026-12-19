@@ -49,6 +49,7 @@ internal sealed partial class MainViewModel : Observable
     private bool backupTouched;
     private string? displayedProfileBackup;
     private long hiddenSelection;
+    private bool hasMatchingChanges;
     private long resultRevision = -1;
     private long summaryRevision = -1;
     private bool displayedFlat;
@@ -69,6 +70,7 @@ internal sealed partial class MainViewModel : Observable
     private int validationVersion;
     private string progressCounts = "";
     private long validationTotal;
+    private string? operationHeading;
     private string summary = "";
     private ComparisonBanner? banner;
     private bool comparisonInterrupted;
@@ -152,12 +154,16 @@ internal sealed partial class MainViewModel : Observable
         Add("ClearRows", _ => SelectHighlighted(false), CanPickHighlighted);
         Add("ToggleRows", _ => SelectHighlighted(null), CanPickHighlighted);
         Add("Immediate", _ => OnDemand(RefreshKind.Immediate), HasFolder);
-        Add("Extend", _ => OnDemand(RefreshKind.Extend), HasFolder);
+        Add("Extend", _ => OnDemand(RefreshKind.Extend), () => HasHighlighted() &&
+            highlighted.Any(item => session!.Get(item.Id) is { IsDirectory: true, Result.Action: not ProposedAction.Block,
+                Scan: ScanState.Unscanned or ScanState.Partial or ScanState.Failed }));
         Add("Recursive", _ => OnDemand(RefreshKind.Recursive), HasFolder);
         Add("Rescan", _ => OnDemand(RefreshKind.Rescan), HasHighlighted);
         Add("Verify", _ => OnDemand(RefreshKind.Verify), CanVerifyHighlighted);
         Add("VerifyProfile", _ => Compare(integrity: true));
-        Add("Prepare", _ => OnDemand(RefreshKind.Prepare), () => !sessionApplied && HasFolder());
+        Add("Prepare", _ => OnDemand(RefreshKind.Prepare), () => !sessionApplied && HasHighlighted() &&
+            highlighted.Any(item => session!.Get(item.Id) is { Original.IsDirectory: true, IsDirectory: true,
+                Result.Action: not ProposedAction.Block, Scan: not ScanState.Excluded }));
         Add("Exclude", _ => ExcludeRows(), () => !sessionApplied && HasHighlighted() && highlighted.All(item => item.Id != 0));
         Add("ShowIssues", _ => ShowIssues(), () => HasSession() && Banner?.HasReviewItems == true);
         Add("ReviewIssue", _ => ReviewIssue(), () => CanEditResults() && HasHighlightedIssue);
@@ -398,7 +404,7 @@ internal sealed partial class MainViewModel : Observable
     public bool IsApplied => sessionApplied;
     private bool ResultsReady() => HasSession() && !projectionDirty && resultRevision == session!.Revision;
     private bool CanEditResults() => ResultsReady() && !sessionApplied;
-    private bool CanSelectMatching() => CanEditResults() && resultIds.Length > 0;
+    private bool CanSelectMatching() => CanEditResults() && hasMatchingChanges;
     private bool CanApply() => ResultTab == 0 && CanEditResults() && session!.Get(0).SelectedCount > 0;
     private bool HasHighlighted() => ResultsReady() && highlighted.Length > 0 && highlighted.All(session!.Contains);
     private bool CanPickHighlighted() => !sessionApplied && HasHighlighted() &&
@@ -406,7 +412,8 @@ internal sealed partial class MainViewModel : Observable
     private bool HasFolder() => HasHighlighted() && highlighted.Any(item =>
         session!.Get(item.Id) is { IsDirectory: true, Result.Action: not ProposedAction.Block, Scan: not ScanState.Excluded });
     private bool CanVerifyHighlighted() => HasFolder() || HasHighlighted() && highlighted.Any(item =>
-        session!.Get(item.Id) is { Original.Reparse: false, Backup.Reparse: false, IsDirectory: false });
+        session!.Get(item.Id) is { Original.Reparse: false, Backup.Reparse: false, IsDirectory: false,
+            Scan: not ScanState.Excluded, Result.Action: not (ProposedAction.Block or ProposedAction.Report) });
 
 
     public void Highlight(IEnumerable<ResultRow> items)
@@ -539,8 +546,13 @@ internal sealed partial class MainViewModel : Observable
                 targetError = LocationError(failure, "backup");
             }
         });
-        if (request != validationVersion || saved != ActiveProfile || Busy)
+        if (request != validationVersion)
             return;
+        if (saved != ActiveProfile || Busy)
+        {
+            volumeTimer.Start();
+            return;
+        }
         OriginalError = sourceError;
         BackupError = targetError;
         if (backup is not null && details is not null)
@@ -555,7 +567,9 @@ internal sealed partial class MainViewModel : Observable
         failure is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or Win32Exception;
 
     private static string LocationError(Exception error, string side) =>
-        $"Check the {side} folder. {ComparisonIssue.Explain(error.Message)}";
+        error.Message.Contains("may not overlap", StringComparison.Ordinal)
+            ? "Choose two separate folders. Neither can be inside the other."
+            : $"Check the {side} folder. {ComparisonIssue.Explain(error.Message)}";
 
     private void ShowVolume(VolumeDetails details)
     {
@@ -666,8 +680,12 @@ internal sealed partial class MainViewModel : Observable
             if (checkingSide == "original")
                 OriginalError = LocationError(failure, checkingSide);
             if (checkingSide == "backup")
+            {
                 BackupError = LocationError(failure, checkingSide);
-            Banner = ComparisonBanner.Failed(ComparisonIssue.Explain(failure.Message));
+                VolumeText = VolumeDetailsText = "";
+            }
+            Banner = ComparisonBanner.Failed(checkingSide.Length == 0
+                ? ComparisonIssue.Explain(failure.Message) : LocationError(failure, checkingSide));
             throw;
         }
         comparisonInterrupted = interrupted;
@@ -686,7 +704,9 @@ internal sealed partial class MainViewModel : Observable
             if (volume is not null)
                 ShowVolume(volume);
             await RefreshRows(resetPage: true, counts: true);
-            if (!interrupted && profile is not null)
+            if (session != scanned)
+                return;
+            if (!interrupted && profile is not null && profile == ActiveProfile)
                 UpdateProfile(profile with { LastCompared = DateTimeOffset.UtcNow });
         }
         else if (interrupted)
@@ -729,6 +749,7 @@ internal sealed partial class MainViewModel : Observable
                     var details = disk.Details(backup);
                     var plan = PlanBuilder.Build(fresh, adhoc, copyOptions, details.AllocationUnit, operation.Token, details.AvailableBytes);
                     engine.CheckBeforeApproval(plan);
+                    operation.Checkpoint();
                     return (fresh, plan, Path.GetFileName(item));
                 });
             }
@@ -833,7 +854,8 @@ internal sealed partial class MainViewModel : Observable
                 parts.Add($"{count:N0} {(count == 1 ? singular ?? label : label)}");
         }
 
-        Count("new files", totals[ComparisonStatus.New], "new file");
+        Count("new files", totals[ComparisonStatus.New] - totals.NewLinks, "new file");
+        Count("new links", totals.NewLinks, "new link");
         Count("new folders", totals[ComparisonStatus.NewDirectory], "new folder");
         Count("modified", totals[ComparisonStatus.Modified]);
         Count("different", totals[ComparisonStatus.Different]);
@@ -855,7 +877,7 @@ internal sealed partial class MainViewModel : Observable
             return;
         filterTimer.Stop();
         var query = new ResultQuery(Search.Trim(), Filter.Status, Flat, sort, descending, Filter.NeedsAttentionOnly);
-        var filtered = query.Status.HasValue || query.Search.Length != 0 || query.NeedsAttentionOnly;
+        var filtered = HasFilters;
         var folders = expanded.ToArray();
         var previousSummary = summaryRevision;
         projectionCancel?.Cancel();
@@ -872,19 +894,21 @@ internal sealed partial class MainViewModel : Observable
                     var revision = current.Revision;
                     var ids = query.Build(current, folders.Where(current.Contains).Select(folder => folder.Id).ToHashSet(), request.Token);
                     var totals = counts || previousSummary != revision ? current.Summarize(request.Token) : null;
-                    var hidden = filtered ? CountHidden(current, ids, request.Token) : 0;
-                    return (Revision: revision, Ids: ids, Totals: totals, Hidden: hidden);
+                    var selection = filtered ? FilterSelection(current, ids, request.Token)
+                        : (Hidden: 0L, Eligible: current.Get(0).CandidateCount > 0);
+                    return (Revision: revision, Ids: ids, Totals: totals, Selection: selection);
                 }
             });
             if (!ReferenceEquals(request, projectionCancel) || request.IsCancellationRequested ||
                 current != session || Busy || result.Revision != current.Revision)
                 return;
             expanded.RemoveWhere(handle => !current.Contains(handle));
-            hiddenSelection = result.Hidden;
+            hiddenSelection = result.Selection.Hidden;
+            hasMatchingChanges = result.Selection.Eligible;
             resultIds = result.Ids;
             resultRevision = result.Revision;
             projectionDirty = false;
-            displayedFlat = query.Flat || filtered;
+            displayedFlat = query.IsFlat;
             if (resetPage)
                 page = 0;
             page = Math.Clamp(page, 0, Math.Max(0, PageCount - 1));
@@ -941,16 +965,21 @@ internal sealed partial class MainViewModel : Observable
         Notify(nameof(PageLabel));
     }
 
-    private static long CountHidden(ComparisonSession current, int[] matches, CancellationToken token)
+    private static (long Hidden, bool Eligible) FilterSelection(ComparisonSession current, int[] matches, CancellationToken token)
     {
-        long hidden = current.Get(0).SelectedCount;
+        long hidden = current.SelectedCount;
+        var eligible = false;
         foreach (var id in matches)
         {
             token.ThrowIfCancellationRequested();
-            if (current.Get(id) is { Eligible: true, Selected: true })
+            var entry = current.Get(id);
+            if (!entry.Eligible)
+                continue;
+            eligible = true;
+            if (entry.Selected)
                 hidden--;
         }
-        return hidden;
+        return (hidden, eligible);
     }
 
     private void UpdateSelection(ComparisonSession current)
@@ -958,7 +987,7 @@ internal sealed partial class MainViewModel : Observable
         var (files, folders, bytes) = current.Selection;
         Selection = files + folders == 0 ? "No changes selected" :
             $"All pages · {files:N0} {(files == 1 ? "file" : "files")} · {folders:N0} {(folders == 1 ? "folder" : "folders")} · {Text.Bytes(bytes)} incoming" +
-            (hiddenSelection > 0 ? $"\n{hiddenSelection:N0} checked items hidden by filters" : "");
+            (hiddenSelection > 0 ? $"\n{hiddenSelection:N0} checked {(hiddenSelection == 1 ? "item" : "items")} hidden by filters" : "");
         Notify(nameof(CanRetry));
         Notify(nameof(CanExport));
         NotifyLayout();
@@ -976,7 +1005,7 @@ internal sealed partial class MainViewModel : Observable
             current.Select(handles.Where(current.Contains).Select(handle => handle.Id), value, subtree);
             // File-only edits cannot change selected entries outside this projection.
             if (filtered && subtree && handles.Any(handle => current.Get(handle.Id).IsDirectory))
-                hiddenSelection = CountHidden(current, resultIds, CancellationToken.None);
+                hiddenSelection = FilterSelection(current, resultIds, CancellationToken.None).Hidden;
         });
         await RefreshSelection(current, previous);
     }
@@ -1020,12 +1049,38 @@ internal sealed partial class MainViewModel : Observable
     {
         var current = session!;
         var previous = current.Revision;
-        var reuse = displayedFlat;
-        await Mutate(() =>
+        // Flat projections contain every match. Collapsed trees also have undisplayed descendants.
+        if (displayedFlat && resultIds.Length <= settings.PageSize)
         {
-            // Filtered projections already contain every match. A collapsed tree needs all discovered entries.
-            current.SelectAll(reuse ? resultIds : current.Traverse(), value);
-        });
+            await Mutate(() => current.Select(resultIds, value));
+        }
+        else
+        {
+            var matches = displayedFlat ? resultIds : current.Traverse();
+            try
+            {
+                await Track((operation, _) =>
+                {
+                    current.SelectAll(CheckedIds(), value);
+                    return true;
+
+                    IEnumerable<int> CheckedIds()
+                    {
+                        var count = 0;
+                        foreach (var id in matches)
+                        {
+                            if ((count++ & 511) == 0)
+                                operation.Checkpoint();
+                            yield return id;
+                        }
+                    }
+                }, heading: "Updating checked items");
+            }
+            catch (OperationCanceledException)
+            {
+                Status = "Stopped updating checks. Review the changes already checked before copying.";
+            }
+        }
         await RefreshSelection(current, previous);
     }
 
@@ -1108,12 +1163,13 @@ internal sealed partial class MainViewModel : Observable
         Filter = Filters.Single(choice => choice.NeedsAttentionOnly);
         filterTimer.Stop();
         await RefreshRows(resetPage: true);
-        Status = "Select a row, then choose Review selected item for the cause and next step.";
+        Status = "Choose Review on a row to see the cause and next step.";
     }
 
     private async Task ReviewIssue(ResultRow? row = null)
     {
-        if (row is not null && (!visible.Contains(row) || !Matches(session!, row)))
+        if ((row is null && !HasHighlightedIssue) ||
+            (row is not null && (!visible.Contains(row) || !Matches(session!, row))))
             return;
         var current = session!;
         var handle = row?.Handle ?? highlighted[0];
@@ -1147,6 +1203,8 @@ internal sealed partial class MainViewModel : Observable
             NotifyConfiguration();
         }
         await RefreshRows(counts: true);
+        if (session != current)
+            return;
         Status = action == IssueAction.Exclude ? "Path excluded. You can back up the remaining selected items." :
             "Original selected. Choose Review and copy to check the plan.";
     }
@@ -1202,6 +1260,7 @@ internal sealed partial class MainViewModel : Observable
                     operation.Token, details.AvailableBytes);
             if (!dry)
                 engine.CheckBeforeApproval(prepared);
+            operation.Checkpoint();
             return prepared;
         });
         if (plan.Operations.IsDefaultOrEmpty)
@@ -1223,17 +1282,17 @@ internal sealed partial class MainViewModel : Observable
         Notify(nameof(IsApplied));
         Banner = ResultsOutOfDate();
         var report = await RunPlan(plan, approval);
-        if (report.Successful && !retry && !plan.Summary.Partial && profile is not null && await Task.Run(() =>
+        if (!retry && !plan.Summary.Partial && profile is not null && await Task.Run(() =>
         {
             lock (modelGate)
-                return plan.Matches(current) && current.Traverse().Select(current.Get).All(entry => entry.Result.Action switch
+                return report.Successful && plan.Matches(current) && current.Traverse().Select(current.Get).All(entry => entry.Result.Action switch
                 {
                     ProposedAction.Copy or ProposedAction.Update or ProposedAction.Review => entry.Selected,
                     ProposedAction.Prepare => entry.SelectedCount > 0,
                     ProposedAction.Block or ProposedAction.Inspect or ProposedAction.Report => false,
                     _ => true
                 });
-        }))
+        }) && current == session && profile == ActiveProfile)
             UpdateProfile(profile with { LastSynchronized = DateTimeOffset.UtcNow });
     }
 
@@ -1275,7 +1334,7 @@ internal sealed partial class MainViewModel : Observable
                 disk.Resolve(bound) : disk.Identify(paths.BackupPath.Trim());
             WindowsFileSystem.ValidateRoots(original, backup);
             return (original, backup, disk.Details(backup));
-        });
+        }, heading: "Checking folders");
         if (existing?.Destination is { } prior && target.backup.Binding != prior && !dialogs.Confirm("Rebind backup volume",
             $"Profile {name}\n\nReplacement location  {target.backup.DisplayPath}\n{VolumeLabel(target.Item3)}\n\nFuture comparisons will use this volume and folder.",
             "Rebind profile"))
@@ -1338,7 +1397,7 @@ internal sealed partial class MainViewModel : Observable
     {
         if (dialogs.OpenProfile() is not { } file)
             return;
-        var imported = await Track((operation, tracker) => LocalState.Import(file));
+        var imported = await Track((operation, tracker) => LocalState.Import(file), heading: "Importing profile");
         UpdateProfile(imported);
         ActiveProfile = imported;
         Status = $"Imported profile {imported.Name}.";
@@ -1350,7 +1409,7 @@ internal sealed partial class MainViewModel : Observable
         if (dialogs.Save("Export profile", "CopyKeel-profile.json", "JSON (*.json)|*.json") is not { } file)
             return;
         var target = await ExportTarget(file, profile.OriginalPath);
-        await Track((operation, tracker) => { ReportWriter.Profile(target.Folder, target.Name, profile); return true; });
+        await Track((operation, tracker) => { ReportWriter.Profile(target.Folder, target.Name, profile); return true; }, heading: "Exporting profile");
         Status = $"Profile exported to {file}.";
     }
 
@@ -1381,7 +1440,7 @@ internal sealed partial class MainViewModel : Observable
             else
                 ReportWriter.Comparison(target.Folder, target.Name, format, current!, operation.Token);
             return true;
-        });
+        }, heading: report is null ? "Exporting comparison" : "Exporting session report");
         Status = $"{(report is null ? "Comparison" : "Session report")} exported to {file}.";
     }
 
@@ -1394,7 +1453,7 @@ internal sealed partial class MainViewModel : Observable
             var destination = disk.Identify(Path.GetDirectoryName(path)!);
             RequireOutsideOriginals(destination, "", sources);
             return (destination, Path.GetFileName(path));
-        });
+        }, heading: "Checking export location");
     }
 
     private (Endpoint[] Known, string[] Entered) ProtectedOriginals(string? profileOriginal = null)
@@ -1448,8 +1507,8 @@ internal sealed partial class MainViewModel : Observable
             var target = disk.Resolve(profile.Destination!);
             WindowsFileSystem.ValidateRoots(disk.Identify(profile.OriginalPath), target);
             return target;
-        });
-        var inventory = await Track((operation, tracker) => versions.List(backup, profile.Id, operation.Token));
+        }, heading: "Checking saved profile");
+        var inventory = await Track((operation, tracker) => versions.List(backup, profile.Id, operation.Token), heading: "Finding saved versions");
         while (dialogs.Versions(inventory) is { } choice)
         {
             if (choice.Action == "Remove")
@@ -1462,7 +1521,7 @@ internal sealed partial class MainViewModel : Observable
                         using var exclusive = store.Recovery.LockForUserAction(backup);
                         versions.Remove(backup, choice.Item);
                         return true;
-                    });
+                    }, heading: "Deleting the selected version");
                 }
             }
             else
@@ -1483,7 +1542,7 @@ internal sealed partial class MainViewModel : Observable
                     var transfer = versions.PrepareTransfer(backup, choice.Item, target, relative, restore, copy);
                     engine.CheckBeforeApproval(transfer);
                     return transfer;
-                });
+                }, heading: "Checking version and destination");
                 if (await dialogs.ConfirmPlan(plan, version: choice.Item, restore: restore) is { } approved)
                 {
                     var approval = approved.ApproveArchiveTransfer();
@@ -1492,7 +1551,7 @@ internal sealed partial class MainViewModel : Observable
                     await RunPlan(approved, approval);
                 }
             }
-            inventory = await Track((operation, tracker) => versions.List(backup, profile.Id, operation.Token));
+            inventory = await Track((operation, tracker) => versions.List(backup, profile.Id, operation.Token), heading: "Finding saved versions");
         }
     }
 
@@ -1503,7 +1562,8 @@ internal sealed partial class MainViewModel : Observable
         if (hash is null)
             return;
         var result = await Track((operation, tracker) =>
-            new FileAdvisories(disk).Analyze(current, duplicates, hash.Value, operation, tracker));
+            new FileAdvisories(disk).Analyze(current, duplicates, hash.Value, operation, tracker),
+            heading: duplicates ? "Finding duplicate files" : "Checking for renamed files");
         dialogs.ShowAdvisories(result, duplicates, current.Get(0).Scan == ScanState.Complete);
     }
 
@@ -1515,7 +1575,7 @@ internal sealed partial class MainViewModel : Observable
             foreach (var warning in startupRecovery.Warnings)
                 store.Log(warning);
             return startupRecovery;
-        });
+        }, heading: "Checking interrupted changes");
         if (result.Warnings.Count > 0)
             Status = $"{result.Warnings.Count:N0} recovery entries need attention. Open Tools → Review interrupted changes.";
         else if (result.Resolved > 0)
@@ -1528,7 +1588,7 @@ internal sealed partial class MainViewModel : Observable
         Guid? selectedId = null;
         while (true)
         {
-            var items = await Track((operation, _) => store.Recovery.Review(operation.Token));
+            var items = await Track((operation, _) => store.Recovery.Review(operation.Token), heading: "Checking interrupted changes");
             if (items.Count == 0)
             {
                 Status = feedback ?? "There are no interrupted changes awaiting review.";
@@ -1558,7 +1618,7 @@ internal sealed partial class MainViewModel : Observable
                         {
                             tracker.Observe(OperationPhase.Finalizing, item.DestinationPath);
                             return store.Recovery.Resolve(item, action, operation.Token);
-                        });
+                        }, heading: "Resolving interrupted changes");
                         feedback = outcome.Message;
                     }
                     finally
@@ -1577,7 +1637,7 @@ internal sealed partial class MainViewModel : Observable
                         start.ArgumentList.Add(path);
                         using var launched = Process.Start(start);
                         return true;
-                    });
+                    }, heading: "Opening the backup folder");
                     feedback = "Refresh after inspecting the folder in Explorer.";
                 }
             }
@@ -1633,19 +1693,20 @@ internal sealed partial class MainViewModel : Observable
         return Task.CompletedTask;
     }
 
-    private Task Explorer(bool backup)
-    {
-        Status = OpenExplorer(backup);
-        return Task.CompletedTask;
-    }
+    private async Task Explorer(bool backup) => Status = await OpenExplorer(backup);
 
-    private string OpenExplorer(bool backup, NodeHandle? selected = null)
+    private async Task<string> OpenExplorer(bool backup, NodeHandle? selected = null)
     {
         var side = backup ? "backup" : "original";
         ExplorerTarget target;
         try
         {
-            target = GetExplorerTarget(backup, selected);
+            var current = session!;
+            var revision = current.Revision;
+            // Capture the immutable path and stamps before leaving the dispatcher.
+            target = await Task.Run(PrepareExplorerLookup(backup, selected));
+            if (Busy || session != current || current.Revision != revision)
+                return "The comparison changed. Choose the item again.";
         }
         catch (Exception failure) when (failure is IOException or UnauthorizedAccessException or ArgumentException)
         {
@@ -1686,7 +1747,9 @@ internal sealed partial class MainViewModel : Observable
     private static bool IsExplorerLaunchError(Exception failure) =>
         failure is IOException or UnauthorizedAccessException or ArgumentException or Win32Exception or COMException;
 
-    internal ExplorerTarget GetExplorerTarget(bool backup, NodeHandle? selected = null)
+    internal ExplorerTarget GetExplorerTarget(bool backup) => PrepareExplorerLookup(backup, null)();
+
+    private Func<ExplorerTarget> PrepareExplorerLookup(bool backup, NodeHandle? selected)
     {
         var current = session!;
         if (selected is null && highlighted.Length == 0)
@@ -1698,17 +1761,20 @@ internal sealed partial class MainViewModel : Observable
         var endpoint = backup ? current.Backup : current.Original;
         var stamp = backup ? entry.Backup : entry.Original;
 
-        var mounted = disk.Identify(endpoint.DisplayPath);
-        if (mounted.Volume != endpoint.Volume || mounted.RootId != endpoint.RootId)
-            throw new SafetyException("The selected root changed. Compare the folders again.");
-
         var relative = current.GetPath(entry.Id);
-        var operation = new OperationControl(CancellationToken.None);
-        return ExplorerNavigation.Locate(endpoint.DisplayPath, relative, candidate =>
-            candidate == relative && stamp?.Reparse == true ? ExplorerEntry.Linked : disk.InspectForExplorer(endpoint, candidate, operation));
+        return () =>
+        {
+            var mounted = disk.Identify(endpoint.DisplayPath);
+            if (mounted.Volume != endpoint.Volume || mounted.RootId != endpoint.RootId)
+                throw new SafetyException("The selected root changed. Compare the folders again.");
+
+            var operation = new OperationControl(CancellationToken.None);
+            return ExplorerNavigation.Locate(endpoint.DisplayPath, relative, candidate =>
+                candidate == relative && stamp?.Reparse == true ? ExplorerEntry.Linked : disk.InspectForExplorer(endpoint, candidate, operation));
+        };
     }
 
-    private async Task<T> Track<T>(Func<OperationControl, ProgressTracker, T> work, SyncPlan? plan = null, bool dryRun = false)
+    private async Task<T> Track<T>(Func<OperationControl, ProgressTracker, T> work, SyncPlan? plan = null, bool dryRun = false, string? heading = null)
     {
         if (Busy)
             throw new InvalidOperationException("CopyKeel is already working.");
@@ -1725,6 +1791,7 @@ internal sealed partial class MainViewModel : Observable
             tracker = plan is null || dryRun ? new ProgressTracker(control: operation)
                 : await Task.Run(() => new ProgressTracker(plan, control: operation));
             progress = tracker;
+            operationHeading = heading;
             validationTotal = dryRun ? plan!.Operations.Length : 0;
             copyProgress = plan is null || dryRun ? null :
                 new(plan.IsArchiveTransfer ? "Transferring saved version" : "Backing up files");
@@ -1763,6 +1830,7 @@ internal sealed partial class MainViewModel : Observable
             RefreshProgress();
             progressTimer.Stop();
             HasProgress = false;
+            operationHeading = null;
             validationTotal = 0;
             Indeterminate = false;
             progress = null;
@@ -1810,8 +1878,8 @@ internal sealed partial class MainViewModel : Observable
         ProgressValue = (snapshot.EstimatedWorkProgress ?? 0) * 100;
         var comparing = snapshot.Phase is OperationPhase.Discovering or OperationPhase.Enumerating
             or OperationPhase.Comparing or OperationPhase.Hashing;
-        var heading = validationTotal > 0 ? "Checking the backup plan" : comparing ? "Comparing items" :
-            snapshot.Phase == OperationPhase.Planning ? "Preparing the plan" : null;
+        var heading = operationHeading ?? (validationTotal > 0 ? "Checking the backup plan" : comparing ? "Comparing items" :
+            snapshot.Phase == OperationPhase.Planning ? "Preparing the plan" : null);
         var display = copyProgress?.Update(snapshot) ??
             (Heading: CopyProgressDisplay.Heading(snapshot.Phase, heading),
              Timing: snapshot.Stalled ? "Waiting for storage or processing" : "");
