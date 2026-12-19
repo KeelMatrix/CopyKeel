@@ -133,7 +133,8 @@
                         <DataGridTemplateColumn.CellTemplate>
                             <DataTemplate>
                                 <Grid>
-                                    <CheckBox HorizontalAlignment="Center" VerticalAlignment="Center" IsChecked="{Binding Picked,Mode=TwoWay}"
+                                    <CheckBox HorizontalAlignment="Center" VerticalAlignment="Center" IsChecked="{Binding Picked,Mode=TwoWay,UpdateSourceTrigger=PropertyChanged}"
+                                              IsEnabled="{Binding DataContext.CanCheck,RelativeSource={RelativeSource AncestorType=Window}}"
                                               AutomationProperties.Name="{Binding Name,StringFormat=Restore {0}}" ToolTip="{Binding RestoreHelp}"
                                               Visibility="{Binding ShowCheckbox,Converter={StaticResource VisibleWhenTrue}}"/>
                                     <Button Content="Review…" Padding="4,0" HorizontalAlignment="Center" VerticalAlignment="Center"

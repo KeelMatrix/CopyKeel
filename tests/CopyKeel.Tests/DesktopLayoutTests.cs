@@ -230,7 +230,7 @@ internal static class DesktopLayoutTests
         Assert.InRange(point.Y, -1, window.Workspace.ActualHeight - element.ActualHeight + 1);
     }
 
-    private static IEnumerable<DependencyObject> Descendants(DependencyObject root)
+    internal static IEnumerable<DependencyObject> Descendants(DependencyObject root)
     {
         for (var index = 0; index < VisualTreeHelper.GetChildrenCount(root); index++)
         {

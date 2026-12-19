@@ -73,6 +73,7 @@ internal sealed partial class RestoreViewModel : Observable
     public bool Idle => !running;
     public bool HasResults => current is not null && !applied && !Finished;
     public bool Ready => HasResults && projection is null && revision == current!.Revision;
+    public bool CanCheck => Idle && Ready;
     private bool HasSource => !string.IsNullOrWhiteSpace(Source);
     private bool CanRestore() => Ready && current!.SelectedCount > 0;
     public bool CanScan => Ready && highlighted.Any(row => row.NeedsScan);

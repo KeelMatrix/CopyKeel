@@ -14,7 +14,7 @@ internal sealed partial class RestoreViewModel
     private int page;
     private long revision = -1;
     private CancellationTokenSource? projection;
-    private static readonly RestoreChoice All = new("All items · Tree", RestoreFilter.All);
+    private static readonly RestoreChoice All = new("All items", RestoreFilter.All);
     public RestoreChoice[] Filters { get; } = [All, new("Missing", RestoreFilter.Missing),
         new("Already present", RestoreFilter.Existing), new("Review differences", RestoreFilter.Different),
         new("Destination only", RestoreFilter.DestinationOnly), new("Unchecked contents", RestoreFilter.Unchecked),
@@ -29,6 +29,8 @@ internal sealed partial class RestoreViewModel
         get
         {
             if (scope is not { } s) return "";
+            if (Mode == 0 && s.Complete && s.Blocked == 0 && s.MissingFiles + s.MissingDirectories == 0)
+                return $"No missing items found. Kept {s.ExistingFiles:N0} existing files without comparing contents.";
             var parts = new List<string> { $"{s.MissingFiles:N0} missing files", $"{s.MissingDirectories:N0} missing folders" };
             if (s.ExistingFiles > 0) parts.Add($"{s.ExistingFiles:N0} existing files");
             if (s.Blocked > 0) parts.Add($"{s.Blocked:N0} blocked");
@@ -42,7 +44,7 @@ internal sealed partial class RestoreViewModel
     private int PageCount => (int)((ids.LongLength + Host.Settings.PageSize - 1) / Host.Settings.PageSize);
     public bool HasFilter => !string.IsNullOrWhiteSpace(Search) || Filter != All;
     public string PageLabel => $"{(ids.Length == 0 ? 0 : page + 1):N0} / {PageCount:N0}   ·   {ids.Length:N0} rows" +
-        (HasFilter ? " · Flat" : "");
+        (HasFilter ? " · Flat" : " · Tree");
     public string Search
     {
         get => search;

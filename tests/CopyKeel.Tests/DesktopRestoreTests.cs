@@ -332,6 +332,109 @@ public sealed partial class DesktopTests
         });
 
     [Fact]
+    public Task Restore_missing_profile_drive_does_not_use_a_hidden_or_fallback_source() => Scenario(async test =>
+    {
+        var (saved, _) = PrepareWorkflow(test);
+        var binding = saved.Destination!;
+        var absent = saved with
+        {
+            Id = Guid.NewGuid(), Name = "Unplugged drive",
+            Destination = binding with { Volume = binding.Volume with { Serial = binding.Volume.Serial ^ 1 } }
+        };
+        test.Model.Profiles.Add(absent);
+        var dialog = InspectDialogAsync(test.Window, "RestoreWindow", async window =>
+        {
+            var vm = Assert.IsType<RestoreViewModel>(window.DataContext);
+            vm.Profile = vm.Profiles.Single(p => p.Saved == absent);
+            await WaitFor(() => vm.Idle);
+            Assert.NotEmpty(vm.Message);
+            Assert.Empty(vm.Source);
+            Assert.False(vm.Commands["Find"].CanExecute(null));
+            vm.Target = Path.Combine(test.Root, "Proposed");
+            Assert.False(vm.Commands["Create"].CanExecute(null));
+            Assert.False(Directory.Exists(vm.Target));
+            vm.Profile = vm.Profiles.Single(p => p.Saved == saved);
+            await WaitFor(() => vm.Idle);
+            Assert.Equal(test.Target, vm.Source);
+            Assert.Equal(saved.OriginalPath, vm.Target);
+        });
+        test.Model.RunCommand("Restore");
+        await dialog;
+        Assert.Same(saved, test.Model.ActiveProfile);
+    });
+
+    [Fact]
+    public Task Restore_insufficient_space_and_new_folder_use_deliberate_confirmation() => Scenario(async test =>
+    {
+        var fs = new WindowsFileSystem(test.Store.Recovery);
+        var dialogs = new Dialogs(test.Window);
+        var parent = fs.Identify(test.Source);
+        var create = InspectDialog(test.Window, "NewRestoreFolder", dialog =>
+        {
+            var name = ById<TextBox>(dialog, "FolderName");
+            var button = ById<Button>(dialog, "Create");
+            Assert.False(button.IsDefault);
+            name.Text = @"..\outside";
+            Assert.False(button.IsEnabled);
+            name.Text = "Recovered photos";
+            Click(button);
+        });
+        var result = dialogs.NewRestoreFolder(parent);
+        await create;
+        Assert.Equal("Recovered photos", result);
+        var source = fs.Identify(test.Target);
+        var target = new RestoreLocations(test.Store, []).CreateFolder(source, parent, result!);
+        File.WriteAllText(Path.Combine(test.Target, "example.txt"), "example");
+        var session = new ComparisonService(fs).CompareRestore(source, target, RestoreMode.MissingOnly, null,
+            new OperationControl(CancellationToken.None), new());
+        var plan = PlanBuilder.Build(session, Guid.Empty, new(), 4096, availableBytes: 1);
+        var review = InspectDialog(test.Window, "RestorePlan", dialog =>
+        {
+            Assert.False(ById<Button>(dialog, "ApproveRestore").IsEnabled);
+            Assert.True(ById<TextBlock>(dialog, "InsufficientSpace").IsVisible);
+            Assert.Equal(target.DisplayPath, ById<TextBox>(dialog, "PlanDestination").Text);
+            Assert.Contains("1 B", ById<TextBlock>(dialog, "PlanSpace").Text);
+            Click(ById<Button>(dialog, "Cancel"));
+        });
+        Assert.False(dialogs.ConfirmRestore(plan, session.Summarize(), "Test drive", false, false));
+        await review;
+        Assert.Empty(Directory.GetFileSystemEntries(target.DisplayPath));
+    });
+
+    [Fact]
+    public Task Restore_visible_checkbox_is_independent_of_highlighting_and_stale_inputs() =>
+        RestoreCase(async (test, window, vm) =>
+        {
+            File.WriteAllText(Path.Combine(test.Target, "first"), "one");
+            File.WriteAllText(Path.Combine(test.Target, "second"), "two");
+            await RunRestore(vm, "Find");
+            Assert.Equal(2, vm.Rows.Length);
+            window.Results.SelectedItem = vm.Rows[1];
+            await window.Dispatcher.InvokeAsync(window.UpdateLayout, DispatcherPriority.ContextIdle);
+            var box = Assert.Single(DesktopLayoutTests.Descendants(window.Results).OfType<CheckBox>(),
+                check => AutomationProperties.GetName(check) == "Restore first");
+            Assert.True(box.IsChecked);
+            var peer = new System.Windows.Automation.Peers.CheckBoxAutomationPeer(box);
+            var toggle = (System.Windows.Automation.Provider.IToggleProvider)peer;
+            toggle.Toggle();
+            await window.Dispatcher.InvokeAsync(window.UpdateLayout, DispatcherPriority.ContextIdle);
+            await WaitFor(() => vm.Idle);
+            Assert.False(box.IsChecked);
+            Assert.False(vm.Rows[0].Picked);
+            Assert.True(vm.Rows[1].Picked);
+            Assert.Same(vm.Rows[1], window.Results.SelectedItem);
+            await RunRestore(vm, "DryRun");
+            Assert.Equal("second", Assert.Single(vm.Report!.Plan.Operations).RelativePath);
+            vm.ReturnToResults();
+            vm.Search = "second";
+            vm.Target = test.Target;
+            await Task.Delay(300);
+            Assert.Empty(vm.Rows);
+            Assert.False(vm.Commands["Restore"].CanExecute(null));
+            Assert.False(vm.Commands["DryRun"].CanExecute(null));
+        });
+
+    [Fact]
     public Task Restore_review_requires_explicit_replacement_and_fresh_consent_after_input_changes() =>
         RestoreCase(async (test, window, vm) =>
         {
