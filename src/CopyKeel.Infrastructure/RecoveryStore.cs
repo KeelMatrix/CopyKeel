@@ -27,15 +27,19 @@ internal sealed record ActiveMutation(
     public bool KeepsBoth => LinkSource.HasValue && Prior.HasValue;
     public string RollbackName => KeepsBoth ? KeptBackup.Name(RelativePath, Id) : $".copykeel-rollback-{Id:N}";
 
-    public bool MatchesPrepared(RecoveryFile final)
+    public bool MatchesPrepared(RecoveryFile final, bool verifiedArchive = false)
     {
         if (Temporary is not { } prepared || final.Identity.Id != prepared.Identity.Id ||
             final.Stamp != prepared.Stamp || final.Links != prepared.Links)
             return false;
-        // NTFS can carry the previous creation time over to a link installed at a just-vacated name.
-        // Accept only that recorded time, with the same file ID, metadata and exact link payload digest.
-        return final.Identity.Created == prepared.Identity.Created ||
-            (KeepsBoth && Displaced.HasValue && final.Identity.Created == Prior!.Value.Identity.Created);
+        if (final.Identity.Created == prepared.Identity.Created)
+            return true;
+        // NTFS can attach the just-vacated name's creation time to a renamed item.
+        // Only recognize the exact prior time when the old item is accounted for and stays on disk.
+        if (Prior is not { } prior || final.Identity.Created != prior.Identity.Created || final.Identity.Id == prior.Identity.Id)
+            return false;
+        return KeepsBoth && Displaced.HasValue ||
+            verifiedArchive && Version is not null && Stage == MutationStage.Prepared && Sha256 is not null;
     }
 }
 
@@ -227,7 +231,10 @@ public sealed partial class RecoveryStore
         {
             if (finalInfo is { } installedInfo)
             {
-                RequireInstalled(parent, name, final!, installedInfo, record, cancellationToken);
+                // OpenArtifact has matched and pinned the prior file in the approved vault directory.
+                // A versioned install still has to pass independent content and stream verification below.
+                RequireInstalled(parent, name, final!, installedInfo, record, cancellationToken,
+                    verifiedArchive: record.Version is not null);
                 if (temp is not null)
                     throw new SafetyException($"Recovery retained an unexpected staging file for {record.RelativePath}.");
                 if (record.Version is null && !record.KeepsBoth)
@@ -269,11 +276,11 @@ public sealed partial class RecoveryStore
     }
 
     private void RequireInstalled(WindowsFileSystem.DirectoryLease parent, string name, SafeFileHandle final, HandleInfo info,
-        ActiveMutation record, CancellationToken token)
+        ActiveMutation record, CancellationToken token, bool verifiedArchive = false)
     {
         if (record.Stage < MutationStage.Prepared ||
             !(record.Installed?.Matches(info) ??
-              ((record.Sha256 is not null || record.LinkSource.HasValue) && record.MatchesPrepared(RecoveryFile.Capture(info)))))
+              ((record.Sha256 is not null || record.LinkSource.HasValue) && record.MatchesPrepared(RecoveryFile.Capture(info), verifiedArchive))))
             throw new SafetyException($"Recovery retained backup data for {record.RelativePath}. The installed file is changed, unidentified, or lacks verification evidence.");
         if (record.LinkSource is { } source &&
             (source.Link != info.Stamp.Link || source.IsDirectoryObject != info.Stamp.IsDirectoryObject))

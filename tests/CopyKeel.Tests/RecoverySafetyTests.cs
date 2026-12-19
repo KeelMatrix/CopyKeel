@@ -257,8 +257,12 @@ public sealed class RecoverySafetyTests : IDisposable
     public void Version_survives_interruption_and_in_place_edits_invalidate_selection()
     {
         var fixture = Setup();
+        // Ensure distinct creation times even on hosts with a coarse system clock.
+        File.SetCreationTimeUtc(fixture.Target, DateTime.UtcNow.AddYears(-1));
         var profile = Interrupt(fixture, CopyCheckpoint.Renamed, VerificationMode.Sha256, preserve: true);
-        Assert.Equal(1, fixture.State.Recovery.Reconcile().Resolved);
+        var recovery = fixture.State.Recovery.Reconcile();
+        Assert.Empty(recovery.Warnings);
+        Assert.Equal(1, recovery.Resolved);
         Assert.Equal(Fixture.Incoming, File.ReadAllText(fixture.Target));
         var vault = new VersionVault();
         var version = Assert.Single(vault.List(fixture.Backup, profile).Versions);
@@ -271,6 +275,42 @@ public sealed class RecoverySafetyTests : IDisposable
         Assert.Throws<StaleDataException>(() =>
             vault.PrepareTransfer(fixture.Backup, version, fixture.Backup, "file.txt", true, new()));
         Assert.Single(vault.List(fixture.Backup, profile).Versions);
+    }
+
+    [Theory]
+    [InlineData("unrelated creation time")]
+    [InlineData("unrelated file ID")]
+    [InlineData("different contents")]
+    public void Versioned_interruption_still_requires_the_prepared_file_and_digest(string change)
+    {
+        var fixture = Setup();
+        var priorTime = DateTime.UtcNow.AddYears(-1);
+        File.SetCreationTimeUtc(fixture.Target, priorTime);
+        var profile = Interrupt(fixture, CopyCheckpoint.Renamed, VerificationMode.Size, preserve: true);
+        var written = File.GetLastWriteTimeUtc(fixture.Target);
+        var incoming = Fixture.Incoming;
+        if (change == "unrelated file ID")
+        {
+            File.Move(fixture.Target, Path.Combine(fixture.Backup.DisplayPath, "installed.txt"));
+            File.WriteAllText(fixture.Target, incoming);
+        }
+        if (change == "different contents")
+        {
+            incoming = new string('x', incoming.Length);
+            File.WriteAllText(fixture.Target, incoming);
+        }
+        File.SetCreationTimeUtc(fixture.Target, change == "unrelated creation time" ? priorTime.AddDays(1) : priorTime);
+        File.SetLastWriteTimeUtc(fixture.Target, written);
+        var result = fixture.State.Recovery.Reconcile();
+        var warning = Assert.Single(result.Warnings);
+        if (change == "different contents")
+            Assert.Contains("SHA-256", warning);
+        Assert.Equal(0, result.Resolved);
+        Assert.Equal(incoming, File.ReadAllText(fixture.Target));
+        var version = Assert.Single(new VersionVault().List(fixture.Backup, profile).Versions);
+        using var archive = VersionVault.PinExisting(fixture.Backup, version.Key);
+        Assert.Equal(Fixture.Prior, File.ReadAllText(Path.Combine(archive.Canonical, VersionVault.DataName)));
+        Assert.Single(fixture.State.Recovery.Review(CancellationToken.None));
     }
 
     [Fact]
