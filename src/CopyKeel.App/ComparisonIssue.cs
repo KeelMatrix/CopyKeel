@@ -4,8 +4,18 @@ namespace CopyKeel.App;
 
 internal sealed record ComparisonIssue(string Title, string NextStep, bool CanExclude = true)
 {
-    public static string Explain(string message) => WindowsFailure(message) is { } issue
-        ? $"{issue.Title} {issue.NextStep}" : message;
+    public static string Explain(string message)
+    {
+        if (WindowsFailure(message) is not { } issue)
+            return message;
+
+        // WindowsIOException appends the failed operation and the localized OS error.
+        // Messages preceding those details can describe a committed copy and where
+        // the old item was saved. Never replace that context with generic advice.
+        var end = message.LastIndexOf(" (Windows error ", StringComparison.Ordinal);
+        var context = end > 0 ? message[..end] : message;
+        return $"{issue.Title} {issue.NextStep}\n{context}";
+    }
 
     private static ComparisonIssue? WindowsFailure(string? message)
     {
@@ -55,6 +65,9 @@ internal sealed record ComparisonIssue(string Title, string NextStep, bool CanEx
             return new("This name is reserved for CopyKeel’s backup and recovery files.",
                 "If you recognize this as your own file or folder, give it a different name in Explorer and compare again. If it belongs to CopyKeel or you are unsure, use Tools → Review interrupted changes before moving anything.",
                 CanExclude: false);
+        if (item.Detail is { } restriction && (restriction.StartsWith("FAT32 ", StringComparison.Ordinal) ||
+            restriction.StartsWith("exFAT ", StringComparison.Ordinal)))
+            return new(restriction, "Choose an NTFS backup drive and compare again. Or exclude this item to skip it.");
         if (item.Detail == "Names collide under Windows case folding.")
             return NameCollision();
         if (!RelativePath.IsSafeName(item.Name))

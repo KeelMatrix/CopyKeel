@@ -1,0 +1,113 @@
+using System.IO;
+using System.Windows.Input;
+using CopyKeel.Core;
+using CopyKeel.Infrastructure;
+
+namespace CopyKeel.App;
+
+internal sealed partial class MainViewModel
+{
+    public bool HasComparison => session is not null;
+    public bool ShowSelection => HasComparison && !sessionApplied && ResultTab == 0;
+    public bool ShowReviewAndCopy { get; private set; }
+    public bool ShowPrepare => ShowSelection && highlighted is [var handle] &&
+        Rows.Any(row => row.Handle == handle && row.Entry.IsDirectory && row.Entry.Scan is ScanState.Unscanned or ScanState.Partial);
+    public bool HasFilters => !string.IsNullOrWhiteSpace(Search) || Filter != Filters[0];
+    public bool EffectiveFlat { get => Flat || HasFilters; set { if (!HasFilters) Flat = value; } }
+    public string ComparisonEmptyTitle => HasComparison
+        ? HasFilters ? "No matching items" : "No items to list"
+        : Banner is null ? "Compare two folders" : "Check your folders and try again";
+    public string ComparisonEmptyHelp => HasComparison
+        ? HasFilters ? "Clear the search and status filters to see all results." : "There are no entries to show in this comparison."
+        : "Choose the original and the backup, then select Compare. You review changes before anything is copied.";
+
+    private void AddLayoutCommands(Dictionary<string, ICommand> commands)
+    {
+        commands.Add("ClearFilters", new UiCommand(_ =>
+        {
+            Search = "";
+            Filter = Filters[0];
+            return Task.CompletedTask;
+        }, () => Idle && HasFilters, Error));
+    }
+
+    private void NotifyLayout()
+    {
+        if (Idle)
+            ShowReviewAndCopy = ShowSelection && CanApply();
+        Notify(nameof(HasComparison));
+        Notify(nameof(ShowSelection));
+        Notify(nameof(ShowReviewAndCopy));
+        Notify(nameof(ShowPrepare));
+        Notify(nameof(HasFilters));
+        Notify(nameof(EffectiveFlat));
+        Notify(nameof(ComparisonEmptyTitle));
+        Notify(nameof(ComparisonEmptyHelp));
+    }
+
+    public bool HasReport => lastReport is not null;
+    public bool ReportNeedsRecovery { get; private set; }
+    public string ReportHeading { get; private set; } = "No session report yet";
+    public string ReportLocations { get; private set; } = "";
+    public string ReportHelp { get; private set; } = "";
+
+    private void PresentReport(RunReport report, IReadOnlyDictionary<RunStatus, long> counts, string? freshItem = null)
+    {
+        var plan = report.Plan;
+        ReportLocations = plan.IsArchiveTransfer
+            ? $"Saved version → {Path.Combine(plan.Backup.DisplayPath, plan.Operations[0].RelativePath)}"
+            : freshItem is not null
+                ? $"{Path.Combine(plan.Original.DisplayPath, freshItem)} → {Path.Combine(plan.Backup.DisplayPath, freshItem)}"
+                : $"{plan.Original.DisplayPath} → {plan.Backup.DisplayPath}";
+        ReportNeedsRecovery = counts.ContainsKey(RunStatus.CompletedRecoveryPending) || counts.ContainsKey(RunStatus.RecoveryRequired);
+        var title = report.DryRun ? "Dry run" : plan.IsArchiveTransfer ? "Version transfer" : "Backup";
+        var outcome = ReportNeedsRecovery ? "needs recovery" : report.Interrupted ? "interrupted" :
+            report.ErrorCount > 0 || counts.Any(pair => pair.Key != RunStatus.Completed && pair.Value > 0)
+                ? "needs attention" : "complete";
+        ReportHeading = $"{title} {outcome}";
+        var parts = new List<string>();
+        Add(RunStatus.Failed, "failed");
+        Add(RunStatus.Skipped, "skipped");
+        Add(RunStatus.Pending, "unfinished");
+        Add(RunStatus.RecoveryRequired, "need recovery");
+        Add(RunStatus.CompletedRecoveryPending, "installed, recovery pending");
+        Add(RunStatus.CompletedCleanupPending, "links installed, old items remain");
+        Add(RunStatus.IncompleteMetadata, "with incomplete folder details");
+        Add(RunStatus.Completed, report.DryRun ? "validated" : "completed");
+        if (plan.Summary.Partial)
+            parts.Add("Partial comparison");
+        if (report.OmittedIssues > 0)
+            parts.Add($"{report.OmittedIssues:N0} additional messages omitted");
+        ReportSummary = string.Join("  ·  ", parts);
+        ReportHelp = ReportNeedsRecovery ? "Review the interrupted changes before copying again." :
+            counts.ContainsKey(RunStatus.CompletedCleanupPending) ? "Check the saved items listed below before removing anything." :
+            report.Interrupted || report.ErrorCount > 0 ? "Check the messages below. Compare again after resolving the problem." :
+            report.DryRun ? "No files were copied. Return to Comparison to review and copy your selection." :
+            "All approved changes were applied. Compare again to refresh the results.";
+        Issues = report.Issues.Select(issue => new ReportIssue(issue)).ToArray();
+        Notify(nameof(HasReport));
+        Notify(nameof(ReportHeading));
+        Notify(nameof(ReportSummary));
+        Notify(nameof(ReportLocations));
+        Notify(nameof(ReportHelp));
+        Notify(nameof(ReportNeedsRecovery));
+        Notify(nameof(Issues));
+        ResultTab = 1;
+        Status = ReportNeedsRecovery ? ReportHelp : ReportHeading;
+
+        void Add(RunStatus status, string label)
+        {
+            if (counts.GetValueOrDefault(status) is > 0 and var value)
+                parts.Add($"{value:N0} {label}");
+        }
+    }
+}
+
+internal sealed class ReportIssue(RunIssue issue)
+{
+    public string Path => issue.Path;
+    public string Phase => Text.Label(issue.Phase);
+    public string Severity => issue.Warning ? "Warning" : "Error";
+    public string Message => issue.Message;
+    public string Guidance => ComparisonIssue.Explain(issue.Message);
+}
