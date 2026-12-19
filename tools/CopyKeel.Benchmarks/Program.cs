@@ -18,7 +18,7 @@ internal static class Program
             Console.WriteLine("CopyKeel benchmark\n--count N --shape mixed|deep|wide --changed N --real --payload-kib N --large-mib N --copy");
             Console.WriteLine("--copy-kind mixed|new|replace|verified --verification basic|size|sha256 --versions --workers N");
             Console.WriteLine("--ambient render | compare [--passes N] | copy --real --copy [--count N]  [--pairs N]");
-            Console.WriteLine("--restore present|few|photos|tree|wide|deep");
+            Console.WriteLine("--restore present|few|photos|tree|wide|deep   or   --restore photos|mixed --real --copy");
             return 0;
         }
 

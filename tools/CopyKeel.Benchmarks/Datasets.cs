@@ -154,19 +154,29 @@ internal sealed class PhysicalData : IDisposable
 {
     private readonly string root;
 
-    private PhysicalData(string root, WindowsFileSystem disk, Endpoint original, Endpoint backup, LocalState state)
+    private PhysicalData(string root, WindowsFileSystem disk, Endpoint original, Endpoint backup, LocalState state,
+        DateTime reference)
     {
         this.root = root;
         FileSystem = disk;
         Original = original;
         Backup = backup;
         State = state;
+        Reference = reference;
     }
 
     public WindowsFileSystem FileSystem { get; }
     public Endpoint Original { get; }
     public Endpoint Backup { get; }
     public LocalState State { get; }
+    public DateTime Reference { get; }
+
+    public static byte[] Payload(Options options)
+    {
+        var data = new byte[checked(options.PayloadKiB * 1024)];
+        new Random(416).NextBytes(data);
+        return data;
+    }
 
     public static PhysicalData Create(Options options)
     {
@@ -178,8 +188,7 @@ internal sealed class PhysicalData : IDisposable
         var previous = "";
         var originalFolder = original;
         var targetFolder = target;
-        var data = new byte[checked(options.PayloadKiB * 1024)];
-        new Random(416).NextBytes(data);
+        var data = Payload(options);
         var reference = DateTime.UtcNow.AddDays(-1);
         try
         {
@@ -226,7 +235,8 @@ internal sealed class PhysicalData : IDisposable
                 }
             }
             var disk = new WindowsFileSystem();
-            return new(root, disk, disk.Identify(original), disk.Identify(target), new LocalState(System.IO.Path.Combine(root, "State")));
+            return new(root, disk, disk.Identify(original), disk.Identify(target),
+                new LocalState(System.IO.Path.Combine(root, "State")), reference);
         }
         catch
         {
