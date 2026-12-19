@@ -133,7 +133,24 @@ public sealed class FileAdvisories(IScanFileSystem fileSystem)
     private sealed class Group
     {
         public int Original, Backup;
-        public List<string> Paths { get; } = [];
+        private int first;
+        public List<int>? Examples { get; private set; }
+
+        public void Include(int index, bool backup)
+        {
+            var sideCount = backup ? ++Backup : ++Original;
+            if (Original + Backup == 1)
+            {
+                first = index;
+                return;
+            }
+            // Store indexes until a group actually appears in the bounded output.
+            Examples ??= [first];
+            if (Examples.Count < 12)
+                Examples.Add(index);
+            else if (sideCount == 1)
+                Examples[^1] = index; // Show at least one path from each side of a possible rename.
+        }
     }
 
     public AdvisoryResult Analyze(ComparisonSession session, bool duplicates, bool confirmRenames,
@@ -153,7 +170,7 @@ public sealed class FileAdvisories(IScanFileSystem fileSystem)
             if (!duplicates && item.Result.Status == ComparisonStatus.BackupOnly && item.Backup is { } backup)
                 candidates.Add(new(id, true, backup.Size));
         }
-        candidates.Sort(static (a, b) => a.Size.CompareTo(b.Size));
+        SortWork.Sort(candidates, static (a, b) => a.Size.CompareTo(b.Size), control.Checkpoint);
 
         var results = new List<AdvisoryGroup>();
         var errors = new List<string>();
@@ -161,24 +178,20 @@ public sealed class FileAdvisories(IScanFileSystem fileSystem)
         for (var start = 0; start < candidates.Count;)
         {
             control.Checkpoint();
-            var end = start + 1;
+            var end = start;
             var size = candidates[start].Size;
-            while (end < candidates.Count && candidates[end].Size == size)
-                end++;
             var possible = new Group();
-            for (var index = start; index < end; index++)
+            while (end < candidates.Count && candidates[end].Size == size)
             {
-                if (candidates[index].Backup)
-                    possible.Backup++;
-                else
-                    possible.Original++;
+                if ((end & 511) == 0)
+                    control.Checkpoint();
+                possible.Include(end, candidates[end].Backup);
+                end++;
             }
             if (duplicates ? possible.Original > 1 : possible.Original > 0 && possible.Backup > 0)
             {
                 if (!duplicates && !confirmRenames)
                 {
-                    for (var index = start; index < Math.Min(end, start + 12); index++)
-                        possible.Paths.Add(Label(candidates[index]));
                     Add("Possible rename or move", size, possible);
                 }
                 else
@@ -200,12 +213,7 @@ public sealed class FileAdvisories(IScanFileSystem fileSystem)
                             var key = Convert.ToHexString(hash);
                             if (!byDigest.TryGetValue(key, out var group))
                                 byDigest.Add(key, group = new Group());
-                            if (candidate.Backup)
-                                group.Backup++;
-                            else
-                                group.Original++;
-                            if (group.Paths.Count < 12)
-                                group.Paths.Add(Label(candidate));
+                            group.Include(index, candidate.Backup);
                         }
                         catch (Exception failure) when (ComparisonService.IsFileError(failure))
                         {
@@ -217,8 +225,11 @@ public sealed class FileAdvisories(IScanFileSystem fileSystem)
                         progress.AddCompared(1);
                     }
                     foreach (var group in byDigest.Values)
+                    {
+                        control.Checkpoint();
                         if (duplicates ? group.Original > 1 : group.Original > 0 && group.Backup > 0)
                             Add(duplicates ? "Duplicate originals (SHA-256)" : "Rename or move candidate (SHA-256)", size, group);
+                    }
                 }
             }
             start = end;
@@ -230,7 +241,8 @@ public sealed class FileAdvisories(IScanFileSystem fileSystem)
         void Add(string kind, long bytes, Group group)
         {
             if (results.Count < 10_000)
-                results.Add(new(kind, bytes, group.Original, group.Backup, group.Paths));
+                results.Add(new(kind, bytes, group.Original, group.Backup,
+                    group.Examples!.Select(index => Label(candidates[index])).ToArray()));
             else
                 omitted++;
         }

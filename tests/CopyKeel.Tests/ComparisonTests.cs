@@ -319,6 +319,24 @@ public sealed class ComparisonTests
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Bounded_rename_examples_always_include_both_sides(bool verify)
+    {
+        var disk = new TestDisk();
+        disk.Put(Source, "", Enumerable.Range(0, 40).Select(index => new DiskEntry($"new-{index}", File)).ToArray());
+        disk.Put(Target, "", new DiskEntry("old", File));
+        var session = new ComparisonService(disk).Compare(Source, Target, new(), Control, new());
+        var advice = new FileAdvisories(disk).Analyze(session, false, verify, Control, new());
+        var group = Assert.Single(advice.Groups);
+        Assert.Equal(40, group.OriginalCount);
+        Assert.Equal(1, group.BackupCount);
+        Assert.Equal(12, group.Examples.Count);
+        Assert.Contains("Backup · old", group.Examples);
+        Assert.Equal(verify ? 41 : 0, disk.HashCount);
+    }
+
+    [Theory]
     [InlineData("..")]
     [InlineData("folder\\..\\escape")]
     [InlineData("CON.txt")]
