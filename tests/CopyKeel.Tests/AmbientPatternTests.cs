@@ -46,6 +46,24 @@ public sealed class AmbientPatternTests
         }
     }
 
+    [Theory]
+    [InlineData(1.0, 3.0)]
+    [InlineData(2.2, 0.4)]
+    public void Cadence_backs_off_only_under_sustained_pressure_and_recovers(double delay, double cost)
+    {
+        var cadence = new AmbientCadence();
+        var initial = cadence.Interval;
+        Assert.True(initial.TotalSeconds >= 1d / 24);
+        cadence.Observe(initial * delay, cost);
+        Assert.Equal(initial, cadence.Interval);
+        for (var i = 0; i < 24; i++)
+            cadence.Observe(cadence.Interval * delay, cost);
+        Assert.True(cadence.Interval > initial);
+        for (var i = 0; i < 300; i++)
+            cadence.Observe(cadence.Interval, 0.25);
+        Assert.Equal(initial, cadence.Interval);
+    }
+
     [Fact]
     public void Designs_vary_with_seed_and_time_without_jumping_between_frames()
     {

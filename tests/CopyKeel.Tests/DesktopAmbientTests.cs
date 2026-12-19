@@ -64,6 +64,39 @@ public sealed partial class DesktopTests
     });
 
     [Fact]
+    public Task Ambient_follows_accessibility_changes_without_losing_playback_choices() => Scenario(async test =>
+    {
+        var art = await StartArtwork(test);
+        art.SetPreferences(false, false);
+        await AssertArtworkQuiet(art);
+        Assert.Equal(AmbientPlayback.Stopped, art.Mode);
+        Assert.False(art.Surface.IsVisible);
+        Assert.True(art.StopButton.IsVisible);
+        Assert.Equal("Play animation", AutomationProperties.GetName(art.StopButton));
+        Click(art.StopButton);
+        await WaitFor(() => art.IsRunning && art.ElapsedSeconds > 0);
+
+        art.SetPreferences(false, true);
+        await AssertArtworkQuiet(art);
+        Assert.False(art.Controls.IsVisible || art.Surface.IsVisible);
+        Assert.Equal(VerticalAlignment.Center, test.Window.ComparisonEmpty.VerticalAlignment);
+        art.SetPreferences(true, false);
+        await WaitFor(() => art.IsRunning);
+        art.TogglePause();
+        var time = art.ElapsedSeconds;
+        art.SetPreferences(true, true);
+        art.SetPreferences(true, false);
+        await WaitFor(() => art.Surface.IsVisible);
+        await AssertArtworkQuiet(art);
+        Assert.Equal(time, art.ElapsedSeconds);
+        art.ToggleStop();
+        art.SetPreferences(false, false);
+        art.SetPreferences(true, false);
+        await AssertArtworkQuiet(art);
+        Assert.Equal(AmbientPlayback.Stopped, art.Mode);
+    });
+
+    [Fact]
     public Task Ambient_tracks_the_actual_rows_filters_and_free_space() => Scenario(async test =>
     {
         var art = await StartArtwork(test);

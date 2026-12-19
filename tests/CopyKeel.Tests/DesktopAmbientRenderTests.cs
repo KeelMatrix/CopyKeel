@@ -9,6 +9,60 @@ namespace CopyKeel.Tests;
 public sealed partial class DesktopTests
 {
     [Fact]
+    public Task Ambient_live_frames_advance_without_rearranging_the_results() => Scenario(async test =>
+    {
+        var app = (CopyKeel.App.App)Application.Current;
+        var window = test.Window;
+        var art = window.Ambient;
+        var capture = !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("COPYKEEL_TEST_RENDER"));
+        try
+        {
+            window.Width = 1280;
+            window.Height = 800;
+            art.SetPreferences(true, false);
+            foreach (var design in Enum.GetValues<AmbientDesign>())
+            {
+                app.ApplyTheme(design == AmbientDesign.Tide ? AppTheme.Light : AppTheme.Dark);
+                await WaitFor(() => art.IsRunning && art.ElapsedSeconds > 0);
+                Assert.Equal(design, art.Design);
+                AssertArtworkFits(window);
+                var bounds = art.ArtBounds;
+                var visual = Assert.IsType<DrawingVisual>(VisualTreeHelper.GetChild(art.Surface, 0));
+                var first = visual.ContentBounds;
+                var start = art.ElapsedSeconds;
+                if (capture)
+                {
+                    DesktopLayoutTests.Capture(window.Workspace, 96, $"Live-{design}");
+                    for (var i = 0; i < 6; i++)
+                    {
+                        await WaitFor(() => art.ElapsedSeconds >= start + i * 0.32);
+                        DesktopLayoutTests.Capture(art.Surface, 48, $"Motion-{design}-{i}");
+                    }
+                }
+                await WaitFor(() => art.ElapsedSeconds >= start + 0.25);
+                Assert.NotEqual(first, visual.ContentBounds);
+                Assert.Equal(bounds, art.ArtBounds);
+                art.NextDesign();
+            }
+
+            foreach (var (width, height, dpi) in new[] { (960, 620, 144), (740, 460, 192) })
+            {
+                window.Width = width;
+                window.Height = height;
+                await window.Dispatcher.InvokeAsync(() => { }, System.Windows.Threading.DispatcherPriority.ContextIdle);
+                await WaitFor(() => art.IsRunning);
+                AssertArtworkFits(window);
+                if (capture)
+                    DesktopLayoutTests.Capture(window.Workspace, dpi, "Live-compact");
+            }
+        }
+        finally
+        {
+            app.ApplyTheme(AppTheme.System);
+        }
+    });
+
+    [Fact]
     public Task Ambient_sculptures_render_in_both_themes_at_fixed_times() => desktop.Run(app =>
     {
         var output = Environment.GetEnvironmentVariable("COPYKEEL_TEST_RENDER");
