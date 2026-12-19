@@ -77,7 +77,7 @@ public sealed class ProgressTracker
         public long Written;
         public long Verify;
         public bool Flushed;
-        public bool RemovingItems;
+        public double? RemovalStartedAt;
         public double StartedAt;
         public double StageSince;
         public double LastActivity;
@@ -375,10 +375,10 @@ public sealed class ProgressTracker
         {
             var work = active[index];
             current = index;
-            work.RemovingItems = true;
             if (removed)
                 removedItems++;
             work.LastActivity = ActiveTime();
+            work.RemovalStartedAt ??= work.LastActivity;
             SetActivity(OperationPhase.Cleanup, work.Operation.RelativePath, work.LastActivity);
             eta = default;
         }
@@ -447,9 +447,12 @@ public sealed class ProgressTracker
             {
                 var bucket = Bucket(operation.Size);
                 workload[bucket] = workload[bucket].Add(operation, -1);
-                if (outcome == OperationOutcome.Completed && now > work.StartedAt)
+                // A successful link install can end with an unbounded walk of a displaced folder.
+                // Only the work before that walk (including recovery-record cleanup) is repeatable.
+                var normalSeconds = (work.RemovalStartedAt ?? now) - work.StartedAt;
+                if (outcome == OperationOutcome.Completed && normalSeconds > 0)
                 {
-                    completedObservations[operation.ExpectedBackup.HasValue ? 1 : 0, bucket].Add(operation.Size, now - work.StartedAt);
+                    completedObservations[operation.ExpectedBackup.HasValue ? 1 : 0, bucket].Add(operation.Size, normalSeconds);
                 }
             }
             switch (outcome)
@@ -550,7 +553,7 @@ public sealed class ProgressTracker
             var removingItems = false;
             foreach (var entry in active.Values)
             {
-                removingItems |= entry.RemovingItems;
+                removingItems |= entry.RemovalStartedAt.HasValue;
                 if (!entry.Flushed)
                     awaitingFlush += entry.Written;
                 if (entry.Phase is OperationPhase.Copying or OperationPhase.Verifying or OperationPhase.Flushing)

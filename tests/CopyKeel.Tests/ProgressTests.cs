@@ -65,6 +65,54 @@ public sealed class ProgressTests
     public void Buckets_are_non_overlapping(long bytes, int bucket) => Assert.Equal(bucket, ProgressTracker.Bucket(bytes));
 
     [Fact]
+    public void Successful_displaced_folder_cleanup_does_not_inflate_following_replacements()
+    {
+        var basis = Plan(501, _ => 0);
+        var operations = basis.Operations.Select((op, index) => index == 0
+            ? op with
+            {
+                Type = OperationType.UpdateFile,
+                Original = new(0, 0, FileAttributes.Directory | FileAttributes.ReparsePoint,
+                    new(SymbolicLinkStamp.WindowsTag, new string('A', 64))),
+                ExpectedBackup = new(0, 0, FileAttributes.Directory),
+                Keep = new(Guid.NewGuid(), new(1, 2), RemoveAfterInstall: true)
+            }
+            : op with { Type = OperationType.UpdateFile, ExpectedBackup = op.Original }).ToImmutableArray();
+        var plan = new SyncPlan(Guid.Empty, 1, Guid.Empty, basis.Original, basis.Backup, basis.Options,
+            operations, basis.Summary);
+        var clock = new Clock();
+        var tracker = new ProgressTracker(plan, clock);
+        tracker.Begin(0, operations[0]);
+        clock.Advance(0.02);
+        tracker.Stage(0, OperationPhase.Cleanup);
+        clock.Advance(0.03);
+        tracker.Record(OperationPhase.Cleanup, 0, 0.03);
+        tracker.CleanupActivity(0, false);
+        for (var i = 0; i < 100; i++)
+        {
+            clock.Advance(2);
+            tracker.CleanupActivity(0, true);
+        }
+        tracker.Complete(0, OperationOutcome.Completed);
+        for (var i = 1; i <= 100; i++)
+        {
+            tracker.Begin(i, operations[i]);
+            clock.Advance(0.02);
+            tracker.Record(OperationPhase.Setup, 0, 0.02);
+            tracker.Stage(i, OperationPhase.Cleanup);
+            clock.Advance(0.03);
+            tracker.Record(OperationPhase.Cleanup, 0, 0.03);
+            tracker.Complete(i, OperationOutcome.Completed);
+        }
+        var result = tracker.Snapshot();
+        Assert.Equal(101, result.CommittedFiles);
+        Assert.Equal(100, result.RemovedItems);
+        Assert.Equal(205.05, result.ActiveElapsed.TotalSeconds, 5);
+        Assert.Equal(result.ActiveElapsed, result.WallElapsed);
+        Assert.InRange(Midpoint(result), 18, 22);
+    }
+
+    [Fact]
     public void Millions_of_small_files_are_estimated_by_per_file_cost()
     {
         const int total = 1_000_000;
