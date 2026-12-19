@@ -136,6 +136,8 @@ dotnet run -c Release --project tools/CopyKeel.Benchmarks -- --count 200 --real 
 dotnet run -c Release --project tools/CopyKeel.Benchmarks -- --count 200 --real --copy --copy-kind replace --changed 100 --payload-kib 2 --verification size --versions --workers 2
 ~~~
 
+For the separate live-window benchmark, see [measuring ambient animation costs](tools/CopyKeel.Benchmarks/Ambient.md). It records paired playback-on and playback-off runs, actual WPF drawing submissions, CPU time, allocations, memory and input queue delays.
+
 Only '--real' generates a physical dataset. It creates and removes its own temporary directories. '--copy' runs a backup into that fixture and defaults to SHA-256 copy verification. The benchmark reports comparison throughput, first-page projection, filtering, selection, process peak memory, allocation, cancellation, progress-counter overhead, and a WPF dispatcher heartbeat. The heartbeat is a dispatch-latency measure. It uses no rendering or human input. The ETA simulation reports warm-up, stabilization after a sustained slowdown, midpoint error, and range coverage.
 
 ### Reliability measurements
