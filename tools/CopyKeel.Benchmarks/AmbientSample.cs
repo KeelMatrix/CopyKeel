@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Windows;
 using System.Windows.Threading;
 using CopyKeel.App;
 using CopyKeel.Infrastructure;
@@ -12,6 +13,9 @@ internal sealed class AmbientSample(AmbientOverlay art)
     private readonly List<double> costs = new(1024), intervals = new(1024), delays = new(2048);
     private long frames, previous, posted, peak;
     private int pending;
+    private readonly AmbientDesign design = art.Design;
+    private Window? playingWindow;
+    private bool interrupted;
     private volatile bool done;
 
     public async Task<double> Measure(string workload, bool playing, int pair, int items,
@@ -20,6 +24,8 @@ internal sealed class AmbientSample(AmbientOverlay art)
         using var process = Process.GetCurrentProcess();
         using var timer = new System.Threading.Timer(Probe);
         var dispatcher = art.Dispatcher;
+        if (playing)
+            playingWindow = Window.GetWindow(art) ?? throw new InvalidOperationException("No benchmark window.");
         GC.Collect();
         GC.WaitForPendingFinalizers();
         GC.Collect();
@@ -45,7 +51,7 @@ internal sealed class AmbientSample(AmbientOverlay art)
         var bytes = GC.GetTotalAllocatedBytes(true) - allocated;
         var cpuSeconds = (process.TotalProcessorTime - cpu).TotalSeconds;
         const double mib = 1 << 20;
-        if (playing != (count > 0) || (!playing && art.IsRunning))
+        if (interrupted || playing != (count > 0) || (!playing && art.IsRunning))
             throw new InvalidOperationException($"Playback mismatch during {workload}: {count} frames.");
         AmbientBenchmark.Print(new
         {
@@ -86,7 +92,14 @@ internal sealed class AmbientSample(AmbientOverlay art)
     private void Acknowledge()
     {
         if (!done)
+        {
             delays.Add(Stopwatch.GetElapsedTime(posted).TotalMilliseconds);
+            // A layout pass can legitimately stop the timer briefly. Reject
+            // changes to the window or playback instead of timing a partial run.
+            if (playingWindow is not null && (!art.IsVisible || playingWindow.WindowState == WindowState.Minimized ||
+                art.Mode != AmbientPlayback.Playing || art.Design != design))
+                interrupted = true;
+        }
         Volatile.Write(ref pending, 0);
     }
 

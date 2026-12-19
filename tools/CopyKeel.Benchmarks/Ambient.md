@@ -1,6 +1,6 @@
 # Measuring ambient animation costs
 
-Use Windows x64 with .NET 10, Windows animations enabled and high contrast off. Keep the benchmark window visible and uncovered. Use the same display, scaling, theme, power mode, hardware and local NTFS temp volume for both builds. Close other heavy workloads. CopyKeel creates an isolated application configuration and its own temporary data. The copy workload needs space for both 288 MiB trees plus staging and filesystem overhead.
+Use Windows x64 with .NET 10, Windows animations enabled and high contrast off. Keep the benchmark window visible and uncovered. Leave the controls alone and discard interrupted trials. Check frame counts and FPS for unexpected drops. Use the same display, scaling, theme, power mode, hardware and local NTFS temp volume for both builds. Close other heavy workloads. CopyKeel creates an isolated application configuration and its own temporary data. The copy workload needs space for both 288 MiB trees plus staging and filesystem overhead.
 
 Build once in Release and run the following commands from the repository root. These commands write newline-delimited JSON. Keep the output from each revision separate.
 
