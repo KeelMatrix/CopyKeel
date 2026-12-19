@@ -82,8 +82,10 @@ public sealed class SessionRefreshTests
         Assert.Equal(2, PlanBuilder.Build(session, Guid.NewGuid(), new(), 4096).Operations.Length);
     }
 
-    [Fact]
-    public void Sibling_rescan_drops_children_if_the_changed_folder_was_replaced()
+    [Theory]
+    [InlineData(10)]
+    [InlineData(30)]
+    public void Sibling_rescan_drops_children_if_the_folder_was_replaced(long timestamp)
     {
         var disk = new TestDisk();
         disk.Put(Original, "", 1, new("folder", DirectoryStamp), new("peer", FileStamp));
@@ -93,7 +95,7 @@ public sealed class SessionRefreshTests
         var session = service.Compare(Original, Backup, new(), Control(), new());
         var folder = session.Handle(Find(session, 0, "folder"));
         var nested = session.Handle(Find(session, folder.Id, "nested"));
-        disk.Put(Original, "", 1, new("folder", DirectoryStamp with { LastWriteTicks = 30 }), new("peer", FileStamp));
+        disk.Put(Original, "", 1, new("folder", DirectoryStamp with { LastWriteTicks = timestamp }), new("peer", FileStamp));
         disk.Put(Original, "folder", 4, new DiskEntry("nested", FileStamp));
         service.Rescan(session, Find(session, 0, "peer"), Control(), new());
         Assert.False(session.Contains(folder));

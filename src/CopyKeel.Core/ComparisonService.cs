@@ -448,8 +448,8 @@ public sealed class ComparisonService(IScanFileSystem fileSystem)
             var directory = source?.IsDirectory == true || destination?.IsDirectory == true;
             var prior = existing.GetValueOrDefault(name, -1);
             var replaced = false;
-            // A file rescan only lists its parent. Recheck changed sibling folders
-            // whose children we would retain without opening them in ScanFolder.
+            // A file rescan only lists its parent. Before retaining discovered
+            // siblings, check their IDs even if a replacement copied the old time.
             if (prior >= 0 && folder.Levels == 1 && !invalidateBoundary && directory &&
                 scan == ScanState.Unscanned && result.Action != ProposedAction.Block)
             {
@@ -468,7 +468,7 @@ public sealed class ComparisonService(IScanFileSystem fileSystem)
                 }
 
                 bool Changed(Endpoint side, FileStamp? current, FileStamp? before, DirectoryIdentity? identity) =>
-                    current != before && identity.HasValue &&
+                    (current != before || session.FirstChild(prior) >= 0) && identity.HasValue &&
                     fileSystem.Probe(side, RelativePath.Join(folder.Path, name), control)?.Identity != identity;
             }
             if (prior >= 0)

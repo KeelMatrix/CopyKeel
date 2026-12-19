@@ -445,12 +445,14 @@ public sealed class ComparisonSession
             (backup is null || backup.Value.IsDirectory && identities.Backup.HasValue);
         var sameEntry = !replaceIdentity && typeMatches && name == previous.Name && flags == (previous.Flags & (HasOriginal | HasBackup)) &&
             (knownDirectory || original.GetValueOrDefault() == previous.Original && backup.GetValueOrDefault() == previous.Backup);
-        if (id >= 0 && previous.Result.Verification is VerificationState.Sha256Different or VerificationState.Revalidate)
+        if (id >= 0 && previous.Result.Verification is VerificationState.Sha256Match or VerificationState.Sha256Different or VerificationState.Revalidate)
         {
-            // A metadata-only merge cannot supersede a verified mismatch or
+            // A metadata-only merge cannot supersede a content comparison or
             // restore eligibility after interrupted verification.
             if (sameEntry && result.Verification == VerificationState.Metadata &&
-                (previous.Result.Status == ComparisonStatus.Unscanned || evidence.ContainsKey(id)))
+                (result.Action != ProposedAction.Block || result.ReplacementRestricted) &&
+                (previous.Result.Verification == VerificationState.Sha256Match ||
+                 previous.Result.Status == ComparisonStatus.Unscanned || evidence.ContainsKey(id)))
             {
                 result = previous.Result;
                 scan = previous.Scan;

@@ -203,6 +203,23 @@ public sealed class ComparisonTests
     }
 
     [Fact]
+    public void A_sibling_rescan_cannot_turn_a_verified_match_into_an_unchecked_replacement()
+    {
+        var disk = new TestDisk();
+        disk.Put(Source, "", new("matched", File with { LastWriteTicks = Now + TimeSpan.TicksPerMinute }), new("other", File));
+        disk.Put(Target, "", new DiskEntry("matched", File));
+        var service = new ComparisonService(disk);
+        var session = service.Compare(Source, Target, new(), Control, new());
+        var matched = Entry(session, "matched").Id;
+        service.Verify(session, [matched], Control, new());
+        Assert.Equal(VerificationState.Sha256Match, session.Get(matched).Result.Verification);
+        service.Rescan(session, Entry(session, "other").Id, Control, new());
+        Assert.Equal(2, disk.HashCount);
+        Assert.Equal(VerificationState.Sha256Match, session.Get(matched).Result.Verification);
+        Assert.Equal("other", Assert.Single(PlanBuilder.Build(session, Guid.NewGuid(), new(), 4096).Operations).RelativePath);
+    }
+
+    [Fact]
     public void A_metadata_rescan_cannot_drop_verified_evidence_or_reuse_it_for_another_entry()
     {
         var disk = new TestDisk();
