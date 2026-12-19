@@ -141,7 +141,7 @@ internal sealed partial class MainViewModel : Observable
         Add("Manual", _ => Manual(), () => Idle && ActiveProfile is not null);
         Add("NewProfile", _ => SaveProfile(true));
         Add("DeleteProfile", _ => DeleteProfile(), () => Idle && ActiveProfile is not null);
-        Add("Rebind", _ => SaveProfile(false, rebind: true), () => Idle && ActiveProfile is not null);
+        Add("Rebind", _ => RebindBackup(dialogs.Folder), () => Idle && ActiveProfile?.Destination is not null);
         Add("Import", _ => dialogs.OpenProfile() is { } file ? ImportProfile(file) : Task.CompletedTask);
         Add("ExportProfile", _ => ExportProfile(), () => Idle && ActiveProfile is not null);
         Add("ToggleFolder", item => ToggleFolder(item as ResultRow), ResultsReady);
@@ -1319,10 +1319,50 @@ internal sealed partial class MainViewModel : Observable
         return lastReport;
     }
 
-    private async Task SaveProfile(bool create, bool rebind = false)
+    internal async Task RebindBackup(Func<string, string, string?> chooseFolder)
+    {
+        var saved = ActiveProfile!;
+        var path = backupTouched && !string.IsNullOrWhiteSpace(BackupPath) ? BackupPath :
+            chooseFolder($"Choose a new backup folder for {saved.Name}", BackupPath);
+        if (path is null)
+            return;
+
+        // Changing a binding must be possible without opening the previous drive.
+        // Check the saved original, even when the editor shows an unsaved path.
+        var target = await Track((operation, tracker) =>
+        {
+            var backup = disk.Identify(path.Trim());
+            WindowsFileSystem.ValidateRoots(disk.Identify(saved.OriginalPath), backup);
+            return (backup, details: disk.Details(backup));
+        }, heading: "Checking new backup location");
+        if (target.backup.Binding != saved.Destination)
+        {
+            if (!ConfirmDestination(saved, target.backup, target.details, onlyBinding: true))
+                return;
+            UpdateProfile(saved with { Destination = target.backup.Binding });
+            ClearSession();
+        }
+        ShowBackupPath(target.backup.DisplayPath);
+        ScheduleVolume();
+        Status = $"Backup location confirmed for {saved.Name}." + (IsModified ? " Other changes are still unsaved." : "");
+    }
+
+    private bool ConfirmDestination(Profile saved, Endpoint backup, VolumeDetails details, bool onlyBinding)
+    {
+        var prior = saved.Destination!;
+        var previous = displayedProfileBackup ?? $@"\{prior.RelativeRoot}";
+        return dialogs.Confirm("Change saved backup location",
+            $"{saved.Name}\n\nPrevious folder  {previous}\n{prior.Volume.FileSystem} · Serial {prior.Volume.Serial:X8} · {prior.Volume.Id}\n\n" +
+            $"New folder  {backup.DisplayPath}\n{VolumeLabel(details)} · Serial {details.Key.Serial:X8} · {details.Key.Id}\n\n" +
+            (onlyBinding ? "Only the backup location will be saved. Other edits will stay unsaved." :
+                "Updating this profile also saves your other edits."),
+            onlyBinding ? "Change location" : "Update profile");
+    }
+
+    private async Task SaveProfile(bool create)
     {
         var existing = create ? null : ActiveProfile;
-        var name = rebind ? existing?.Name : dialogs.Name(existing is null ? "Save new profile" : "Edit profile", existing?.Name ?? "Backup");
+        var name = dialogs.Name(existing is null ? "Save new profile" : "Edit profile", existing?.Name ?? "Backup");
         if (name is null)
             return;
         var paths = (OriginalPath, BackupPath);
@@ -1336,9 +1376,8 @@ internal sealed partial class MainViewModel : Observable
             WindowsFileSystem.ValidateRoots(original, backup);
             return (original, backup, disk.Details(backup));
         }, heading: "Checking folders");
-        if (existing?.Destination is { } prior && target.backup.Binding != prior && !dialogs.Confirm("Rebind backup volume",
-            $"Profile {name}\n\nReplacement location  {target.backup.DisplayPath}\n{VolumeLabel(target.Item3)}\n\nFuture comparisons will use this volume and folder.",
-            "Rebind profile"))
+        if (existing?.Destination is { } prior && target.backup.Binding != prior &&
+            !ConfirmDestination(existing, target.backup, target.Item3, onlyBinding: false))
             return;
         var profile = (existing ?? new Profile()) with
         {
@@ -1349,7 +1388,7 @@ internal sealed partial class MainViewModel : Observable
         if (existing is null)
             ActiveProfile = profile;
         NotifyConfiguration();
-        if (rebind || (existing is not null && existing.Destination != profile.Destination))
+        if (existing is not null && existing.Destination != profile.Destination)
             ClearSession();
         ShowBackupPath(target.backup.DisplayPath);
         ShowVolume(target.Item3);
