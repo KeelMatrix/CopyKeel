@@ -110,6 +110,33 @@ public sealed class ComparisonSession
             n.SelectedCount, n.CandidateCount, n.Detail);
     }
 
+    // Sorting calls this many times per result. Read only the requested field from each stored node.
+    internal int CompareField(int left, int right, ResultField field)
+    {
+        ref readonly var a = ref At(left);
+        ref readonly var b = ref At(right);
+        return field switch
+        {
+            ResultField.OriginalSize => CompareStamp(HasOriginal, a.Flags, b.Flags, a.Original.Size, b.Original.Size),
+            ResultField.BackupSize => CompareStamp(HasBackup, a.Flags, b.Flags, a.Backup.Size, b.Backup.Size),
+            ResultField.OriginalTime => CompareStamp(HasOriginal, a.Flags, b.Flags, a.Original.LastWriteTicks, b.Original.LastWriteTicks),
+            ResultField.BackupTime => CompareStamp(HasBackup, a.Flags, b.Flags, a.Backup.LastWriteTicks, b.Backup.LastWriteTicks),
+            ResultField.Status => (int)a.Result.Status - (int)b.Result.Status,
+            ResultField.Action => (int)a.Result.Action - (int)b.Result.Action,
+            ResultField.Verification => (int)a.Result.Verification - (int)b.Result.Verification,
+            ResultField.Scan => (int)a.Scan - (int)b.Scan,
+            ResultField.Path when a.Parent != b.Parent => StringComparer.OrdinalIgnoreCase.Compare(GetPath(left), GetPath(right)),
+            _ => StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name)
+        };
+
+        static int CompareStamp(byte mask, byte aFlags, byte bFlags, long first, long second)
+        {
+            if ((aFlags & bFlags & mask) != 0)
+                return first.CompareTo(second);
+            return (aFlags & mask) - (bFlags & mask);
+        }
+    }
+
     public bool Contains(int id) => (uint)id < (uint)nodes.Count && nodes[id].Name is not null;
     public NodeHandle Handle(int id) => Contains(id) ? new(id, nodes[id].Generation) : default;
     public bool Contains(NodeHandle handle) => handle.Generation != 0 && Contains(handle.Id) &&

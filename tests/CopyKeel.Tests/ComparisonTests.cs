@@ -273,6 +273,28 @@ public sealed class ComparisonTests
     }
 
     [Fact]
+    public void Sort_fields_distinguish_missing_sides_from_empty_files_and_keep_stable_ties()
+    {
+        var disk = new TestDisk();
+        var empty = File with { Size = 0, LastWriteTicks = 0 };
+        disk.Put(Source, "", new("both", File), new("one", empty), new("two", empty));
+        disk.Put(Target, "", new("both", empty), new("extra", File));
+        var session = new ComparisonService(disk).Compare(Source, Target, new(), Control, new());
+        foreach (var field in Enum.GetValues<ResultField>())
+        {
+            var query = new ResultQuery("", null, true, field, false);
+            var ids = query.Build(session, new HashSet<int>());
+            var ascending = ids.Select(id => session.Get(id).Name).ToArray();
+            Assert.Equal(4, ids.Length);
+            if (field is ResultField.OriginalSize or ResultField.OriginalTime)
+                Assert.Equal(["extra", "one", "two", "both"], ascending);
+            if (field is ResultField.BackupSize or ResultField.BackupTime)
+                Assert.Equal(["one", "two", "both", "extra"], ascending);
+            Assert.Equal(ids.Reverse(), (query with { Descending = true }).Build(session, new HashSet<int>()));
+        }
+    }
+
+    [Fact]
     public void Matching_entries_use_the_same_predicate_without_sorting_or_changing_hidden_children()
     {
         var disk = new TestDisk();

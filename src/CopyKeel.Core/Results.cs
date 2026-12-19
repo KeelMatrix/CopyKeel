@@ -103,21 +103,7 @@ public sealed record ResultQuery(string Search, ComparisonStatus? Status, bool F
 
     private int Compare(ComparisonSession session, int left, int right)
     {
-        var a = session.Get(left);
-        var b = session.Get(right);
-        var result = Sort switch
-        {
-            ResultField.Status => a.Result.Status.CompareTo(b.Result.Status),
-            ResultField.OriginalSize => Nullable.Compare(a.Original?.Size, b.Original?.Size),
-            ResultField.BackupSize => Nullable.Compare(a.Backup?.Size, b.Backup?.Size),
-            ResultField.OriginalTime => Nullable.Compare(a.Original?.LastWriteTicks, b.Original?.LastWriteTicks),
-            ResultField.BackupTime => Nullable.Compare(a.Backup?.LastWriteTicks, b.Backup?.LastWriteTicks),
-            ResultField.Action => a.Result.Action.CompareTo(b.Result.Action),
-            ResultField.Verification => a.Result.Verification.CompareTo(b.Result.Verification),
-            ResultField.Scan => a.Scan.CompareTo(b.Scan),
-            ResultField.Path when a.Parent != b.Parent => StringComparer.OrdinalIgnoreCase.Compare(session.GetPath(left), session.GetPath(right)),
-            _ => StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name)
-        };
+        var result = session.CompareField(left, right, Sort);
         if (result == 0)
             result = left.CompareTo(right);
         return Descending ? -Math.Sign(result) : result;
