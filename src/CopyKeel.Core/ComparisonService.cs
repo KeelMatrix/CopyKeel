@@ -1,8 +1,10 @@
 namespace CopyKeel.Core;
 
+public enum RefreshKind { Immediate, Extend, Recursive, Prepare, Rescan, Verify }
+
 public sealed class ComparisonService(IScanFileSystem fileSystem)
 {
-    private readonly record struct Folder(int Id, string Path, int Levels);
+    private readonly record struct Folder(int Id, string Path, int Levels, bool Verify = false);
     private readonly record struct FolderCursor(int NextSibling, string ParentPath, int Levels);
     private readonly record struct NamePair(int Original, int Backup, int OriginalEnd, int BackupEnd);
 
@@ -74,69 +76,115 @@ public sealed class ComparisonService(IScanFileSystem fileSystem)
         }
     }
 
-    public void Extend(ComparisonSession session, int root, OperationControl control, ProgressTracker progress)
-    {
-        var boundaries = session.Traverse(root, includeRoot: true).Where(id =>
-        {
-            var entry = session.Get(id);
-            return CanScan(entry) && entry.Scan is (ScanState.Unscanned or ScanState.Failed);
-        }).Select(session.Handle).ToArray();
-        foreach (var handle in boundaries)
-            if (session.Contains(handle))
-                Scan(session, handle.Id, 1, control, progress);
-    }
+    public void Extend(ComparisonSession session, int root, OperationControl control, ProgressTracker progress) =>
+        Refresh(session, [session.Handle(root)], RefreshKind.Extend, control, progress);
 
-    public void Rescan(ComparisonSession session, int item, OperationControl control, ProgressTracker progress)
-    {
-        using var worker = control.EnterWorker();
-        if (item == 0)
-            Scan(session, 0, session.Options.Depth ?? int.MaxValue, control, progress);
-        else
-        {
-            var before = session.Get(item);
-            if (before.IsDirectory)
-                Scan(session, item, 1, control, progress);
-            else
-            {
-                var parent = before.Parent;
-                var folder = new Folder(parent, session.GetPath(parent), 1);
-                var exclusions = new Exclusions(session.Options.Exclusions);
-                var ancestor = session.Get(parent).Parent;
-                try
-                {
-                    if (parent == 0 || RefreshNode(session, folder, exclusions, control))
-                        ScanBranch(session, folder, exclusions, control, progress, null, refreshBoundary: false);
-                }
-                finally
-                {
-                    session.Changed(session.Contains(parent) ? parent : ancestor);
-                }
-            }
-        }
-    }
+    public void Rescan(ComparisonSession session, int item, OperationControl control, ProgressTracker progress) =>
+        Refresh(session, [session.Handle(item)], RefreshKind.Rescan, control, progress);
 
     public void Verify(ComparisonSession session, IEnumerable<int> ids, OperationControl control, ProgressTracker progress)
+        => Refresh(session, ids.Select(session.Handle), RefreshKind.Verify, control, progress);
+
+    public void Refresh(ComparisonSession session, IEnumerable<NodeHandle> items, RefreshKind kind,
+        OperationControl control, ProgressTracker progress)
     {
         using var worker = control.EnterWorker();
-        var targets = ids.Distinct().Where(session.Contains).Select(session.Handle).ToArray();
+        var selected = new HashSet<NodeHandle>();
+        foreach (var handle in items)
+        {
+            control.Checkpoint();
+            if (session.Contains(handle))
+                selected.Add(handle);
+        }
+        var recursive = kind is RefreshKind.Recursive or RefreshKind.Prepare or RefreshKind.Verify;
+        var targets = new HashSet<NodeHandle>();
+        foreach (var handle in selected)
+        {
+            control.Checkpoint();
+            var entry = session.Get(handle.Id);
+            if ((recursive || kind == RefreshKind.Extend) && HasSelectedAncestor(entry.Parent))
+                continue;
+            if (kind == RefreshKind.Extend)
+            {
+                foreach (var id in session.Traverse(handle.Id, includeRoot: true))
+                {
+                    control.Checkpoint();
+                    var child = session.Get(id);
+                    if (CanScan(child) && child.Scan is ScanState.Unscanned or ScanState.Failed)
+                        targets.Add(session.Handle(id));
+                }
+            }
+            else if (kind == RefreshKind.Rescan && !CanScan(entry) && entry.Parent >= 0)
+                targets.Add(session.Handle(entry.Parent));
+            else if (CanScan(entry) || kind == RefreshKind.Verify && CanVerify(entry))
+                targets.Add(handle);
+        }
+        if (targets.Count == 0)
+            return;
+        var exclusions = new Exclusions(session.Options.Exclusions);
         var tolerance = TimeSpan.FromMilliseconds(session.Options.ToleranceMilliseconds).Ticks;
+        var stale = new HashSet<int>();
         try
         {
-            foreach (var handle in targets)
+            // Process shallow listings first so a refreshed ancestor can invalidate
+            // stale handles before their children are examined or removed.
+            IEnumerable<NodeHandle> work = kind is RefreshKind.Rescan or RefreshKind.Immediate
+                ? targets.OrderBy(handle => session.Get(handle.Id).Depth) : targets;
+            foreach (var handle in work)
             {
                 control.Checkpoint();
                 if (!session.Contains(handle))
                     continue;
                 var item = session.Get(handle.Id);
-                if (item is { Scan: not ScanState.Excluded, IsDirectory: false, Original: not null, Backup: not null } &&
-                    item.Original.Value.Link is null && item.Backup.Value.Link is null &&
-                    item.Result.Action is not (ProposedAction.Block or ProposedAction.Report))
+                if (stale.Count > 0 && HasMissingAncestor(item.Parent))
+                    continue;
+                if (kind == RefreshKind.Verify && CanVerify(item))
+                {
                     VerifyFile(session, item, session.GetPath(handle.Id), tolerance, control, progress);
+                    progress.AddCompared(1);
+                    continue;
+                }
+                if (!CanScan(item))
+                    continue;
+                var parentOnly = kind == RefreshKind.Rescan && !selected.Contains(handle);
+                var levels = recursive ? int.MaxValue : kind == RefreshKind.Rescan && handle.Id == 0 && !parentOnly
+                    ? session.Options.Depth ?? int.MaxValue : 1;
+                var folder = new Folder(handle.Id, session.GetPath(handle.Id), levels, kind == RefreshKind.Verify);
+                try
+                {
+                    if (handle.Id == 0 || RefreshNode(session, folder, exclusions, control, stale))
+                        ScanBranch(session, folder, exclusions, control, progress, null, refreshBoundary: !parentOnly);
+                }
+                catch (OperationCanceledException) when (session.Contains(handle.Id))
+                {
+                    session.MarkDirectoryUnscanned(handle.Id);
+                    throw;
+                }
             }
         }
         finally
         {
+            // Batch removals and recompute ancestors once, including after cancellation.
+            session.RemoveMissing(stale);
             session.Changed(0);
+        }
+        if (kind == RefreshKind.Prepare)
+            session.Select(targets.Where(session.Contains).Select(handle => handle.Id), true, subtree: true);
+
+        bool HasSelectedAncestor(int parent)
+        {
+            for (; parent >= 0; parent = session.Get(parent).Parent)
+                if (selected.Contains(session.Handle(parent)))
+                    return true;
+            return false;
+        }
+
+        bool HasMissingAncestor(int parent)
+        {
+            for (; parent >= 0; parent = session.Get(parent).Parent)
+                if (stale.Contains(parent))
+                    return true;
+            return false;
         }
     }
 
@@ -167,7 +215,7 @@ public sealed class ComparisonService(IScanFileSystem fileSystem)
                 var entry = session.Get(id);
                 if (CanScan(entry))
                 {
-                    work = new Folder(id, RelativePath.Join(cursor.ParentPath, entry.Name), cursor.Levels);
+                    work = new Folder(id, RelativePath.Join(cursor.ParentPath, entry.Name), cursor.Levels, root.Verify);
                     break;
                 }
             }
@@ -237,7 +285,8 @@ public sealed class ComparisonService(IScanFileSystem fileSystem)
         }
     }
 
-    private bool RefreshNode(ComparisonSession session, Folder folder, Exclusions exclusions, OperationControl control)
+    private bool RefreshNode(ComparisonSession session, Folder folder, Exclusions exclusions, OperationControl control,
+        HashSet<int>? missing = null)
     {
         try
         {
@@ -245,7 +294,10 @@ public sealed class ComparisonService(IScanFileSystem fileSystem)
             var backup = fileSystem.Probe(session.Backup, folder.Path, control);
             if (!original.HasValue && !backup.HasValue)
             {
-                session.Remove(folder.Id);
+                if (missing is null)
+                    session.Remove(folder.Id);
+                else
+                    missing.Add(folder.Id);
                 return false;
             }
             var item = session.Get(folder.Id);
@@ -398,13 +450,9 @@ public sealed class ComparisonService(IScanFileSystem fileSystem)
             if (kept.HasValue)
                 session.SetDirectoryIdentities(id, null, kept);
             children.Add(id);
-            if (!directory && result.Action is not (ProposedAction.Block or ProposedAction.Skip) &&
-                source.HasValue && destination.HasValue && source.Value.Link is null && destination.Value.Link is null &&
-                source.Value.Size == destination.Value.Size &&
-                session.Options.Mode != ComparisonMode.Fast)
-                toHash.Add(id);
-            else if (session.Options.Mode != ComparisonMode.Fast && result.Status == ComparisonStatus.ProbablyIdentical &&
-                (session.Options.Mode == ComparisonMode.Strict || source!.Value.LastWriteTicks != destination!.Value.LastWriteTicks))
+            if (!directory && (folder.Verify || session.Options.Mode != ComparisonMode.Fast) &&
+                CanVerify(session.Get(id)) && (folder.Verify || source!.Value.Size == destination!.Value.Size &&
+                (session.Options.Mode == ComparisonMode.Strict || source.Value.LastWriteTicks != destination.Value.LastWriteTicks)))
                 toHash.Add(id);
         }
 
@@ -539,6 +587,10 @@ public sealed class ComparisonService(IScanFileSystem fileSystem)
 
     private static bool CanScan(ComparisonEntry item) => item.IsDirectory &&
         item.Result.Action != ProposedAction.Block && item.Scan != ScanState.Excluded;
+
+    private static bool CanVerify(ComparisonEntry entry) =>
+        entry is { Scan: not ScanState.Excluded, IsDirectory: false, Original: { Reparse: false }, Backup: { Reparse: false } } &&
+        entry.Result.Action is not (ProposedAction.Block or ProposedAction.Report);
 
     internal static bool IsFileError(Exception failure) => failure is IOException or UnauthorizedAccessException or ArgumentException;
 }

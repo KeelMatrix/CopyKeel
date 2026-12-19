@@ -10,6 +10,111 @@ public sealed class SessionRefreshTests
     private static readonly FileStamp DirectoryStamp = new(0, 10, FileAttributes.Directory);
     private static readonly FileStamp FileStamp = new(10, 10, FileAttributes.Normal);
 
+    [Theory]
+    [InlineData(ComparisonMode.Fast)]
+    [InlineData(ComparisonMode.Smart)]
+    [InlineData(ComparisonMode.Strict)]
+    public void Verify_refreshes_overlapping_folders_once_and_rechecks_each_matching_pair(ComparisonMode mode)
+    {
+        var disk = new TestDisk();
+        foreach (var side in new[] { Original, Backup })
+        {
+            disk.Put(side, "", 1, new DiskEntry("photos", DirectoryStamp));
+            disk.Put(side, "photos", 2, new("same", FileStamp), new("sub", DirectoryStamp));
+            disk.Put(side, @"photos\sub", 3, new DiskEntry("different-time", side == Original
+                ? FileStamp with { LastWriteTicks = TimeSpan.TicksPerMinute } : FileStamp));
+        }
+        var service = new ComparisonService(disk);
+        var session = service.Compare(Original, Backup, new() { Mode = mode }, Control(), new());
+        var items = session.Traverse().Select(session.Handle).Reverse().ToArray();
+        for (var repeat = 0; repeat < 2; repeat++)
+        {
+            disk.Listed.Clear();
+            disk.Hashed.Clear();
+            disk.Rechecked.Clear();
+            service.Refresh(session, items, RefreshKind.Verify, Control(), new());
+            Assert.Equal(new[] { "photos", "photos", @"photos\sub", @"photos\sub" }, disk.Listed);
+            Assert.Equal(new[] { @"photos\same", @"photos\same", @"photos\sub\different-time", @"photos\sub\different-time" }, disk.Hashed);
+            Assert.Equal(disk.Hashed, disk.Rechecked);
+            Assert.Equal(2, session.Summarize()[ComparisonStatus.ContentIdentical]);
+        }
+        disk.ChangeAfterHash = true;
+        service.Refresh(session, items, RefreshKind.Verify, Control(), new());
+        Assert.Equal(2, session.Summarize()[ComparisonStatus.Error]);
+        Assert.Equal(0, session.Summarize()[ComparisonStatus.ContentIdentical]);
+    }
+
+    [Fact]
+    public void One_file_rescan_per_parent_preserves_unrelated_discovered_subtrees_and_skips_stale_handles()
+    {
+        var disk = new TestDisk();
+        var files = Enumerable.Range(0, 500).Select(i => new DiskEntry($"item-{i}", FileStamp)).ToArray();
+        disk.Put(Original, "", 1, [.. files, new("folder", DirectoryStamp)]);
+        disk.Put(Original, "folder", 2, new DiskEntry("nested", FileStamp));
+        disk.Put(Backup, "", 3);
+        var service = new ComparisonService(disk);
+        var session = service.Compare(Original, Backup, new(), Control(), new());
+        var items = session.Children(0).Where(id => !session.Get(id).IsDirectory).Select(session.Handle).ToArray();
+        var nested = session.Handle(Find(session, Find(session, 0, "folder"), "nested"));
+        session.Select([nested.Id], false);
+        disk.Put(Original, "", 1, new DiskEntry("folder", DirectoryStamp));
+        disk.Listed.Clear();
+        service.Refresh(session, items, RefreshKind.Rescan, Control(), new());
+        Assert.Equal(new[] { "", "" }, disk.Listed);
+        Assert.True(session.Contains(nested));
+        Assert.False(session.Get(nested.Id).Selected);
+        Assert.Equal(1, session.Summarize()[ComparisonStatus.New]);
+        var revision = session.Revision;
+        service.Refresh(session, items, RefreshKind.Rescan, Control(), new());
+        Assert.Equal(revision, session.Revision);
+        Assert.Equal(2, disk.Listed.Count);
+    }
+
+    [Fact]
+    public void Extending_a_wide_boundary_updates_the_session_once_even_when_folders_disappear()
+    {
+        var disk = new TestDisk();
+        var folders = Enumerable.Range(0, 1024).Select(i => new DiskEntry($"folder-{i:D4}", DirectoryStamp)).ToArray();
+        disk.Put(Original, "", 1, folders);
+        disk.Put(Backup, "", 2);
+        var service = new ComparisonService(disk);
+        var session = service.Compare(Original, Backup, new() { Depth = 1 }, Control(), new());
+        var revision = session.Revision;
+        Assert.Equal(1024, session.Summarize()[ComparisonStatus.Unscanned]);
+        var kept = folders.Where((_, i) => i % 2 == 0).ToArray();
+        disk.Put(Original, "", 1, kept);
+        foreach (var folder in kept)
+            disk.Put(Original, folder.Name, 3, new DiskEntry("item", FileStamp));
+        disk.Listed.Clear();
+        service.Extend(session, 0, Control(), new());
+        Assert.Equal(revision + 1, session.Revision);
+        Assert.Equal(kept.Length, disk.Listed.Count);
+        Assert.Equal(kept.Length, session.Children(0).Count());
+        Assert.True(session.Summarize().Complete);
+        Assert.Equal(kept.Length, session.Summarize()[ComparisonStatus.New]);
+        Assert.Equal(new SelectionTotals(kept.Length, kept.Length, kept.Length * FileStamp.Size), session.Selection);
+    }
+
+    [Fact]
+    public void Cancelled_extension_leaves_consistent_partial_totals_and_revokes_the_old_plan()
+    {
+        var disk = new TestDisk();
+        disk.Put(Original, "", 1, new("a", DirectoryStamp), new("b", DirectoryStamp));
+        disk.Put(Backup, "", 2);
+        disk.Put(Original, "a", 3, new DiskEntry("first", FileStamp));
+        disk.Put(Original, "b", 4, new DiskEntry(".copykeel-tmp-cancel", FileStamp));
+        var service = new ComparisonService(disk);
+        var session = service.Compare(Original, Backup, new() { Depth = 1 }, Control(), new());
+        var plan = PlanBuilder.Build(session, Guid.NewGuid(), new(), 4096);
+        using var cancelled = new CancellationTokenSource();
+        disk.OnOwnershipCheck = cancelled.Cancel;
+        Assert.ThrowsAny<OperationCanceledException>(() => service.Extend(session, 0, new(cancelled.Token), new()));
+        Assert.False(plan.Matches(session));
+        Assert.False(session.Summarize().Complete);
+        Assert.Equal(1, session.Summarize()[ComparisonStatus.Unscanned]);
+        Assert.Equal(new SelectionTotals(1, 2, FileStamp.Size), session.Selection);
+    }
+
     [Fact]
     public void On_demand_scan_probes_both_sides_and_refreshes_appeared_deleted_and_changed_types()
     {
@@ -208,6 +313,8 @@ public sealed class SessionRefreshTests
         private readonly Dictionary<(Endpoint, string), (DirectoryIdentity Identity, DiskEntry[] Entries)> directories = [];
         public List<string> Listed { get; } = [];
         public List<string> Hashed { get; } = [];
+        public List<string> Rechecked { get; } = [];
+        public bool ChangeAfterHash { get; set; }
         public HashSet<string> Managed { get; } = [];
         public Action? OnOwnershipCheck { get; set; }
 
@@ -238,6 +345,14 @@ public sealed class SessionRefreshTests
         }
 
         public FileStamp ReadStamp(Endpoint root, string relative) => Probe(root, relative, Control())!.Value.Stamp;
+
+        public FileStamp ReadStamp(Endpoint root, string relative, DirectoryIdentity? parent)
+        {
+            Assert.Equal(directories[(root, RelativePath.Parent(relative))].Identity, parent);
+            Rechecked.Add(relative);
+            var stamp = ReadStamp(root, relative);
+            return ChangeAfterHash ? stamp with { Size = stamp.Size + 1 } : stamp;
+        }
 
         public byte[] Hash(Endpoint root, string relative, FileStamp expected, OperationControl control, Action<int>? bytes = null)
         {
