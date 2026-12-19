@@ -55,10 +55,22 @@ public sealed class WindowsFileSystem(RecoveryStore? recovery = null) : IScanFil
     {
         RelativePath.Validate(name);
         var (_, drive, relative) = LocalPath(originalPath);
-        using var directory = OpenVolume(drive, expected: null);
-        var root = WindowsNative.Volume(directory.Handle).Key.Id;
+        var binding = ResolveExistingPrefix(drive, relative);
+        var original = Path.Combine(binding.Volume.Id + "\\", binding.RelativeRoot).TrimEnd('\\');
+        var file = Path.Combine(destination.CanonicalPath, name);
+        if (file.Equals(original, StringComparison.OrdinalIgnoreCase) ||
+            file.StartsWith(original + "\\", StringComparison.OrdinalIgnoreCase) ||
+            original.StartsWith(file + "\\", StringComparison.OrdinalIgnoreCase))
+            throw new SafetyException("Choose a file outside the original folders.");
+    }
+
+    internal static VolumeBinding ResolveExistingPrefix(string drive, string relative, VolumeKey? expected = null)
+    {
+        using var directory = OpenVolume(drive, expected);
+        var volume = WindowsNative.Volume(directory.Handle).Key;
+        var root = volume.Id;
         if (!string.Equals(directory.Canonical.TrimEnd('\\'), root, StringComparison.OrdinalIgnoreCase))
-            throw new SafetyException("The original uses a substituted drive or volume alias.");
+            throw new SafetyException("The protected folder uses a substituted drive or volume alias.");
         var parts = relative.Split('\\', StringSplitOptions.RemoveEmptyEntries);
         var index = 0;
         for (; index < parts.Length; index++)
@@ -73,13 +85,9 @@ public sealed class WindowsFileSystem(RecoveryStore? recovery = null) : IScanFil
         }
         var canonical = directory.Canonical;
         if (!canonical.StartsWith(root + "\\", StringComparison.OrdinalIgnoreCase))
-            throw new SafetyException("The original is outside the directly mounted volume.");
-        var original = Path.Combine(canonical, string.Join("\\", parts, index, parts.Length - index)).TrimEnd('\\');
-        var file = Path.Combine(destination.CanonicalPath, name);
-        if (file.Equals(original, StringComparison.OrdinalIgnoreCase) ||
-            file.StartsWith(original + "\\", StringComparison.OrdinalIgnoreCase) ||
-            original.StartsWith(file + "\\", StringComparison.OrdinalIgnoreCase))
-            throw new SafetyException("Choose a file outside the original folders.");
+            throw new SafetyException("The protected folder is outside the directly mounted volume.");
+        var path = Path.Combine(canonical, string.Join("\\", parts, index, parts.Length - index));
+        return new(volume, path[(root.Length + 1)..].TrimEnd('\\'));
     }
 
     public Endpoint Resolve(VolumeBinding binding)
@@ -113,14 +121,8 @@ public sealed class WindowsFileSystem(RecoveryStore? recovery = null) : IScanFil
 
     public static void ValidateRoots(Endpoint original, Endpoint backup)
     {
-        if (original.Volume.Id.Equals(backup.Volume.Id, StringComparison.OrdinalIgnoreCase) &&
-            (original.RootId == backup.RootId || Contains(original.RelativeRoot, backup.RelativeRoot) ||
-             Contains(backup.RelativeRoot, original.RelativeRoot)))
+        if (original.Overlaps(backup))
             throw new SafetyException("Original and backup directories must be distinct and may not overlap.");
-
-        static bool Contains(string ancestor, string child) => ancestor.Length == 0 ||
-            ancestor.Equals(child, StringComparison.OrdinalIgnoreCase) ||
-            child.StartsWith(ancestor + "\\", StringComparison.OrdinalIgnoreCase);
     }
 
     public VolumeDetails Details(Endpoint endpoint)
@@ -196,7 +198,7 @@ public sealed class WindowsFileSystem(RecoveryStore? recovery = null) : IScanFil
             if (child is null)
                 return null;
             var info = WindowsNative.InspectLinkAware(child);
-            return new(info.Stamp, IdentityOf(info));
+            return new(info.Stamp, IdentityOf(info)) { Changed = info.Changed };
         }
         catch (DirectoryNotFoundException)
         {
