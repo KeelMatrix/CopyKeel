@@ -83,8 +83,10 @@
                                                FontWeight="SemiBold"
                                                Foreground="{Binding BorderBrush, RelativeSource={RelativeSource AncestorType=Border}}"
                                                AutomationProperties.LiveSetting="Polite"/>
-                                    <TextBlock Text="{Binding Banner.Detail}" TextWrapping="Wrap"
-                                               Style="{StaticResource Caption}" Margin="0,2,0,0"/>
+                                    <ScrollViewer MaxHeight="64" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                                        <TextBlock Text="{Binding Banner.Detail}" TextWrapping="Wrap"
+                                                   Style="{StaticResource Caption}" Margin="0,2,0,0"/>
+                                    </ScrollViewer>
                                 </StackPanel>
                             </DockPanel>
                         </Border>
@@ -178,7 +180,8 @@
                                     </DataTemplate>
                                 </DataGridTemplateColumn.CellTemplate>
                             </DataGridTemplateColumn>
-                            <DataGridTemplateColumn Header="Name" Width="218" MinWidth="154" SortMemberPath="Name">
+                            <DataGridTemplateColumn Header="Name" Width="218" MinWidth="154" SortMemberPath="Name"
+                                                    ClipboardContentBinding="{Binding Name}">
                                 <DataGridTemplateColumn.CellTemplate>
                                     <DataTemplate>
                                         <DockPanel Margin="{Binding Indent}">
@@ -288,16 +291,16 @@
                                       VerticalScrollBarVisibility="Auto" DataContext="{Binding SelectedItem, ElementName=ReportGrid}">
                             <StackPanel>
                                 <TextBox Text="{Binding Path, Mode=OneWay}" IsReadOnly="True" Background="Transparent" BorderThickness="0"
-                                 TextWrapping="Wrap" Padding="2,1" MinHeight="0" VerticalScrollBarVisibility="Auto" FontWeight="SemiBold"
+                                         TextWrapping="Wrap" Padding="2,1" MinHeight="0" FontWeight="SemiBold"
                                          AutomationProperties.Name="Affected path"/>
                                 <TextBox Text="{Binding Guidance, Mode=OneWay}" IsReadOnly="True" Background="Transparent" BorderThickness="0"
-                                 TextWrapping="Wrap" Padding="2,1" MinHeight="0" VerticalScrollBarVisibility="Auto"
+                                         TextWrapping="Wrap" Padding="2,1" MinHeight="0"
                                          AutomationProperties.Name="Problem and next step"/>
                                 <Expander Header="Technical details" Margin="0,5,0,0">
                                     <StackPanel>
                                         <TextBlock Text="{Binding Phase}" Style="{StaticResource Caption}"/>
                                         <TextBox Text="{Binding Message, Mode=OneWay}" IsReadOnly="True" Background="Transparent" BorderThickness="0"
-                                 TextWrapping="Wrap" Padding="2,1" MinHeight="0" VerticalScrollBarVisibility="Auto"
+                                                 TextWrapping="Wrap" Padding="2,1" MinHeight="0"
                                                  AutomationProperties.Name="Original message"/>
                                     </StackPanel>
                                 </Expander>
@@ -463,7 +466,7 @@
                         <TextBlock Text="{Binding OptionsText}" Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="0,5,0,0"/>
                     </StackPanel>
                 </ScrollViewer>
-                <Grid Margin="12" Visibility="{Binding HasProgress, Converter={StaticResource VisibleWhenTrue}}">
+                <Grid x:Name="ProgressPanel" Margin="12" Visibility="{Binding HasProgress, Converter={StaticResource VisibleWhenTrue}}">
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto"/>
                         <RowDefinition Height="*"/>
@@ -478,7 +481,7 @@
                                    ToolTip="{Binding ProgressCounts}"/>
                         <TextBlock Text="{Binding ProgressTiming}" TextWrapping="Wrap" MinHeight="38" Margin="0,3,0,0"
                                    ToolTip="{Binding ProgressTiming}"/>
-                        <TextBlock x:Name="ProgressCurrentPath" Text="{Binding ProgressPath}" TextTrimming="CharacterEllipsis"
+                        <TextBlock x:Name="ProgressCurrentPath" Text="{Binding CurrentItemName}" TextTrimming="CharacterEllipsis"
                                    ToolTip="{Binding ProgressPath}" Style="{StaticResource Caption}" Height="20"
                                    AutomationProperties.Name="Current path"/>
                         <UniformGrid Columns="2" Margin="0,8,0,12">

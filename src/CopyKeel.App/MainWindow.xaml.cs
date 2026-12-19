@@ -4,7 +4,6 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Input;
-using System.Windows.Media;
 using System.Windows.Threading;
 using CopyKeel.Core;
 using CopyKeel.Infrastructure;
@@ -16,7 +15,7 @@ public partial class MainWindow : Window
     private readonly MainViewModel model;
     private bool restoringGrid;
     private GridContext? priorGrid;
-    private sealed record GridContext(Guid Session, HashSet<NodeHandle> Highlighted, NodeHandle? Current,
+    private sealed record GridContext(Guid Session, HashSet<NodeHandle> Highlighted, NodeHandle? Current, NodeHandle Top,
         DataGridColumn? Column, double Vertical, double Horizontal, bool HadFocus);
 
     public MainWindow() : this(new LocalState()) { }
@@ -138,7 +137,8 @@ public partial class MainWindow : Window
 
     private void Path_Drop(object sender, DragEventArgs e)
     {
-        if (model.Idle && e.Data.GetData(DataFormats.FileDrop) is string[] { Length: 1 } paths && Directory.Exists(paths[0]))
+        // The same asynchronous path validation handles typing, browsing and drops.
+        if (model.Idle && e.Data.GetData(DataFormats.FileDrop) is string[] { Length: 1 } paths)
         {
             if (ReferenceEquals(sender, OriginalPathBox))
                 model.OriginalPath = paths[0];
@@ -221,9 +221,11 @@ public partial class MainWindow : Window
         if (ResultGrid.Items.Count > 0 && ResultGrid.Items[0] is ResultRow first)
         {
             var selected = ResultGrid.SelectedItems.OfType<ResultRow>().Select(row => row.Handle).ToHashSet();
+            var top = (ResultRow)ResultGrid.Items[Math.Clamp((int)(scroll?.VerticalOffset ?? 0), 0, ResultGrid.Items.Count - 1)];
             if (selected.Count != 0 || priorGrid is null || priorGrid.Session != first.Session)
                 priorGrid = new(first.Session, selected, (ResultGrid.CurrentItem as ResultRow)?.Handle,
-                    ResultGrid.CurrentColumn, scroll?.VerticalOffset ?? 0, scroll?.HorizontalOffset ?? 0, ResultGrid.IsKeyboardFocusWithin);
+                    top.Handle, ResultGrid.CurrentColumn, scroll?.VerticalOffset ?? 0, scroll?.HorizontalOffset ?? 0,
+                    ResultGrid.IsKeyboardFocusWithin);
         }
         ResultGrid.ItemsSource = next;
         if (!model.HasComparison)
@@ -231,18 +233,26 @@ public partial class MainWindow : Window
         if (priorGrid is not { } saved || next.Count == 0 || next[0].Session != saved.Session)
             return;
         ResultRow? current = null;
-        foreach (var row in next)
+        int? topIndex = null;
+        for (var i = 0; i < next.Count; i++)
         {
+            var row = next[i];
+            if (row.Handle == saved.Top)
+                topIndex = i;
             if (!saved.Highlighted.Contains(row.Handle))
                 continue;
             ResultGrid.SelectedItems.Add(row);
             if (row.Handle == saved.Current)
                 current = row;
         }
+        scroll?.ScrollToHorizontalOffset(saved.Horizontal);
+        if (topIndex is { } index)
+            scroll?.ScrollToVerticalOffset(index);
         if (ResultGrid.SelectedItems.Count > 0)
         {
-            scroll?.ScrollToHorizontalOffset(saved.Horizontal);
-            scroll?.ScrollToVerticalOffset(saved.Vertical);
+            model.Highlight(ResultGrid.SelectedItems.OfType<ResultRow>());
+            if (topIndex is null)
+                scroll?.ScrollToVerticalOffset(saved.Vertical);
             if (current is not null && saved.Column is { } column)
             {
                 ResultGrid.CurrentCell = new(current, column);
@@ -317,12 +327,12 @@ public partial class MainWindow : Window
             model.RunCommand(e.SystemKey == Key.PageUp ? "Previous" : "Next");
             e.Handled = true;
         }
-        else if (ResultGrid.IsKeyboardFocusWithin && Keyboard.FocusedElement is not ButtonBase && e.Key == Key.Space)
+        else if (InTable(e) && e.Key == Key.Space)
         {
             model.RunCommand("ToggleRows");
             e.Handled = true;
         }
-        else if (ResultGrid.IsKeyboardFocusWithin && Keyboard.FocusedElement is not ButtonBase &&
+        else if (InTable(e) &&
             e.Key == Key.Enter && Keyboard.Modifiers == ModifierKeys.None && ResultGrid.SelectedItem is ResultRow row)
         {
             if (row.CanExpand)
@@ -331,5 +341,8 @@ public partial class MainWindow : Window
                 model.RunCommand("ReviewRow", row);
             e.Handled = true;
         }
+
+        bool InTable(KeyEventArgs key) => ReferenceEquals(key.OriginalSource, ResultGrid) ||
+            ResultGrid.IsKeyboardFocusWithin && Keyboard.FocusedElement is not ButtonBase;
     }
 }

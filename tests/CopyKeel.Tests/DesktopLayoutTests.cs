@@ -1,6 +1,7 @@
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
+using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
@@ -28,6 +29,7 @@ internal static class DesktopLayoutTests
             Assert.True(window.ComparisonEmpty.IsVisible);
             Assert.False(window.ApplyButton.IsVisible);
             Assert.True(window.CompareButton.IsVisible);
+            Assert.Same(app.Resources["KeelAccent"], window.CompareButton.Background);
             await AssertColumnsScroll(window);
 
             Directory.CreateDirectory(Path.Combine(source, "Albums"));
@@ -63,13 +65,31 @@ internal static class DesktopLayoutTests
     {
         var table = window.ResultGrid;
         Assert.True(window.ApplyButton.IsVisible);
+        Assert.Same(window.FindResource("KeelAccent"), window.ApplyButton.Background);
+        Assert.NotSame(window.ApplyButton.Background, window.CompareButton.Background);
         Assert.False(vm.Commands["Rescan"].CanExecute(null));
         Assert.False(vm.Commands["Prepare"].CanExecute(null));
+        var scroll = Descendants(table).OfType<ScrollViewer>().First();
+        scroll.ScrollToVerticalOffset(12);
+        await Idle();
+        Assert.True(scroll.VerticalOffset > 0);
+        var originalOffset = scroll.VerticalOffset;
+        var previous = vm.Rows;
+        vm.Flat = true;
+        await Until(() => previous != vm.Rows);
+        await Idle();
+        Assert.Equal(originalOffset, scroll.VerticalOffset);
+        previous = vm.Rows;
+        vm.Flat = false;
+        await Until(() => previous != vm.Rows);
+        await Idle();
+        Assert.Equal(originalOffset, scroll.VerticalOffset);
+        scroll.ScrollToHome();
         var row = vm.Rows.First(item => item.Entry.Original?.IsDirectory == false);
         table.SelectedItem = row;
         Assert.True(vm.Commands["Rescan"].CanExecute(null));
         Assert.False(vm.Commands["Prepare"].CanExecute(null));
-        vm.RunCommand("ToggleRows");
+        Press(table, Key.Space);
         await Until(() => vm.Idle && row.Picked == false);
         Assert.Same(row, table.SelectedItem);
         Assert.Same(row, vm.Rows.Single(item => item.Handle == row.Handle));
@@ -98,6 +118,25 @@ internal static class DesktopLayoutTests
         Assert.False(vm.Commands["Prepare"].CanExecute(null));
         vm.RunCommand("ClearFilters");
         await Until(() => vm.Rows.Count == 100);
+        await Idle();
+        Assert.Equal(folder.Handle, Assert.IsType<ResultRow>(table.SelectedItem).Handle);
+        Assert.True(vm.Commands["Prepare"].CanExecute(null));
+        Press(table, Key.Enter);
+        await Until(() => vm.Idle && vm.Rows.Any(row => row.Name == "sunset.txt"));
+        Assert.True(vm.Rows.Single(row => row.Name == "Albums").Expanded);
+        vm.Search = "sunset";
+        await Until(() => vm.Rows.Count == 1);
+        vm.RunCommand("ClearFilters");
+        await Until(() => vm.Rows.Count == 100);
+        Assert.True(vm.Rows.Single(row => row.Name == "Albums").Expanded);
+
+        static void Press(DataGrid table, Key key)
+        {
+            var args = new KeyEventArgs(Keyboard.PrimaryDevice, PresentationSource.FromVisual(table), 0, key)
+                { RoutedEvent = Keyboard.PreviewKeyDownEvent };
+            table.RaiseEvent(args);
+            Assert.True(args.Handled);
+        }
     }
 
     private static async Task AssertColumnsScroll(MainWindow window)
@@ -122,8 +161,7 @@ internal static class DesktopLayoutTests
     private static async Task CheckProgressArea(MainWindow window)
     {
         var expander = window.ProgressDetailsExpander;
-        var panel = (Grid)expander.Parent;
-        panel.SetCurrentValue(UIElement.VisibilityProperty, Visibility.Visible);
+        window.ProgressPanel.SetCurrentValue(UIElement.VisibilityProperty, Visibility.Visible);
         window.SidebarActions.SetCurrentValue(UIElement.VisibilityProperty, Visibility.Collapsed);
         window.ControlsScroll.SetCurrentValue(UIElement.VisibilityProperty, Visibility.Collapsed);
         expander.IsExpanded = true;
@@ -157,10 +195,24 @@ internal static class DesktopLayoutTests
         }
         Assert.True(window.ResultGrid.ActualWidth > window.SidebarActions.ActualWidth);
         Assert.True(window.ResultGrid.ActualHeight > 95);
-        var view = window.Workspace;
+        Capture(window.Workspace, dpi, name);
+    }
+
+    public static void Capture(FrameworkElement view, int dpi, string name)
+    {
+        var surface = new DrawingVisual();
+        VisualTreeHelper.SetRootDpi(surface, new DpiScale(dpi / 96d, dpi / 96d));
+        var bounds = new Rect(view.RenderSize);
+        var brush = new VisualBrush(view)
+        {
+            ViewboxUnits = BrushMappingMode.Absolute,
+            Viewbox = new Rect((Point)VisualTreeHelper.GetOffset(view), view.RenderSize)
+        };
+        using (var draw = surface.RenderOpen())
+            draw.DrawRectangle(brush, null, bounds);
         var image = new RenderTargetBitmap((int)Math.Ceiling(view.ActualWidth * dpi / 96),
             (int)Math.Ceiling(view.ActualHeight * dpi / 96), dpi, dpi, PixelFormats.Pbgra32);
-        image.Render(view);
+        image.Render(surface);
         if (Environment.GetEnvironmentVariable("COPYKEEL_TEST_RENDER") is { Length: > 0 } destination)
         {
             var png = new PngBitmapEncoder();

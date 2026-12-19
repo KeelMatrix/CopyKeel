@@ -10,12 +10,14 @@ internal sealed partial class MainViewModel
     public bool HasComparison => session is not null;
     public bool HasProfile => ActiveProfile is not null;
     public bool ShowControls => !HasProgress;
+    public string CurrentItemName => ProgressPath.Length <= 32 ? ProgressPath : Path.GetFileName(Path.TrimEndingDirectorySeparator(ProgressPath));
     public bool ShowComparisonTools => HasComparison && ResultTab == 0;
     public bool ShowReportActions => HasReport && ResultTab == 1;
     public bool ShowSelection => HasComparison && !sessionApplied && ResultTab == 0;
     public bool ShowReviewAndCopy { get; private set; }
     public bool ShowPrepare => ShowSelection && highlighted is [var handle] &&
-        Rows.Any(row => row.Handle == handle && row.Entry.IsDirectory && row.Entry.Scan is ScanState.Unscanned or ScanState.Partial);
+        Rows.Any(row => row.Handle == handle && row.Entry is { IsDirectory: true, Original.IsDirectory: true,
+            Scan: ScanState.Unscanned or ScanState.Partial });
     public bool HasFilters => !string.IsNullOrWhiteSpace(Search) || Filter != Filters[0];
     public bool CanSwitchLayout => !HasFilters;
     public bool ShowCompareAll => Profiles.Count > 0 && !ShowReviewAndCopy;
