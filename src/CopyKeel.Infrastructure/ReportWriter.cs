@@ -30,7 +30,10 @@ public static class ReportWriter
     {
         if (!report.Plan.IsArchiveTransfer)
             PlannedPaths.RequireExportOutside(folder, report.Plan.Original);
-        var run = report.DryRun ? "Dry run" : report.Plan.IsArchiveTransfer ? "Saved version transfer" : "Backup run";
+        if (report.Plan.Restore.HasValue)
+            PlannedPaths.RequireExportOutside(folder, report.Plan.Backup);
+        var run = report.Plan.Restore.HasValue ? (report.DryRun ? "Restore dry run" : "Restore") :
+            report.DryRun ? "Dry run" : report.Plan.IsArchiveTransfer ? "Saved version transfer" : "Backup run";
         var issueMap = report.Issues.ToLookup(issue => issue.Path, StringComparer.Ordinal);
         WriteNew(folder, name, output => WriteRows(output, format, ["Path", "Action", "Result", "Bytes", "Detail", "Run"],
             report.Plan.Operations.Select((operation, index) => new string?[]

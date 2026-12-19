@@ -51,7 +51,8 @@ internal enum CopyCheckpoint
     Prepared, PreviousMoved, Renamed, InstalledRecorded, RollbackDeleted, BeforeRecordRemoval, BeforePreservedRemoval
 }
 
-public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recovery, CopyTimings? timings = null)
+public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recovery, CopyTimings? timings = null,
+    RestoreLocations? restoration = null)
 {
     private const int IssueLimit = 10_000;
     private const uint WriteAttributes = 0x100;
@@ -64,6 +65,7 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
         var interrupted = false;
         try
         {
+            using var restoreRoots = PinRestore(plan, control);
             CheckPlan(plan);
             recovery.CheckCapacity(plan.Backup);
             for (var index = 0; index < plan.Operations.Length; index++)
@@ -114,6 +116,7 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
         try
         {
             control.Checkpoint();
+            using var restoreRoots = PinRestore(plan, control);
             using var exclusive = recovery.Lock();
             recovery.CheckCapacity(plan.Backup);
             CheckPlan(plan);
@@ -241,12 +244,31 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
         return result;
     }
 
-    public void CheckBeforeApproval(SyncPlan plan)
+    private RestoreLocations.RootLease? PinRestore(SyncPlan plan, OperationControl control)
     {
+        if (plan.Restore is null && restoration is null)
+            return null;
+        if (restoration is null || plan.Restore is null)
+            throw new SafetyException("Open Restore from backup to check both folders before restoring.");
+        RestoreLocations.RequirePlan(plan, control);
+        return restoration.Pin(plan.Original, plan.Backup, recovery);
+    }
+
+    public void CheckBeforeApproval(SyncPlan plan, OperationControl? control = null)
+    {
+        control ??= new OperationControl(CancellationToken.None);
+        using var restoreRoots = PinRestore(plan, control);
         recovery.CheckCapacity(plan.Backup);
         // The approval dialog shows the plan's space snapshot and disables
         // approval when insufficient. Dry runs and execution check live space.
         CheckPlan(plan, beforeApproval: true);
+        if (plan.Restore == RestoreMode.ReviewAll && plan.Summary.Replacements != 0)
+            foreach (var item in plan.Operations)
+            {
+                control.Checkpoint();
+                if (item.Type == OperationType.UpdateFile)
+                    ValidateReadOnly(plan, item);
+            }
     }
 
     public bool CanRetry(RunReport report)
@@ -273,12 +295,12 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
         using var source = WindowsFileSystem.Pin(plan.Original);
         using var destination = WindowsFileSystem.Pin(plan.Backup);
         if (WindowsNative.IsReadOnlyVolume(destination.Handle))
-            throw new SafetyException("The backup volume is read-only.");
+            throw new SafetyException(plan.Restore.HasValue ? "The restore drive is read-only." : "The backup volume is read-only.");
         if (beforeApproval)
             return;
         var details = fileSystem.Details(plan.Backup);
         if (details.AvailableBytes < plan.Summary.Space.Peak)
-            throw new IOException($"The backup needs {plan.Summary.Space.Peak:N0} bytes at peak. {details.AvailableBytes:N0} bytes are available.");
+            throw new IOException($"The destination needs {plan.Summary.Space.Peak:N0} bytes at peak. {details.AvailableBytes:N0} bytes are available.");
     }
 
     private static bool ParentFailed(PlannedOperation operation, Run run) =>
@@ -314,7 +336,9 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
             else
             {
                 using var handle = OpenSource(original, operation.InputPath);
-                WindowsFileSystem.VerifyExpected(operation.RelativePath, operation.Original, WindowsNative.Inspect(handle).Stamp);
+                var source = WindowsNative.Inspect(handle);
+                RequireRestoreFile(operation.RestoreSource, source, "backup source");
+                WindowsFileSystem.VerifyExpected(operation.RelativePath, operation.Original, source.Stamp);
             }
         }
         if (operation.ParentOperation >= 0)
@@ -333,6 +357,7 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
             : WindowsFileSystem.OpenFile(dest, name, WindowsNative.GenericRead |
                 (operation.ExpectedBackup.HasValue ? WindowsNative.Delete : 0), FileShare.Read);
         var actual = current is null ? null : (HandleInfo?)WindowsNative.Inspect(current);
+        RequireRestoreFile(operation.RestoreTarget, actual, "destination");
         WindowsFileSystem.VerifyExpected(operation.RelativePath, operation.ExpectedBackup, actual?.Stamp);
         ValidateReplacement(plan, dest, name, actual);
         RequireEncryptedDestination(plan.Backup, operation.Original, actual?.Stamp, WindowsNative.Inspect(dest.Handle).Stamp);
@@ -771,11 +796,19 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
             throw new StaleDataException("Another item appeared in the backup. Compare again to choose a fresh name.");
     }
 
-    private sealed class ComparisonChangedException(string side)
-        : IOException($"The {side} file contents changed since verification. Compare again before replacing the backup.");
+    private sealed class ComparisonChangedException(string side, bool appeared = false)
+        : IOException(appeared ? "An item appeared in the restore folder. CopyKeel kept it. Compare again." :
+            $"The {side} file changed since comparison. Compare again before copying.");
+
+    private static void RequireRestoreFile(PathObservation? expected, HandleInfo? observed, string side)
+    {
+        if (expected is { } prior && (observed is not { } info ||
+            prior.Identity != PlannedPaths.Capture(info) || prior.Changed != info.Changed || prior.Stamp != info.Stamp))
+            throw new ComparisonChangedException(side);
+    }
 
     private void StageAndInstall(SyncPlan plan, PlannedOperation operation, int index, OperationControl control,
-        Run run, Action<ActiveMutation> save, Action<ActiveMutation> remember, Action onInstalled)
+        Run run, Action<ActiveMutation> save, Action<ActiveMutation?> remember, Action onInstalled)
     {
         var progress = run.Progress;
         var started = SetPhase(OperationPhase.Setup);
@@ -799,8 +832,12 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
         RecordTiming(CopyStage.Handles, native);
         native = StartTiming();
         var original = WindowsNative.Inspect(source);
+        RequireRestoreFile(operation.RestoreSource, original, "backup source");
         WindowsFileSystem.VerifyExpected(operation.RelativePath, operation.Original, original.Stamp);
         var previous = prior is null ? null : (HandleInfo?)WindowsNative.Inspect(prior);
+        RequireRestoreFile(operation.RestoreTarget, previous, "destination");
+        if (plan.Restore.HasValue && !operation.ExpectedBackup.HasValue && previous.HasValue)
+            throw new ComparisonChangedException("destination", appeared: true);
         WindowsFileSystem.VerifyExpected(operation.RelativePath, operation.ExpectedBackup, previous?.Stamp);
         ValidateReplacement(plan, parent, name, previous);
         var sourceFile = new StreamFile(sourceParent, RelativePath.Name(operation.InputPath), original.Identity);
@@ -811,7 +848,9 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
         var encrypted = RequireEncryptedDestination(plan.Backup, original.Stamp, previous?.Stamp, parentInfo.Stamp);
         if (original.Links > 1)
             run.Issue(operation.RelativePath, OperationPhase.Setup,
-                "The original has multiple hard links. This backup stores an independent copy.",
+                plan.Restore.HasValue
+                    ? "The backup file has several hard links. The restored file is an independent copy."
+                    : "The original has multiple hard links. This backup stores an independent copy.",
                 warning: true);
         if (!ntfs && (compressed || sparse || streams.Length > 0))
         {
@@ -823,7 +862,7 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
             if (sparse)
                 unsupported.Add("sparse layout");
             run.Issue(operation.RelativePath, OperationPhase.Setup,
-                $"The backup volume cannot preserve {string.Join(", ", unsupported)}. The main contents will be copied.",
+                $"The destination volume cannot preserve {string.Join(", ", unsupported)}. The main contents will be copied.",
                 warning: true);
         }
         RecordTiming(CopyStage.Inspect, native);
@@ -843,13 +882,14 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
             using var borrowed = new SafeFileHandle(prior.DangerousGetHandle(), ownsHandle: false);
             using var reader = new FileStream(borrowed, FileAccess.Read, 1);
             var digest = WindowsFileSystem.HashStream(reader, control, progress.AddVerified, out var length);
-            if (length != operation.Size || FileDigest.From(digest) != evidence.Backup)
-                throw new ComparisonChangedException("backup");
+            if (length != operation.ExpectedBackup?.Size || FileDigest.From(digest) != evidence.Backup)
+                throw new ComparisonChangedException(plan.Restore.HasValue ? "destination" : "backup");
             RecordTiming(CopyStage.Verification, native, length);
         }
 
         var record = new ActiveMutation(Guid.NewGuid(), plan.Backup, operation.RelativePath, parentIdentity,
-            previous is { } priorInfo ? RecoveryFile.Capture(priorInfo) : null);
+            previous is { } priorInfo ? RecoveryFile.Capture(priorInfo) : null,
+            RestoreSource: plan.Restore.HasValue ? plan.Original : null);
         run.RequireSafe();
         save(record);
         Checkpoint?.Invoke(CopyCheckpoint.Reserved, operation.RelativePath);
@@ -901,9 +941,9 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
             if (output.Length < copied && ntfs && sparse)
                 output.SetLength(copied);
             var sourceDigest = originalHash?.GetHashAndReset();
-            if (operation.Evidence is { } expected &&
-                (sourceDigest is null || FileDigest.From(sourceDigest) != expected.Original))
-                throw new ComparisonChangedException("original");
+            if ((operation.Evidence?.Original ?? operation.RestoreDigest) is { } expected &&
+                (sourceDigest is null || FileDigest.From(sourceDigest) != expected))
+                throw new ComparisonChangedException(plan.Restore.HasValue ? "backup source" : "original");
             var stagingFile = new StreamFile(parent, record.TempName, stagedInfo.Identity);
             var streamDigest = ntfs ? NtfsStreams.Copy(sourceFile, stagingFile, streams, control,
                 bytes => progress.Transfer(index, 0, bytes), Revalidate) : null;
@@ -993,6 +1033,8 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
                     run.RequireSafe();
                     Revalidate(0);
                     PlannedPaths.Require(sourceParent, expectedOriginalParent, operation.RelativePath);
+                    if (plan.Restore.HasValue)
+                        RequireRestoreFile(operation.RestoreSource, WindowsNative.Inspect(source), "backup source");
                     if (streamDigest is not null)
                     {
                         if (!WindowsFileSystem.Stable(original, WindowsNative.Inspect(source)))
@@ -1046,6 +1088,17 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
                 RecordTiming(CopyStage.RecoveryCleanup, native);
             }
             Measure(OperationPhase.Committing, started);
+        }
+        catch (StorageException failure) when (plan.Restore.HasValue && prior is null && !renamed &&
+            record.Stage == MutationStage.Prepared && failure.Code is 80 or 183 &&
+            record.Temporary?.Matches(WindowsNative.Inspect(staging)) == true)
+        {
+            // The non-replacing rename lost a race. Nothing was displaced and
+            // this is still our exact, exclusively held staging file.
+            WindowsNative.DeleteOwned(staging);
+            recovery.Forget(record.Id);
+            remember(null);
+            throw new ComparisonChangedException("destination", appeared: true);
         }
         catch (Exception failure) when (Expected(failure) || failure is OperationCanceledException)
         {
@@ -1174,10 +1227,14 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
         if (plan.Backup.Volume.FileSystem != "NTFS")
             throw new IOException($"CopyKeel leaves existing files on {plan.Backup.Volume.FileSystem} intact because replacement recovery requires stable file identities across renames.");
         if (info.Links != 1)
-            throw new IOException("The backup file has multiple or unknown hard links. CopyKeel leaves linked backup files in place.");
+            throw new IOException(plan.Restore.HasValue
+                ? $"The destination file {name} has multiple or unknown hard links. Keep it and restore to another folder."
+                : "The backup file has multiple or unknown hard links. CopyKeel leaves linked backup files in place.");
         if (!plan.Options.PreserveVersions &&
             WindowsNative.HasNamedStreams(RelativePath.Join(parent.Canonical.TrimEnd('\\'), name)))
-            throw new IOException("The existing backup has alternate data streams. Enable version preservation to retain those streams before replacement.");
+            throw new IOException(plan.Restore.HasValue
+                ? $"The destination file {name} contains additional data streams. Keep it and restore to a different folder."
+                : "The existing backup has alternate data streams. Enable version preservation to retain those streams before replacement.");
     }
 
     private static void CheckSpace(Endpoint backup, long bytes)

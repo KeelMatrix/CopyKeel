@@ -11,6 +11,48 @@ public sealed class RestoreLocations(LocalState state, IEnumerable<VolumeBinding
     private readonly VolumeBinding[] known = protectedBackups.Distinct().ToArray();
     private readonly WindowsFileSystem disk = new(state.Recovery);
 
+    internal static void RequirePlan(SyncPlan plan, OperationControl control)
+    {
+        if (plan.Restore is not (RestoreMode.MissingOnly or RestoreMode.ReviewAll) || plan.IsArchiveTransfer ||
+            plan.Options.PreserveVersions || plan.ProfileId != Guid.Empty || plan.Options.Verification != VerificationMode.Sha256)
+            throw new SafetyException("The restore plan needs a new comparison.");
+        for (var i = 0; i < plan.Operations.Length; i++)
+        {
+            if ((i & 255) == 0)
+                control.Checkpoint();
+            ref readonly var item = ref plan.Operations.ItemRef(i);
+            if (item.Keep is not null || item.ArchiveSource is not null || item.Original.Reparse ||
+                item.OriginalParent is null || (item.ParentOperation < 0 && item.BackupParent is null) ||
+                ContainsArtifact(item.RelativePath, item.Original.IsDirectory))
+                throw new SafetyException("Only regular files and checked folders can be restored.");
+            if (item.Type == OperationType.CreateDirectory)
+            {
+                if (!item.Original.IsDirectory || item.OriginalDirectory is null || item.ExpectedBackup.HasValue)
+                    throw new SafetyException("A restore cannot replace an existing folder.");
+            }
+            else if (!item.Original.IsDirectory && item.RestoreSource.HasValue &&
+                item.Type == OperationType.CopyFile && !item.ExpectedBackup.HasValue && !item.RestoreTarget.HasValue)
+                continue;
+            else if (plan.Restore != RestoreMode.ReviewAll || item.Type != OperationType.UpdateFile ||
+                item.Original.IsDirectory || item.ExpectedBackup is not { IsDirectory: false, Reparse: false } ||
+                !item.ConflictApproved || item.Evidence is null || !item.RestoreSource.HasValue || !item.RestoreTarget.HasValue)
+                throw new SafetyException("Review each existing file before replacing it.");
+        }
+    }
+
+    // The vault is a directory. A regular file named .CopyKeel cannot be a vault.
+    internal static bool ContainsArtifact(string relative, bool directory)
+    {
+        if (!relative.Contains(".copykeel", StringComparison.OrdinalIgnoreCase))
+            return false;
+        var parts = relative.Split('\\');
+        for (var i = 0; i < parts.Length; i++)
+            if (Exclusions.IsPotentialArtifact(parts[i]) && (directory || i < parts.Length - 1 ||
+                !parts[i].Equals(".CopyKeel", StringComparison.OrdinalIgnoreCase)))
+                return true;
+        return false;
+    }
+
     public void Validate(Endpoint source, Endpoint destination)
     {
         using var roots = Pin(source, destination, state.Recovery);

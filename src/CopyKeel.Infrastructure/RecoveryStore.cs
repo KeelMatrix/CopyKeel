@@ -21,7 +21,8 @@ internal sealed record ActiveMutation(
     Guid Id, Endpoint Backup, string RelativePath, FileIdentity Parent, RecoveryFile? Prior,
     MutationStage Stage = MutationStage.Reserved, RecoveryFile? Temporary = null, VersionKey? Version = null,
     string? Sha256 = null, RecoveryFile? Installed = null, RecoveryFile? Displaced = null,
-    ManualRecovery? Manual = null, string? StreamsSha256 = null, FileStamp? LinkSource = null)
+    ManualRecovery? Manual = null, string? StreamsSha256 = null, FileStamp? LinkSource = null,
+    Endpoint? RestoreSource = null)
 {
     public string TempName => $".copykeel-tmp-{Id:N}";
     public bool KeepsBoth => LinkSource.HasValue && Prior.HasValue;
@@ -341,7 +342,20 @@ public sealed partial class RecoveryStore
             !Guid.TryParse(record.Backup.Volume.Id[10..], out _))
             throw new SafetyException("The recovery record has an invalid volume or operation ID.");
         RelativePath.Validate(record.RelativePath);
-        if (record.RelativePath.Split('\\').Any(Exclusions.IsReservedName))
+        if (record.RestoreSource is { } sourceRoot)
+        {
+            // Recovery needs only the pinned restore destination. Never resolve,
+            // reopen or require the drive that supplied the restored contents.
+            RelativePath.Validate(sourceRoot.RelativeRoot, allowEmpty: true);
+            RelativePath.Validate(record.Backup.RelativeRoot, allowEmpty: true);
+            if (sourceRoot.Volume?.Id is null || sourceRoot.Overlaps(record.Backup) ||
+                record.Version is not null || record.LinkSource.HasValue ||
+                record.Stage >= MutationStage.Prepared && record.Sha256 is null ||
+                record.Backup.RelativeRoot.Split('\\').Any(Exclusions.IsReservedName) ||
+                RestoreLocations.ContainsArtifact(record.RelativePath, directory: false))
+                throw new SafetyException("Recovery could not confirm a separate, approved restore destination.");
+        }
+        else if (record.RelativePath.Split('\\').Any(Exclusions.IsReservedName))
             throw new SafetyException("An approved recovery target cannot be a CopyKeel artifact.");
         if (!Enum.IsDefined(record.Stage) ||
             (record.Stage >= MutationStage.Staging && record.Temporary is null) ||

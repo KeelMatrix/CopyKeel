@@ -212,7 +212,8 @@ public sealed partial class RecoveryStore
             .ToArray();
         return new RecoveryReviewItem(record.Id, observations[0].Location,
             $"{record.Backup.Volume.Id} · serial {record.Backup.Volume.Serial:X8} · {record.Backup.Volume.FileSystem}",
-            record.Stage.ToString(), Describe(observations[0], record.Installed ?? record.Temporary ?? record.Prior),
+            record.RestoreSource is null ? record.Stage.ToString() : $"Restore · {record.Stage}",
+            Describe(observations[0], record.Installed ?? record.Temporary ?? record.Prior),
             Describe(observations[1], record.Displaced ?? record.Prior), Describe(observations[2], record.Temporary),
             DescribeVerification(record),
             issue ?? GetReviewReason(record.Id) ?? Explain(record, observations), preserved,
