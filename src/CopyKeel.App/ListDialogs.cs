@@ -74,11 +74,13 @@ internal sealed partial class Dialogs
         window.ShowDialog();
     }
 
-    public (SavedVersion Item, string Action)? Versions(VersionInventory inventory)
+    public (SavedVersion Item, string Action)? Versions(VersionInventory inventory, bool canChangeBackup = true)
     {
         var (window, frame, buttons) = Frame("Saved versions", 810, 515, "Versions");
         ExplainList(frame, inventory.Versions.Count == 0 ? "No saved versions are available for this profile." :
-            "Select a version to restore it to the backup, export to a new file or permanently delete that version.");
+            canChangeBackup ? "Select a version to restore it to the backup, export to a new file or permanently delete that version." :
+            "Check the original folder before restoring or deleting a version. You can export if CopyKeel can confirm " +
+            "the location is outside all original folders. Reconnect any missing original drive first.");
         if (inventory.Warnings.Count > 0)
             AddButton(buttons, "Read issues…", () =>
                 new Dialogs(window).Read("Saved version issues", string.Join("\n\n", inventory.Warnings.Select(ComparisonIssue.Explain))));
@@ -95,7 +97,10 @@ internal sealed partial class Dialogs
         var restore = AddButton(buttons, "Restore to backup…", () => Choose("Restore"), primary: true, id: "RestoreVersion");
         delete.IsEnabled = export.IsEnabled = restore.IsEnabled = false;
         grid.SelectionChanged += (_, _) =>
-            delete.IsEnabled = export.IsEnabled = restore.IsEnabled = grid.SelectedItem is SavedVersion;
+        {
+            export.IsEnabled = grid.SelectedItem is SavedVersion;
+            delete.IsEnabled = restore.IsEnabled = canChangeBackup && export.IsEnabled;
+        };
         return window.ShowDialog() == true ? result : null;
 
         void Choose(string action)

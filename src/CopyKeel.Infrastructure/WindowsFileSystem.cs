@@ -13,7 +13,7 @@ public sealed class WindowsFileSystem(RecoveryStore? recovery = null) : IScanFil
     internal const int BufferSize = 1 << 20;
     internal const uint DirectoryAccess = WindowsNative.ReadData | WindowsNative.ReadAttributes;
 
-    public Endpoint Identify(string selectedPath)
+    private static (string Absolute, string Drive, string Relative) LocalPath(string selectedPath)
     {
         if (string.IsNullOrWhiteSpace(selectedPath) || !Path.IsPathFullyQualified(selectedPath))
             throw new ArgumentException("Enter an absolute Windows drive path.");
@@ -27,7 +27,12 @@ public sealed class WindowsFileSystem(RecoveryStore? recovery = null) : IScanFil
         RelativePath.Validate(relative, allowEmpty: true);
         if (relative.Split('\\').Any(Exclusions.IsReservedName))
             throw new SafetyException("A backup or original root cannot be inside CopyKeel-managed storage.");
+        return (absolute, drive, relative);
+    }
 
+    public Endpoint Identify(string selectedPath)
+    {
+        var (absolute, drive, relative) = LocalPath(selectedPath);
         using var directory = OpenVolume(drive, expected: null);
         var volume = WindowsNative.Volume(directory.Handle).Key;
         var volumePath = volume.Id + "\\";
@@ -42,6 +47,39 @@ public sealed class WindowsFileSystem(RecoveryStore? recovery = null) : IScanFil
         if (normalizedRelative.Split('\\').Any(Exclusions.IsReservedName))
             throw new SafetyException("A backup or original root cannot be inside CopyKeel-managed storage.");
         return new(absolute, canonical, volume, normalizedRelative, WindowsNative.Inspect(directory.Handle).Identity.Id);
+    }
+
+    // A deleted original has no directory ID. Resolve every existing component by handle,
+    // including short names, then protect the missing suffix without creating it.
+    public static void RequireSeparateExport(Endpoint destination, string name, string originalPath)
+    {
+        RelativePath.Validate(name);
+        var (_, drive, relative) = LocalPath(originalPath);
+        using var directory = OpenVolume(drive, expected: null);
+        var root = WindowsNative.Volume(directory.Handle).Key.Id;
+        if (!string.Equals(directory.Canonical.TrimEnd('\\'), root, StringComparison.OrdinalIgnoreCase))
+            throw new SafetyException("The original uses a substituted drive or volume alias.");
+        var parts = relative.Split('\\', StringSplitOptions.RemoveEmptyEntries);
+        var index = 0;
+        for (; index < parts.Length; index++)
+        {
+            // Checking attributes does not require permission to list the original's files.
+            var child = WindowsNative.OpenChild(directory.Handle, parts[index], WindowsNative.ReadAttributes,
+                FileShare.ReadWrite, directory: true, exactCase: CheckCase(directory, parts[index]));
+            if (child is null)
+                break;
+            directory.Push(child);
+            WindowsNative.RequireOrdinary(WindowsNative.Inspect(child), directory: true);
+        }
+        var canonical = directory.Canonical;
+        if (!canonical.StartsWith(root + "\\", StringComparison.OrdinalIgnoreCase))
+            throw new SafetyException("The original is outside the directly mounted volume.");
+        var original = Path.Combine(canonical, string.Join("\\", parts, index, parts.Length - index)).TrimEnd('\\');
+        var file = Path.Combine(destination.CanonicalPath, name);
+        if (file.Equals(original, StringComparison.OrdinalIgnoreCase) ||
+            file.StartsWith(original + "\\", StringComparison.OrdinalIgnoreCase) ||
+            original.StartsWith(file + "\\", StringComparison.OrdinalIgnoreCase))
+            throw new SafetyException("Choose a file outside the original folders.");
     }
 
     public Endpoint Resolve(VolumeBinding binding)
