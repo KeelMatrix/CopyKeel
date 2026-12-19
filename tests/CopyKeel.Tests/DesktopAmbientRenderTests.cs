@@ -91,7 +91,7 @@ public sealed partial class DesktopTests
                             var bounds = visual.ContentBounds;
                             Assert.True(new Rect(0, 0, 800, 460).Contains(bounds));
                             Assert.True(bounds.Width > 300 && bounds.Height > 150);
-                            Assert.Equal(AmbientPattern.Strands, visual.Drawing.Children.Count);
+                            CheckFilaments(visual.Drawing, design);
                             var frame = new DrawingVisual();
                             using (var dc = frame.RenderOpen())
                             {
@@ -114,6 +114,32 @@ public sealed partial class DesktopTests
             app.ApplyTheme(AppTheme.System);
         }
         return Task.CompletedTask;
+
+        static void CheckFilaments(DrawingGroup drawing, AmbientDesign design)
+        {
+            var strands = drawing.Children.Cast<GeometryDrawing>().GroupBy(stroke => stroke.Pen).ToArray();
+            Assert.Equal(AmbientPattern.Strands, strands.Length);
+            foreach (var strand in strands)
+            {
+                Assert.True(strand.Key.IsFrozen && strand.Key.Brush.IsFrozen);
+                Point? start = null, end = null;
+                foreach (var stroke in strand)
+                {
+                    var path = PathGeometry.CreateFromGeometry(stroke.Geometry);
+                    var figure = Assert.Single(path.Figures);
+                    start ??= figure.StartPoint;
+                    if (end.HasValue)
+                        Assert.True((end.Value - figure.StartPoint).Length < 0.001);
+                    path.GetPointAtFractionLength(1, out var last, out _);
+                    end = last;
+                }
+                var distance = (start!.Value - end!.Value).Length;
+                if (design == AmbientDesign.Tide)
+                    Assert.True(distance > 720);
+                else
+                    Assert.True(distance < 0.001);
+            }
+        }
 
         static RenderTargetBitmap RenderFrame(Visual source, int width, int height)
         {

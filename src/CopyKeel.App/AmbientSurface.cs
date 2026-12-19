@@ -9,7 +9,8 @@ internal sealed class AmbientSurface : FrameworkElement
 {
     private readonly DrawingVisual drawing = new();
     private readonly Point[] points = new Point[AmbientPattern.Samples + 1];
-    private readonly IList<Point> tail;
+    private readonly IList<Point>[] whole;
+    private readonly IList<Point>[] quarters;
     private readonly Pen[] pens = new Pen[AmbientPattern.Strands];
     private (int Palette, double Step, bool Dark)? cached;
 
@@ -17,7 +18,17 @@ internal sealed class AmbientSurface : FrameworkElement
     {
         IsHitTestVisible = false;
         AddVisualChild(drawing);
-        tail = new ArraySegment<Point>(points, 1, AmbientPattern.Samples);
+        whole = SplitPath(1);
+        quarters = SplitPath(4);
+    }
+
+    private IList<Point>[] SplitPath(int count)
+    {
+        var length = AmbientPattern.Samples / count;
+        var parts = new IList<Point>[count];
+        for (var i = 0; i < count; i++)
+            parts[i] = new ArraySegment<Point>(points, 1 + i * length, length);
+        return parts;
     }
 
     protected override int VisualChildrenCount => 1;
@@ -47,6 +58,10 @@ internal sealed class AmbientSurface : FrameworkElement
             cached = (pattern.Palette, step, dark);
         }
 
+        // Weave crosses itself many times. WPF rasterizes four adjoining
+        // arcs much faster than one large intersecting stroke. Each end
+        // point is also the exact start of the next arc, including the seam.
+        var parts = pattern.Design == AmbientDesign.Weave ? quarters : whole;
         using var context = drawing.RenderOpen();
         for (var i = 0; i < pens.Length; i++)
         {
@@ -55,18 +70,22 @@ internal sealed class AmbientSurface : FrameworkElement
                 points[^1] = points[0];
             // Each pair of samples defines a quadratic arc. Fit the control
             // point so that the arc passes exactly through the middle sample.
-            // Using 120 points avoids a second WPF geometry buffer per strand.
             for (var j = 1; j < points.Length; j += 2)
                 points[j] = new Point(2 * points[j].X - (points[j - 1].X + points[j + 1].X) / 2,
                     2 * points[j].Y - (points[j - 1].Y + points[j + 1].Y) / 2);
-            var geometry = new StreamGeometry();
-            using (var path = geometry.Open())
+            var start = points[0];
+            foreach (var part in parts)
             {
-                path.BeginFigure(points[0], false, closed);
-                path.PolyQuadraticBezierTo(tail, true, true);
+                var geometry = new StreamGeometry();
+                using (var path = geometry.Open())
+                {
+                    path.BeginFigure(start, false, closed && parts.Length == 1);
+                    path.PolyQuadraticBezierTo(part, true, true);
+                }
+                geometry.Freeze();
+                context.DrawGeometry(null, pens[i], geometry);
+                start = part[^1];
             }
-            geometry.Freeze();
-            context.DrawGeometry(null, pens[i], geometry);
         }
     }
 }

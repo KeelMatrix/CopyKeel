@@ -278,6 +278,8 @@ public sealed partial class DesktopTests
             await WaitFor(() => art.IsRunning);
             Assert.True(model.Busy && model.Commands["Cancel"].CanExecute(null));
             Assert.Equal("Pause", model.PauseLabel);
+            if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("COPYKEEL_TEST_RENDER")))
+                DesktopLayoutTests.Capture(test.Window.Workspace, 96, fresh ? "Live-fresh" : "Live-copy");
             model.RunCommand("Pause");
             release.Set();
             await WaitFor(() => model.ProgressHeading == "Paused");
