@@ -59,6 +59,53 @@ public sealed class BackupTests : IDisposable
         Assert.Equal("data", File.ReadAllText(Path.Combine(backup.DisplayPath, "nested", "data.bin")));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Fresh_backup_copies_only_the_selected_item_and_rejects_existing_destination(bool folder)
+    {
+        var (original, backup, state) = Prepare();
+        var source = Path.Combine(original.DisplayPath, "item");
+        if (folder)
+        {
+            Directory.CreateDirectory(Path.Combine(source, "empty"));
+            File.WriteAllText(Path.Combine(source, "data.txt"), "contents");
+        }
+        else
+            File.WriteAllText(source, "contents");
+        File.WriteAllText(Path.Combine(original.DisplayPath, "unrelated.txt"), "never copy");
+        File.WriteAllText(Path.Combine(backup.DisplayPath, "keep.txt"), "keep");
+        var comparison = new ComparisonService(disk);
+        var session = comparison.CompareNewItem(original, backup, "item", new(), control, new());
+        var plan = PlanBuilder.Build(session, Guid.NewGuid(), new(), 4096);
+        Assert.All(plan.Operations, entry => Assert.True(entry.RelativePath == "item" || entry.RelativePath.StartsWith("item\\")));
+        Assert.True(plan.Operations.Length > 0);
+        var engine = new CopyEngine(disk, state.Recovery);
+        Assert.True(engine.DryRun(plan, control, new(plan)).Successful);
+        var report = engine.Execute(plan.Approve(session), control, new(plan));
+        Assert.True(report.Successful, string.Join(Environment.NewLine, report.Issues));
+        var target = Path.Combine(backup.DisplayPath, "item");
+        Assert.Equal("contents", File.ReadAllText(folder ? Path.Combine(target, "data.txt") : target));
+        if (folder)
+            Assert.True(Directory.Exists(Path.Combine(target, "empty")));
+        Assert.False(File.Exists(Path.Combine(backup.DisplayPath, "unrelated.txt")));
+        Assert.Equal("keep", File.ReadAllText(Path.Combine(backup.DisplayPath, "keep.txt")));
+        Assert.Throws<SafetyException>(() => comparison.CompareNewItem(original, backup, "item", new(), control, new()));
+    }
+
+    [Fact]
+    public void Fresh_backup_does_not_overwrite_an_item_created_after_preparation()
+    {
+        var (original, backup, state) = Prepare();
+        File.WriteAllText(Path.Combine(original.DisplayPath, "item"), "original");
+        var session = new ComparisonService(disk).CompareNewItem(original, backup, "item", new(), control, new());
+        var plan = PlanBuilder.Build(session, Guid.NewGuid(), new(), 4096);
+        var target = Path.Combine(backup.DisplayPath, "item");
+        File.WriteAllText(target, "appeared after preparation");
+        Assert.False(new CopyEngine(disk, state.Recovery).Execute(plan.Approve(session), control, new(plan)).Successful);
+        Assert.Equal("appeared after preparation", File.ReadAllText(target));
+    }
+
     [Fact]
     public void Previous_version_can_be_browsed_restored_and_cleaned_from_managed_storage()
     {

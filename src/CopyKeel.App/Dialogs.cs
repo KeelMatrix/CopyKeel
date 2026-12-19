@@ -20,6 +20,63 @@ internal sealed partial class Dialogs(Window owner)
         return dialog.ShowDialog(owner) == true ? dialog.FolderName : null;
     }
 
+    public (string Original, string BackupParent)? FreshBackup(string original, string backup)
+    {
+        var (window, body, buttons) = Layout("Fresh backup", 660, 380);
+        body.Children.Add(new TextBlock
+        {
+            Text = "Choose one file or folder and the folder in which its new copy should be created. The item must be absent from the backup. This copies the entire selected item, including hidden files and subfolders.",
+            TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 12)
+        });
+        var source = Field(body, "Original file or folder", original);
+        var browseSource = new WrapPanel { Margin = new Thickness(0, 0, 0, 10) };
+        body.Children.Add(browseSource);
+        AddButton(browseSource, "Choose file…", () =>
+        {
+            var dialog = new OpenFileDialog { Title = "Choose original file", Filter = "All files|*.*" };
+            if (dialog.ShowDialog(window) == true)
+                source.Text = dialog.FileName;
+        });
+        AddButton(browseSource, "Choose folder…", () =>
+        {
+            var dialog = new OpenFolderDialog { Title = "Choose original folder" };
+            if (dialog.ShowDialog(window) == true)
+                source.Text = dialog.FolderName;
+        });
+        var destination = Field(body, "Backup parent folder", backup);
+        AddButton(body, "Choose backup folder…", () =>
+        {
+            var dialog = new OpenFolderDialog { Title = "Choose folder in which to create the new copy" };
+            if (Directory.Exists(destination.Text))
+                dialog.InitialDirectory = destination.Text;
+            if (dialog.ShowDialog(window) == true)
+                destination.Text = dialog.FolderName;
+        });
+        var target = new TextBlock { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 12, 0, 0) };
+        body.Children.Add(target);
+        source.TextChanged += (_, _) => ShowTarget();
+        destination.TextChanged += (_, _) => ShowTarget();
+        ShowTarget();
+        AddButton(buttons, "Cancel", window.Close, cancel: true);
+        AddButton(buttons, "Prepare backup", () => window.DialogResult = true, primary: true);
+        return window.ShowDialog() == true ? (source.Text.Trim(), destination.Text.Trim()) : null;
+
+        void ShowTarget()
+        {
+            try
+            {
+                var name = Path.GetFileName(Path.TrimEndingDirectorySeparator(source.Text.Trim()));
+                target.Text = string.IsNullOrWhiteSpace(destination.Text) || string.IsNullOrWhiteSpace(name)
+                    ? "Choose both paths to see the new location."
+                    : $"New copy  {Path.Combine(destination.Text.Trim(), name)}";
+            }
+            catch (ArgumentException)
+            {
+                target.Text = "Enter valid original and backup paths.";
+            }
+        }
+    }
+
     public string? OpenProfile()
     {
         var dialog = new OpenFileDialog { Title = "Import CopyKeel profile", Filter = "CopyKeel profile (*.json)|*.json" };
@@ -42,11 +99,14 @@ internal sealed partial class Dialogs(Window owner)
         return window.ShowDialog() == true;
     }
 
-    public bool ConfirmPlan(SyncPlan plan, bool retry = false)
+    public bool ConfirmPlan(SyncPlan plan, out SyncPlan approved, bool retry = false, string? freshItem = null)
     {
+        approved = plan;
         var summary = plan.Summary;
         var options = plan.Options;
-        var details = $"Original  {plan.Original.DisplayPath}\nBackup  {plan.Backup.DisplayPath}\n\n" +
+        var original = freshItem is null ? plan.Original.DisplayPath : Path.Combine(plan.Original.DisplayPath, freshItem);
+        var backup = freshItem is null ? plan.Backup.DisplayPath : Path.Combine(plan.Backup.DisplayPath, freshItem);
+        var details = $"Original  {original}\nBackup  {backup}\n\n" +
             $"{summary.Files:N0} files · {summary.Directories:N0} folders · {summary.Reviewed:N0} reviewed replacements\n" +
             $"Incoming {Text.Bytes(summary.Space.Incoming)} · storage growth {Text.Bytes(summary.Space.Growth)}\n" +
             $"Peak additional space {Text.Bytes(summary.Space.Peak)} including {Text.Bytes(summary.Space.Margin)} reserve\n" +
@@ -60,11 +120,11 @@ internal sealed partial class Dialogs(Window owner)
             var (window, body, buttons) = Layout("Approve backup changes", 700, 560);
             body.Children.Add(new TextBlock
             {
-                Text = $"Keep both at {kept.Length:N0} location(s)", FontWeight = FontWeights.SemiBold
+                Text = $"Links and existing backup items at {kept.Length:N0} location(s)", FontWeight = FontWeights.SemiBold
             });
             body.Children.Add(new TextBlock
             {
-                Text = "The original contains links where the backup already has an item. CopyKeel will rename each existing item in its own folder, keeping its contents, then copy the link under the original name. Opening that name will now follow the link. Cancel and untick any Keep both rows you want to skip.",
+                Text = "The original contains links where the backup already has an item. Choose whether to keep the old items under the names shown below, or permanently delete the old items after copying and checking the links. Cancel and untick any rows you want to skip.",
                 TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 6, 0, 8)
             });
             var paths = new ListBox
@@ -76,11 +136,25 @@ internal sealed partial class Dialogs(Window owner)
             body.Children.Add(paths);
             body.Children.Add(new TextBlock { Text = details, TextWrapping = TextWrapping.Wrap, LineHeight = 21 });
             AddButton(buttons, "Cancel", () => window.DialogResult = false, cancel: true);
+            var remove = false;
+            AddButton(buttons, "Replace links and delete old items…", () =>
+            {
+                if (!Confirm("Permanently delete existing backup items",
+                    $"Delete the entire existing item (including any files and subfolders inside it) at all {kept.Length:N0} listed backup locations after installing the links? These deletions bypass the Recycle Bin and previous versions. Any backup-only contents in these folders will be lost.",
+                    "Delete old items and apply changes", defaultAction: false))
+                    return;
+                remove = true;
+                window.DialogResult = true;
+            });
             AddButton(buttons, "Keep both and apply changes", () => window.DialogResult = true, primary: true).IsDefault = false;
-            return window.ShowDialog() == true;
+            if (window.ShowDialog() != true)
+                return false;
+            approved = plan.WithLinkConflictRemoval(remove);
+            return true;
         }
-        return Confirm(plan.IsArchiveTransfer ? "Approve version transfer" : retry ? "Approve remaining changes" : "Approve backup changes",
-            details, plan.IsArchiveTransfer ? "Transfer file" : "Apply changes");
+        return Confirm(freshItem is not null ? "Approve fresh backup" :
+            plan.IsArchiveTransfer ? "Approve version transfer" : retry ? "Approve remaining changes" : "Approve backup changes",
+            details, freshItem is not null ? "Create backup" : plan.IsArchiveTransfer ? "Transfer file" : "Apply changes");
     }
 
     public void Read(string title, string content)

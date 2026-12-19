@@ -82,7 +82,7 @@ internal sealed class ResultRow
     public string Name => Entry.Id == 0 ? "Compared folders" : Entry.Name;
     public string RelativePath { get; }
     public string Status => Text.Label(Entry.Result.Status);
-    public string Action => Entry.KeepsBoth ? "Keep both" : Entry.Original?.Link is not null && Entry.Result.Action == ProposedAction.Copy
+    public string Action => Entry.KeepsBoth ? "Resolve link" : Entry.Original?.Link is not null && Entry.Result.Action == ProposedAction.Copy
         ? "Copy link" : Text.Label(Entry.Result.Action);
     public string Verified => Text.Label(Entry.Result.Verification);
     public string Scan => Text.Label(Entry.Scan);

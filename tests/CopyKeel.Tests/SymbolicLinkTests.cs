@@ -90,7 +90,7 @@ public sealed class SymbolicLinkTests : IDisposable
         Assert.False(item.IsDirectory);
         Assert.Null(ComparisonIssue.For(item));
         Assert.Equal(ComparisonTone.Yellow, ComparisonBanner.FromSummary(session.Summarize()).Tone);
-        Assert.Contains("Keep both (1)", ComparisonBanner.FromSummary(session.Summarize()).Detail);
+        Assert.Contains("Resolve link (1)", ComparisonBanner.FromSummary(session.Summarize()).Detail);
         session.Select([id], false);
         Assert.Empty(PlanBuilder.Build(session, Guid.NewGuid(), new(), 4096).Operations);
         session.Select([id], true);
@@ -136,6 +136,65 @@ public sealed class SymbolicLinkTests : IDisposable
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public void Approved_link_replacement_removes_old_item_without_traversing_links(bool directory)
+    {
+        var (original, backup, state) = Prepare();
+        var outside = Directory.CreateDirectory(Path.Combine(root, "Outside")).FullName;
+        File.WriteAllText(Path.Combine(outside, "untouched.txt"), "keep");
+        var old = Path.Combine(backup.DisplayPath, "item");
+        GiveLink(original, "item", SymbolicLinkStamp.WindowsTag, "target", directory);
+        if (directory)
+        {
+            var child = Directory.CreateDirectory(Path.Combine(old, "nested")).FullName;
+            for (var i = 0; i < 80; i++)
+                File.WriteAllText(Path.Combine(child, $"file-{i}.txt"), "old");
+            GiveLink(disk.Identify(old), "outside", SymbolicLinkStamp.WindowsTag, @"..\..\Outside", directory: true);
+        }
+        else
+            File.WriteAllText(old, "old");
+        var session = Compare(original, backup);
+        var plan = PlanBuilder.Build(session, Guid.NewGuid(), new(), 4096).WithLinkConflictRemoval(true);
+        var saved = Path.Combine(backup.DisplayPath, KeptBackup.Name("item", Assert.Single(plan.Operations).Keep!.Id));
+        var engine = new CopyEngine(disk, state.Recovery);
+        Assert.True(engine.DryRun(plan, control, new(plan)).Successful);
+        Assert.True(directory ? Directory.Exists(old) : File.Exists(old));
+        var result = engine.Execute(plan.Approve(session), control, new(plan));
+        Assert.True(result.Successful, string.Join(Environment.NewLine, result.Issues));
+        Assert.Equal(Link(original, "item"), Link(backup, "item"));
+        Assert.DoesNotContain(Directory.EnumerateFileSystemEntries(backup.DisplayPath), path => path == saved);
+        Assert.Equal("keep", File.ReadAllText(Path.Combine(outside, "untouched.txt")));
+        Assert.Empty(state.Recovery.Review());
+        Assert.Equal(1, Compare(original, backup).Summarize().Unchanged);
+    }
+
+    [Fact]
+    public void Cleanup_failure_leaves_installed_link_and_reports_remaining_old_item()
+    {
+        var (original, backup, state) = Prepare();
+        GiveLink(original, "item", SymbolicLinkStamp.WslTag, "/usr/bin/python");
+        File.WriteAllText(Path.Combine(backup.DisplayPath, "item"), "old");
+        var session = Compare(original, backup);
+        var plan = PlanBuilder.Build(session, Guid.NewGuid(), new(), 4096).WithLinkConflictRemoval(true);
+        var saved = Path.Combine(backup.DisplayPath, KeptBackup.Name("item", Assert.Single(plan.Operations).Keep!.Id));
+        var engine = new CopyEngine(disk, state.Recovery)
+        {
+            Checkpoint = (stage, _) =>
+            {
+                if (stage == CopyCheckpoint.BeforePreservedRemoval)
+                    File.WriteAllText(saved, "changed");
+            }
+        };
+        var report = engine.Execute(plan.Approve(session), control, new(plan));
+        Assert.Equal(RunStatus.CompletedCleanupPending, Assert.Single(report.Results));
+        Assert.False(report.IsRetryable(0));
+        Assert.Equal("changed", File.ReadAllText(saved));
+        Assert.Equal(Link(original, "item"), Link(backup, "item"));
+        Assert.Empty(state.Recovery.Review());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public void Interruption_keeps_the_folder_and_recovers_the_correct_name(bool installed)
     {
         var (original, backup, state) = Prepare();
@@ -143,7 +202,7 @@ public sealed class SymbolicLinkTests : IDisposable
         var folder = Directory.CreateDirectory(Path.Combine(backup.DisplayPath, "lib64")).FullName;
         File.WriteAllText(Path.Combine(folder, "keep.txt"), "safe");
         var session = Compare(original, backup);
-        var plan = PlanBuilder.Build(session, Guid.NewGuid(), new(), 4096);
+        var plan = PlanBuilder.Build(session, Guid.NewGuid(), new(), 4096).WithLinkConflictRemoval(true);
         var saved = KeptBackup.Name("lib64", Assert.Single(plan.Operations).Keep!.Id);
         var engine = new CopyEngine(disk, state.Recovery)
         {

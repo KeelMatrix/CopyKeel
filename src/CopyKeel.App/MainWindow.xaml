@@ -51,6 +51,8 @@
                     ToolTip="Verify files, find duplicates, view saved versions, or review interrupted backups.">
                 <Button.ContextMenu>
                     <ContextMenu>
+                        <MenuItem Header="Fresh backup of a file or folder…" Tag="FreshBackup" Click="Action_Click"/>
+                        <Separator/>
                         <MenuItem Header="Verify entire profile…" Tag="VerifyProfile" Click="Action_Click"/>
                         <MenuItem Header="Find rename and move candidates…" Tag="Rename" Click="Action_Click"/>
                         <MenuItem Header="Find duplicate originals…" Tag="Duplicates" Click="Action_Click"/>

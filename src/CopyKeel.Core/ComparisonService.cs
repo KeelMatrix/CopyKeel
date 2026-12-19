@@ -15,6 +15,38 @@ public sealed class ComparisonService(IScanFileSystem fileSystem)
         return session;
     }
 
+    public ComparisonSession CompareNewItem(Endpoint originalParent, Endpoint backupParent, string name,
+        ComparisonOptions options, OperationControl control, ProgressTracker progress)
+    {
+        options.Validate();
+        if (!RelativePath.IsSafeName(name) || Exclusions.IsReservedName(name))
+            throw new ArgumentException("Choose a file or folder with a supported name.");
+        using var worker = control.EnterWorker();
+        var session = new ComparisonSession(originalParent, backupParent, options);
+        var sourceParent = fileSystem.RootIdentity(originalParent, control)
+            ?? throw new SafetyException("The original folder could not be identified.");
+        var destinationParent = fileSystem.RootIdentity(backupParent, control)
+            ?? throw new SafetyException("The backup folder could not be identified.");
+        var source = fileSystem.Probe(originalParent, name, control)
+            ?? throw new FileNotFoundException("The selected original is missing.");
+        if (fileSystem.Probe(backupParent, name, control) is not null)
+            throw new SafetyException("The backup already contains an item with this name. Choose another backup folder or use Compare.");
+        session.SetDirectoryIdentities(0, sourceParent, destinationParent);
+        var exclusions = new Exclusions(options.Exclusions);
+        var (result, scan, detail) = Classify(session, exclusions, "", name, source.Stamp, null, collision: false);
+        var id = session.Upsert(-1, 0, name, source.Stamp, null, result, scan, detail);
+        session.ReplaceChildren(0, [id]);
+        progress.AddDiscovered(1);
+        progress.AddCompared(1);
+        if (CanScan(session.Get(id)))
+        {
+            session.SetDirectoryIdentities(id, source.Identity, null);
+            ScanBranch(session, new Folder(id, name, int.MaxValue), exclusions, control, progress, null, refreshBoundary: false);
+        }
+        session.Changed(0);
+        return session;
+    }
+
     public void Scan(ComparisonSession session, int root, int levels, OperationControl control, ProgressTracker progress,
         Action<ComparisonSession>? firstDirectory = null)
     {
@@ -418,7 +450,7 @@ public sealed class ComparisonService(IScanFileSystem fileSystem)
                 if (backup is { } existing && (!existing.Reparse || existing.Link is not null) &&
                     session.Backup.Volume.FileSystem == "NTFS")
                     return (new(ComparisonStatus.Modified, ProposedAction.Update), ScanState.Complete,
-                        "Copy the link here and keep the existing backup item beside it under a new name.");
+                        "Copy the link here. Choose whether to keep or remove the existing backup item when approving the plan.");
             }
             if (original is null)
                 return (new(ComparisonStatus.BackupOnly, ProposedAction.Keep), ScanState.Complete,

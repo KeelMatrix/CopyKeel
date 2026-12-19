@@ -96,6 +96,13 @@ public sealed class WindowsFileSystem(RecoveryStore? recovery = null) : IScanFil
     public DirectoryListing List(Endpoint root, string relative, CancellationToken cancellationToken) =>
         List(root, relative, new OperationControl(cancellationToken), _ => { });
 
+    public DirectoryIdentity? RootIdentity(Endpoint root, OperationControl control)
+    {
+        control.Checkpoint();
+        using var directory = Pin(root);
+        return IdentityOf(WindowsNative.Inspect(directory.Handle));
+    }
+
     public DirectoryListing List(Endpoint root, string relative, OperationControl control, Action<int> discovered)
     {
         using var directory = Pin(root, relative);

@@ -348,8 +348,8 @@ public sealed class DesktopTests
                     SymbolicLinkTests.GiveLink(disk.Identify(explorerSource), "blocked", SymbolicLinkStamp.WindowsTag, "lib", directory: true);
                     model.Filter = model.Filters[0];
                     model.RunCommand("Compare");
-                    await WaitFor(() => model.Idle && model.Rows.Any(row => row.Action == "Keep both"));
-                    var keep = Assert.Single(model.Rows, row => row.Action == "Keep both");
+                    await WaitFor(() => model.Idle && model.Rows.Any(row => row.Action == "Resolve link"));
+                    var keep = Assert.Single(model.Rows, row => row.Action == "Resolve link");
                     Assert.Equal("Link", keep.OriginalSize);
                     Assert.True(keep.Picked);
                     Assert.False(keep.CanExpand);
@@ -369,15 +369,70 @@ public sealed class DesktopTests
                             var buttons = Assert.Single(layout.Children.OfType<StackPanel>());
                             Assert.Contains(buttons.Children.OfType<Button>(), button =>
                                 Equals(button.Content, "Keep both and apply changes") && !button.IsDefault);
+                            Assert.Contains(buttons.Children.OfType<Button>(), button =>
+                                Equals(button.Content, "Replace links and delete old items…") && !button.IsDefault);
                         }
                         finally
                         {
                             approval.Close();
                         }
                     }, DispatcherPriority.ApplicationIdle);
-                    Assert.False(new Dialogs(window).ConfirmPlan(linkPlan));
+                    Assert.False(new Dialogs(window).ConfirmPlan(linkPlan, out _));
                     await inspectPlan;
                     Assert.Null(new DirectoryInfo(backupBlocked.FullName).LinkTarget);
+
+                    var approveRemoval = dispatcher.InvokeAsync(async () =>
+                    {
+                        var approval = Assert.Single(app.Windows.OfType<Window>(), candidate => candidate.Owner == window);
+                        var clickConfirm = dispatcher.InvokeAsync(() =>
+                        {
+                            var confirm = Assert.Single(app.Windows.OfType<Window>(), candidate =>
+                                candidate.Title.StartsWith("Permanently delete existing backup items", StringComparison.Ordinal));
+                            var footer = Assert.Single(Assert.IsType<DockPanel>(confirm.Content).Children.OfType<StackPanel>());
+                            var delete = Assert.Single(footer.Children.OfType<Button>(), button =>
+                                Equals(button.Content, "Delete old items and apply changes"));
+                            Assert.False(delete.IsDefault);
+                            delete.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                        }, DispatcherPriority.ApplicationIdle);
+                        var footer = Assert.Single(Assert.IsType<DockPanel>(approval.Content).Children.OfType<StackPanel>());
+                        Assert.Single(footer.Children.OfType<Button>(), button =>
+                            Equals(button.Content, "Replace links and delete old items…")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                        await clickConfirm;
+                    }, DispatcherPriority.ApplicationIdle);
+                    Assert.True(new Dialogs(window).ConfirmPlan(linkPlan, out var removePlan));
+                    await approveRemoval.Task.Unwrap();
+                    Assert.True(Assert.Single(removePlan.Operations, operation => operation.Keep is not null).Keep!.RemoveAfterInstall);
+                    Assert.Null(new DirectoryInfo(backupBlocked.FullName).LinkTarget);
+
+                    var freshSource = Directory.CreateDirectory(Path.Combine(root, "FreshSource")).FullName;
+                    var freshTarget = Directory.CreateDirectory(Path.Combine(root, "FreshTarget")).FullName;
+                    var freshFile = Path.Combine(freshSource, "fresh.txt");
+                    File.WriteAllText(freshFile, "fresh copy");
+                    var chooseFresh = dispatcher.InvokeAsync(() =>
+                    {
+                        var dialog = Assert.Single(app.Windows.OfType<Window>(), candidate =>
+                            candidate.Title.StartsWith("Fresh backup", StringComparison.Ordinal));
+                        var layout = Assert.IsType<DockPanel>(dialog.Content);
+                        var body = Assert.IsType<StackPanel>(Assert.Single(layout.Children.OfType<ScrollViewer>()).Content);
+                        var fields = body.Children.OfType<TextBox>().ToArray();
+                        Assert.Equal(2, fields.Length);
+                        fields[0].Text = freshFile;
+                        fields[1].Text = freshTarget;
+                        var footer = Assert.Single(layout.Children.OfType<StackPanel>());
+                        Assert.Single(footer.Children.OfType<Button>(), button =>
+                            Equals(button.Content, "Prepare backup")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    }, DispatcherPriority.ApplicationIdle);
+                    model.RunCommand("FreshBackup");
+                    await chooseFresh;
+                    await WaitFor(() => app.Windows.OfType<Window>().Any(candidate =>
+                        candidate.Title.StartsWith("Approve fresh backup", StringComparison.Ordinal)));
+                    var freshApproval = Assert.Single(app.Windows.OfType<Window>(), candidate =>
+                        candidate.Title.StartsWith("Approve fresh backup", StringComparison.Ordinal));
+                    var freshFooter = Assert.Single(Assert.IsType<DockPanel>(freshApproval.Content).Children.OfType<StackPanel>());
+                    Assert.Single(freshFooter.Children.OfType<Button>(), button =>
+                        Equals(button.Content, "Create backup")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    await WaitFor(() => model.Idle && File.Exists(Path.Combine(freshTarget, "fresh.txt")));
+                    Assert.Equal("fresh copy", File.ReadAllText(Path.Combine(freshTarget, "fresh.txt")));
 
                     app.ApplyTheme(AppTheme.Light);
                     window.Close();

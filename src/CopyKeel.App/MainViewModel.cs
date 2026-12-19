@@ -116,6 +116,7 @@ internal sealed class MainViewModel : Observable
         var commands = new Dictionary<string, ICommand>();
         Add("Compare", _ => Compare());
         Add("CompareAll", _ => CompareAll(), () => Idle && Profiles.Count > 0);
+        Add("FreshBackup", _ => FreshBackup());
         Add("BrowseOriginal", _ => Browse(false));
         Add("BrowseBackup", _ => Browse(true));
         Add("Settings", _ => EditSettings());
@@ -509,6 +510,40 @@ internal sealed class MainViewModel : Observable
         Status = interrupted ? "Comparison cancelled. Discovered results are partial." :
             detached ? "Comparison finished. Using the new folders. Your saved profile is kept. Save a new profile to preserve versions." :
             integrity ? "SHA-256 integrity comparison finished." : "Comparison finished.";
+    }
+
+    private async Task FreshBackup()
+    {
+        if (dialogs.FreshBackup(OriginalPath, BackupPath) is not { } paths)
+            return;
+        var options = comparison with { Depth = null, Exclusions = [], ExcludeHidden = false, ExcludeSystem = false };
+        var copyOptions = copy with { PreserveVersions = false };
+        var prepared = await Track((operation, tracker) =>
+        {
+            tracker.Observe(OperationPhase.Discovering, paths.Original);
+            if (!Path.IsPathFullyQualified(paths.Original))
+                throw new ArgumentException("Choose an absolute original file or folder path.");
+            var item = Path.TrimEndingDirectorySeparator(Path.GetFullPath(paths.Original));
+            var sourceFolder = Path.GetDirectoryName(item)
+                ?? throw new ArgumentException("To back up a whole drive, use the regular Compare workflow.");
+            var source = disk.Identify(sourceFolder);
+            var backup = disk.Identify(paths.BackupParent);
+            WindowsFileSystem.ValidateRoots(source, backup);
+            var fresh = comparisonService.CompareNewItem(source, backup, Path.GetFileName(item), options, operation, tracker);
+            var summary = fresh.Summarize(operation.Token);
+            if (!summary.Complete || summary[ComparisonStatus.Conflict] > 0 || summary[ComparisonStatus.Error] > 0 ||
+                summary[ComparisonStatus.Excluded] > 0)
+                throw new SafetyException("Some items could not be included in a complete fresh backup. Use Compare to review the original and backup folders.");
+            var plan = PlanBuilder.Build(fresh, adhoc, copyOptions, disk.Details(backup).AllocationUnit, operation.Token);
+            return (Session: fresh, Plan: plan, Name: Path.GetFileName(item));
+        });
+        if (prepared.Plan.Operations.IsDefaultOrEmpty)
+            throw new ArgumentException("The selected item could not be included in a backup.");
+        if (!dialogs.ConfirmPlan(prepared.Plan, out var approved, freshItem: prepared.Name))
+            return;
+        var approval = approved.Approve(prepared.Session);
+        ClearSession();
+        SetReport(await Track((operation, tracker) => engine.Execute(approval, operation, tracker), approved));
     }
 
     private async Task CompareAll()
@@ -939,8 +974,9 @@ internal sealed class MainViewModel : Observable
             SetReport(await Track((operation, tracker) => engine.DryRun(plan, operation, tracker)));
             return;
         }
-        if (!dialogs.ConfirmPlan(plan, retry))
+        if (!dialogs.ConfirmPlan(plan, out var approvedPlan, retry))
             return;
+        plan = approvedPlan;
         var approval = plan.Approve(current);
         var report = await Track((operation, tracker) => engine.Execute(approval, operation, tracker), plan);
         sessionApplied = true;
@@ -976,6 +1012,7 @@ internal sealed class MainViewModel : Observable
             $"{counts.GetValueOrDefault(RunStatus.CompletedRecoveryPending):N0} installed, recovery pending · " +
             $"{counts.GetValueOrDefault(RunStatus.RecoveryRequired):N0} require recovery · " +
             $"{counts.GetValueOrDefault(RunStatus.IncompleteMetadata):N0} incomplete metadata" +
+            (counts.TryGetValue(RunStatus.CompletedCleanupPending, out var cleanupPending) ? $" · {cleanupPending:N0} links installed, old items remain" : "") +
             (report.Plan.Summary.Partial ? " · Partial comparison" : "") +
             (report.OmittedIssues > 0 ? $" · {report.OmittedIssues:N0} additional messages omitted" : "");
         Notify(nameof(ReportSummary));
@@ -1214,10 +1251,10 @@ internal sealed class MainViewModel : Observable
                     RequireOutsideOriginals(target, RelativePath.Parent(relative), sources);
                     return versions.PrepareTransfer(backup, choice.Item, target, relative, restore, copy);
                 });
-                if (dialogs.ConfirmPlan(plan))
+                if (dialogs.ConfirmPlan(plan, out var approved))
                 {
-                    var approval = plan.ApproveArchiveTransfer();
-                    SetReport(await Track((operation, tracker) => engine.Execute(approval, operation, tracker), plan));
+                    var approval = approved.ApproveArchiveTransfer();
+                    SetReport(await Track((operation, tracker) => engine.Execute(approval, operation, tracker), approved));
                     if (restore)
                         ClearSession();
                 }

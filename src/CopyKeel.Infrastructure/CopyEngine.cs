@@ -9,7 +9,7 @@ using Microsoft.Win32.SafeHandles;
 
 namespace CopyKeel.Infrastructure;
 
-public enum RunStatus : byte { Pending, Completed, Failed, Skipped, IncompleteMetadata, CompletedRecoveryPending, RecoveryRequired }
+public enum RunStatus : byte { Pending, Completed, Failed, Skipped, IncompleteMetadata, CompletedRecoveryPending, RecoveryRequired, CompletedCleanupPending }
 public sealed record RunIssue(string Path, OperationPhase Phase, string Message, bool Warning);
 public sealed record RunReport(SyncPlan Plan, ImmutableArray<RunStatus> Results, IReadOnlyList<RunIssue> Issues,
     long OmittedIssues, long ErrorCount, bool Interrupted, bool DryRun,
@@ -21,13 +21,15 @@ public sealed record RunReport(SyncPlan Plan, ImmutableArray<RunStatus> Results,
     public bool IsRetryable(int index) => Results[index] is RunStatus.Pending or RunStatus.Failed or RunStatus.Skipped;
 
     public string Outcome => Results.Any(status => status is RunStatus.CompletedRecoveryPending or RunStatus.RecoveryRequired)
-        ? "Recovery required" : Interrupted ? "Interrupted" : Successful ? "Completed" : "Completed with failures or incomplete metadata";
+        ? "Recovery required" : Interrupted ? "Interrupted" : Successful ? "Completed" :
+        Results.All(status => status is RunStatus.Completed or RunStatus.CompletedCleanupPending)
+            ? "Completed with old items remaining" : "Completed with failures or incomplete metadata";
 }
 
 internal enum CopyCheckpoint
 {
     DirectoryCreated, BeforeDirectoryMetadata, Reserved, StagingCreated, Copying, Verified, MetadataApplied,
-    Prepared, PreviousMoved, Renamed, InstalledRecorded, RollbackDeleted, BeforeRecordRemoval
+    Prepared, PreviousMoved, Renamed, InstalledRecorded, RollbackDeleted, BeforeRecordRemoval, BeforePreservedRemoval
 }
 
 public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recovery, CopyTimings? timings = null)
@@ -382,6 +384,23 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
                 var cleanup = StartTiming();
                 recovery.Forget(record.Id);
                 RecordTiming(CopyStage.RecoveryCleanup, cleanup);
+                var committed = record;
+                record = null;
+                if (operation.Keep?.RemoveAfterInstall == true)
+                {
+                    try
+                    {
+                        Checkpoint?.Invoke(CopyCheckpoint.BeforePreservedRemoval, operation.RelativePath);
+                        RemoveDisplacedLinkItem(plan, operation, committed, control);
+                    }
+                    catch (Exception failure) when (Expected(failure) || failure is OperationCanceledException)
+                    {
+                        if (Critical(failure))
+                            run.Stop();
+                        return (RunStatus.CompletedCleanupPending,
+                            $"The link was installed, but the old item could not be completely removed. Check {committed.RollbackName} in the backup folder. {failure.Message}");
+                    }
+                }
                 run.Progress.Record(OperationPhase.Cleanup, operation.Size, run.Progress.ActiveSeconds - started);
             }
             return (RunStatus.Completed, null);
@@ -399,6 +418,9 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
                     RecordTiming(CopyStage.RecoveryCleanup, cleanup);
                     if (recovered == RecoveryDisposition.Installed)
                     {
+                        if (operation.Keep?.RemoveAfterInstall == true)
+                            return (RunStatus.CompletedCleanupPending,
+                                $"The link was installed. Recovery kept the old item at {record.RollbackName}. You can remove it after checking its contents.");
                         run.Issue(operation.RelativePath, OperationPhase.Committing,
                             $"Installation succeeded and cleanup was reconciled. {failure.Message}", warning: true);
                         return (RunStatus.Completed, null);
@@ -521,7 +543,7 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
             }
             save(record);
             Checkpoint?.Invoke(CopyCheckpoint.InstalledRecorded, operation.RelativePath);
-            if (record.KeepsBoth)
+            if (record.KeepsBoth && operation.Keep?.RemoveAfterInstall != true)
                 run.Issue(operation.RelativePath, OperationPhase.Committing,
                     $"Copied the link. The previous backup item was kept beside it as {record.RollbackName}.", warning: true);
             Measure(OperationPhase.Committing, started);
@@ -552,6 +574,88 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
 
         void Measure(OperationPhase phase, double from) =>
             run.Progress.Record(phase, operation.Size, run.Progress.ActiveSeconds - from);
+    }
+
+    private static void RemoveDisplacedLinkItem(SyncPlan plan, PlannedOperation operation, ActiveMutation record,
+        OperationControl control)
+    {
+        // The installation and both identities are already durable. Cleanup is deliberately
+        // performed only during this approved run; recovery never resumes recursive deletion.
+        if (!record.KeepsBoth || record.Stage != MutationStage.Installed ||
+            record.Displaced is not { } displaced || record.Installed is not { } installed)
+            throw new SafetyException("The previous item could not be identified for removal.");
+        using var parent = WindowsFileSystem.Pin(plan.Backup, RelativePath.Parent(operation.RelativePath));
+        PlannedPaths.Require(parent, operation.BackupParent, operation.RelativePath);
+        var name = RelativePath.Name(operation.RelativePath);
+        using var final = WindowsNative.OpenChild(parent.Handle, name, WindowsNative.ReadAttributes, FileShare.Read,
+            exactCase: WindowsFileSystem.CheckCase(parent, name));
+        if (final is null || !installed.Matches(WindowsNative.InspectLinkAware(final)))
+            throw new StaleDataException("The installed link changed.");
+        using var old = WindowsNative.OpenChild(parent.Handle, record.RollbackName,
+            WindowsNative.GenericRead | WindowsNative.Delete, FileShare.Read,
+            exactCase: WindowsFileSystem.CheckCase(parent, record.RollbackName));
+        if (old is null || !displaced.Matches(WindowsNative.InspectLinkAware(old)))
+            throw new StaleDataException("The previous backup item changed.");
+        DeleteTree(old, control);
+    }
+
+    private static void DeleteTree(SafeFileHandle root, OperationControl control)
+    {
+        // Open every child relative to the held directory, with OPEN_REPARSE_POINT.
+        // A link, junction or placeholder is a leaf, even if Windows reports it as a directory.
+        var stack = new Stack<(SafeFileHandle Handle, IEnumerator<DiskEntry> Entries)>();
+        var current = root;
+        try
+        {
+            while (true)
+            {
+                control.Checkpoint();
+                var stamp = WindowsNative.Inspect(current).Stamp;
+                if (stamp.IsDirectoryObject && !stamp.Reparse)
+                {
+                    var entries = WindowsFileSystem.Enumerate(WindowsNative.CanonicalPath(current)).GetEnumerator();
+                    stack.Push((current, entries));
+                }
+                else
+                {
+                    WindowsNative.DeleteOwned(current);
+                    if (current != root)
+                        current.Dispose();
+                }
+                while (stack.TryPeek(out var frame))
+                {
+                    control.Checkpoint();
+                    if (frame.Entries.MoveNext())
+                    {
+                        var entry = frame.Entries.Current;
+                        if (Exclusions.IsReservedName(entry.Name))
+                            throw new SafetyException("The old folder contains CopyKeel recovery or version files.");
+                        current = WindowsNative.OpenChild(frame.Handle, entry.Name,
+                            WindowsNative.GenericRead | WindowsNative.Delete, FileShare.Read, exactCase: true)
+                            ?? throw new StaleDataException("An item in the old folder changed during removal.");
+                        break;
+                    }
+                    frame.Entries.Dispose();
+                    WindowsNative.DeleteOwned(frame.Handle);
+                    stack.Pop();
+                    if (frame.Handle != root)
+                        frame.Handle.Dispose();
+                }
+                if (stack.Count == 0)
+                    return;
+            }
+        }
+        finally
+        {
+            if (current != root)
+                current.Dispose();
+            while (stack.TryPop(out var frame))
+            {
+                frame.Entries.Dispose();
+                if (frame.Handle != root)
+                    frame.Handle.Dispose();
+            }
+        }
     }
 
     private static SafeFileHandle OpenPlannedLink(SyncPlan plan, PlannedOperation operation,
@@ -1065,7 +1169,7 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
                 Progress.Complete(index, status switch
                 {
                     RunStatus.Completed => OperationOutcome.Completed,
-                    RunStatus.CompletedRecoveryPending => OperationOutcome.CommittedWithIssues,
+                    RunStatus.CompletedRecoveryPending or RunStatus.CompletedCleanupPending => OperationOutcome.CommittedWithIssues,
                     RunStatus.Failed or RunStatus.RecoveryRequired => OperationOutcome.Failed,
                     _ => OperationOutcome.Skipped
                 });

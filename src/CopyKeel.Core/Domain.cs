@@ -105,6 +105,7 @@ public readonly record struct PathObservation(FileStamp Stamp, DirectoryIdentity
 public interface IScanFileSystem
 {
     DirectoryListing List(Endpoint root, string relative, CancellationToken cancellationToken);
+    DirectoryIdentity? RootIdentity(Endpoint root, OperationControl control) => List(root, "", control.Token).Identity;
     DirectoryListing List(Endpoint root, string relative, OperationControl control, Action<int> discovered)
     {
         control.Checkpoint();

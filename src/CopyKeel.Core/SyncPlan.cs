@@ -2,7 +2,7 @@ using System.Collections.Immutable;
 
 namespace CopyKeel.Core;
 
-public sealed record KeptBackup(Guid Id, DirectoryIdentity Identity)
+public sealed record KeptBackup(Guid Id, DirectoryIdentity Identity, bool RemoveAfterInstall = false)
 {
     public static string Name(string relativePath, Guid id)
     {
@@ -63,6 +63,15 @@ public sealed class SyncPlan
         if (!Matches(session) || Operations.IsDefaultOrEmpty)
             throw new StaleDataException("The comparison or selection changed after this plan was prepared.");
         return new ApprovedPlan(this);
+    }
+
+    public SyncPlan WithLinkConflictRemoval(bool remove)
+    {
+        var operations = Operations.Select(operation => operation.Keep is { } keep
+            ? operation with { Keep = keep with { RemoveAfterInstall = remove } }
+            : operation).ToImmutableArray();
+        // Keep the conservative space estimate. The old data still exists until the link is installed.
+        return new(SessionIdentity, Revision, ProfileId, Original, Backup, Options, operations, Summary, IsArchiveTransfer);
     }
 
     public ApprovedPlan ApproveArchiveTransfer()
