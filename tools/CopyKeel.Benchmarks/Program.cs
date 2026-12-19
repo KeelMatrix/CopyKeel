@@ -18,6 +18,7 @@ internal static class Program
             Console.WriteLine("CopyKeel benchmark\n--count N --shape mixed|deep|wide --changed N --real --payload-kib N --large-mib N --copy");
             Console.WriteLine("--copy-kind mixed|new|replace|verified --verification basic|size|sha256 --versions --workers N");
             Console.WriteLine("--ambient render | compare [--passes N] | copy --real --copy [--count N]  [--pairs N]");
+            Console.WriteLine("--restore present|few|photos|tree|wide|deep");
             return 0;
         }
 
@@ -25,16 +26,21 @@ internal static class Program
         {
             if (args is ["--ambient", ..])
                 return AmbientBenchmark.Run(args[1..]);
+            if (args is ["--restore", ..])
+            {
+                RestoreBenchmark.Run(args[1..]);
+                return 0;
+            }
             var options = Options.Parse(args);
             if (options.Real)
             {
                 using var dataset = PhysicalData.Create(options);
-                RunWithDispatcher(options, dataset.FileSystem, dataset.Original, dataset.Backup, dataset.State);
+                RunWithDispatcher(() => Measure(options, dataset.FileSystem, dataset.Original, dataset.Backup, dataset.State));
             }
             else
             {
                 var synthetic = new SyntheticData(options);
-                RunWithDispatcher(options, synthetic, SyntheticData.Original, SyntheticData.Backup, null);
+                RunWithDispatcher(() => Measure(options, synthetic, SyntheticData.Original, SyntheticData.Backup, null));
             }
             return 0;
         }
@@ -45,7 +51,7 @@ internal static class Program
         }
     }
 
-    private static void RunWithDispatcher(Options options, IScanFileSystem disk, Endpoint original, Endpoint backup, LocalState? state)
+    internal static void RunWithDispatcher(Action measure)
     {
         var dispatcher = Dispatcher.CurrentDispatcher;
         var display = new DispatcherFrame();
@@ -58,7 +64,7 @@ internal static class Program
             last = Stopwatch.GetTimestamp();
         };
         timer.Start();
-        var workload = Task.Run(() => Measure(options, disk, original, backup, state));
+        var workload = Task.Run(measure);
         _ = workload.ContinueWith(_ => dispatcher.BeginInvoke(() => display.Continue = false), TaskScheduler.Default);
         Dispatcher.PushFrame(display);
         timer.Stop();

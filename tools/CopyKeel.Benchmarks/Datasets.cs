@@ -7,6 +7,8 @@ namespace CopyKeel.Benchmarks;
 internal sealed record Options(int Count, string Shape, int Changed, bool Real, int PayloadKiB, int LargeMiB, bool Copy,
     string CopyKind, VerificationMode Verification, bool Versions, int Workers)
 {
+    public int? MissingFiles { get; init; }
+
     public static Options Parse(string[] args)
     {
         var count = 10_000;
@@ -77,6 +79,9 @@ internal static class Shape
     public static string Name(int index) => $"file-{index:D8}.dat";
     public static bool BackupMissing(int index, Options options) => options.CopyKind switch
     {
+        // Distribute an exact count across the collection, independently of edited files.
+        _ when options.MissingFiles is int missing =>
+            (index + 1L) * missing / options.Count != (long)index * missing / options.Count,
         "new" => BackupOlder(index, options.Changed),
         "replace" or "verified" => false,
         _ => index % 100 < (options.Changed + 1) / 2
