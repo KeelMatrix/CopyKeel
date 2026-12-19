@@ -648,12 +648,12 @@ public sealed class ComparisonService(IScanFileSystem fileSystem)
                     ProposedAction.Review, VerificationState.Sha256Different);
             return new(result, null, verified);
 
-            PathObservation Observe(Endpoint root, FileStamp expected)
+            RestoreFile Observe(Endpoint root, FileStamp expected)
             {
-                if (fileSystem.Probe(root, path, control) is not { Identity: not null, Changed: not null } observed ||
+                if (fileSystem.Probe(root, path, control) is not { Identity: { } identity, Changed: { } changed } observed ||
                     observed.Stamp != expected)
                     throw new StaleDataException("A file changed or is unavailable. Compare again before restoring.");
-                return observed;
+                return new(identity, changed);
             }
         }
         catch (Exception failure) when (IsFileError(failure))

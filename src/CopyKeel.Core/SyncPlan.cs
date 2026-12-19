@@ -23,8 +23,9 @@ public readonly record struct PlannedOperation(
 {
     internal ComparisonDigests? Evidence { get; init; }
     internal RestoreEvidence? Restoration { get; init; }
-    internal PathObservation? RestoreSource => Restoration?.Source;
-    internal PathObservation? RestoreTarget => Restoration?.Target;
+    internal PathObservation? RestoreSource => Restoration?.Source.Observe(Original);
+    internal PathObservation? RestoreTarget => ExpectedBackup is { } prior ? Restoration?.Target?.Observe(prior) : null;
+    internal FileDigest? RestoreDigest => Restoration?.SourceDigest;
     public long Size => Type == OperationType.CreateDirectory ? 0 : Original.Size;
     public string InputPath => ArchiveSource ?? RelativePath;
 }
@@ -146,7 +147,10 @@ public static class PlanBuilder
         }
         using var worker = control?.EnterWorker();
         progress?.Observe(OperationPhase.Planning, "");
-        var operations = ImmutableArray.CreateBuilder<PlannedOperation>();
+        var selected = session.Selection;
+        var operations = restoring
+            ? ImmutableArray.CreateBuilder<PlannedOperation>(checked((int)(selected.Files + selected.Directories)))
+            : ImmutableArray.CreateBuilder<PlannedOperation>();
         var dependencies = new Dictionary<int, int>();
 
         foreach (var id in session.Traverse())
@@ -188,7 +192,7 @@ public static class PlanBuilder
                 relative, original, entry.Backup, entry.Approved, dependency, false,
                 OriginalParent: sourceParent, BackupParent: backupParent, Keep: keep)
             {
-                Restoration = restoring ? BindRestoreFile(session, entry, relative, control!) : null,
+                Restoration = restoring ? BindRestoreFile(session, entry, relative, control!, progress) : null,
                 Evidence = entry.Result.Verification == VerificationState.Sha256Different
                     ? session.GetEvidence(id) ?? throw new StaleDataException("Verify the changed file again before copying.")
                     : null
@@ -196,7 +200,7 @@ public static class PlanBuilder
         }
 
         var partial = session.Get(0).Scan != ScanState.Complete;
-        var approved = operations.ToImmutable();
+        var approved = operations.DrainToImmutable();
         if (session.Revision != revision)
             throw new StaleDataException("The selection changed while preparing the plan. Review it again.");
         return new(session.Identity, revision, profileId, session.Original, session.Backup, options, approved,
@@ -205,7 +209,7 @@ public static class PlanBuilder
     }
 
     private static RestoreEvidence BindRestoreFile(ComparisonSession session, ComparisonEntry entry, string path,
-        OperationControl control)
+        OperationControl control, ProgressTracker? progress)
     {
         if (entry.Backup.HasValue)
         {
@@ -219,9 +223,22 @@ public static class PlanBuilder
         // Probe only selected missing files, once, when freezing the plan. Existing
         // files need neither a per-file open nor content reads in missing-only mode.
         var source = session.RestoreScanner!.Probe(session.Original, path, control);
-        if (source is not { Identity: not null, Changed: not null } observed || observed.Stamp != entry.Original)
+        if (source is not { Identity: { } identity, Changed: { } changed } observed || observed.Stamp != entry.Original)
             throw new StaleDataException($"The backup file changed or is unavailable. Compare again before restoring {path}.");
-        return new(observed, null);
+        var file = new RestoreFile(identity, changed);
+        // An edit and a timestamp reset can share a single NTFS clock tick.
+        // FAT-family volumes do not supply independent NTFS change times.
+        // Bind a digest only where the metadata cannot distinguish such edits.
+        if (session.Original.Volume.FileSystem == "NTFS" && changed > 0 &&
+            changed < DateTime.UtcNow.ToFileTimeUtc() - TimeSpan.TicksPerSecond)
+            return new(file);
+
+        var parent = session.GetDirectoryIdentity(entry.Parent, backup: false);
+        var digest = session.RestoreScanner.Hash(session.Original, path, observed.Stamp, parent, control,
+            progress is null ? null : progress.AddVerified);
+        if (session.RestoreScanner.Probe(session.Original, path, control) != observed)
+            throw new StaleDataException($"The backup file changed while preparing {path}. Compare again.");
+        return new(file, SourceDigest: FileDigest.From(digest));
     }
 
     internal static SyncPlan ArchiveTransfer(Endpoint source, Endpoint destination, Guid profileId, string sourceName,

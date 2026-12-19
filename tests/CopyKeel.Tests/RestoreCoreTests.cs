@@ -327,6 +327,37 @@ public sealed class RestoreCoreTests
         Assert.ThrowsAny<OperationCanceledException>(() => PlanBuilder.Build(session, Guid.Empty, new(), 4096, cancellation.Token));
     }
 
+    [Theory]
+    [InlineData("NTFS", false, false)]
+    [InlineData("NTFS", true, true)]
+    [InlineData("FAT32", false, true)]
+    [InlineData("exFAT", false, true)]
+    public void Bind_only_selected_missing_files_when_change_time_cannot_distinguish_edits(
+        string fileSystem, bool recent, bool expectDigest)
+    {
+        var source = Backup with { Volume = Backup.Volume with { FileSystem = fileSystem } };
+        disk.Put(source, "", new("existing", Photo), new("chosen", Photo), new("unchecked", Photo));
+        disk.Put(Destination, "", new DiskEntry("existing", Photo));
+        disk.Changes[(source.RootId, "chosen")] = recent ? DateTime.UtcNow.AddSeconds(1).ToFileTimeUtc() : 123;
+        var session = new ComparisonService(disk).CompareRestore(source, Destination,
+            RestoreMode.MissingOnly, null, control, new());
+        session.Select([Row(session, "unchecked").Id], false);
+        Assert.Equal(0, disk.HashCount);
+        var plan = Plan(session);
+        var chosen = Assert.Single(plan.Operations);
+        Assert.Equal("chosen", chosen.RelativePath);
+        Assert.Equal(expectDigest, chosen.RestoreDigest.HasValue);
+        Assert.Equal(expectDigest ? 1 : 0, disk.HashCount);
+        Assert.All(disk.Probed, key => Assert.Equal((source.RootId, "chosen"), key));
+        var retry = PlanBuilder.Retry(plan, new HashSet<int> { 0 }, 4096);
+        Assert.Equal(chosen, Assert.Single(retry.Operations));
+        if (expectDigest)
+        {
+            disk.OnHash = () => disk.Changes[(source.RootId, "chosen")]++;
+            Assert.Throws<StaleDataException>(() => Plan(session));
+        }
+    }
+
     private sealed class Disk : IScanFileSystem
     {
         private readonly Dictionary<(ulong Root, string Path), DiskEntry[]> folders = [];

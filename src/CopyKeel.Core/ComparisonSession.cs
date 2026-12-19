@@ -41,7 +41,13 @@ internal readonly record struct FileDigest(ulong A, ulong B, ulong C, ulong D)
         : throw new InvalidDataException("Expected a SHA-256 file digest.");
 }
 
-internal sealed record RestoreEvidence(PathObservation Source, PathObservation? Target);
+// FileStamp is already part of the operation. Keep just identity and change
+// time for large plans, then reconstruct the observation beside the open handle.
+internal readonly record struct RestoreFile(DirectoryIdentity Identity, long Changed)
+{
+    public PathObservation Observe(FileStamp stamp) => new(stamp, Identity) { Changed = Changed };
+}
+internal sealed record RestoreEvidence(RestoreFile Source, RestoreFile? Target = null, FileDigest? SourceDigest = null);
 internal sealed record ComparisonDigests(FileDigest Original, FileDigest Backup, RestoreEvidence? Restoration = null);
 
 public sealed class ComparisonSession
