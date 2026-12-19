@@ -160,6 +160,32 @@ public sealed partial class RestoreIoTests
         Assert.False(File.Exists(To(record.TempName)));
     }
 
+    [Fact]
+    public void A_displaced_item_with_an_ordinary_saved_name_cannot_escape_unresolved_link_recovery()
+    {
+        const string previous = "old";
+        var id = Guid.NewGuid();
+        var saved = KeptBackup.Name(previous, id);
+        File.WriteAllText(From(saved), "displaced data");
+        var session = Compare();
+        var plan = Build(session);
+        var approval = plan.ApproveRestore(session);
+        // A pending link transaction can be published by another instance during approval.
+        using var parent = WindowsFileSystem.Pin(source);
+        using var displaced = WindowsFileSystem.OpenFile(parent, saved, WindowsNative.ReadAttributes, FileShare.ReadWrite)!;
+        var link = new FileStamp(0, DateTime.UtcNow.Ticks, FileAttributes.ReparsePoint,
+            new SymbolicLinkStamp(SymbolicLinkStamp.WindowsTag, new string('0', 64)));
+        state.Recovery.Save(new ActiveMutation(id, source, previous, WindowsNative.Inspect(parent.Handle).Identity,
+            RecoveryFile.Capture(WindowsNative.Inspect(displaced)), MutationStage.Prepared,
+            new RecoveryFile(new(123, 456), link, 0, 1), LinkSource: link));
+        var report = Engine().Execute(approval, control, new(plan));
+        Assert.False(report.Successful);
+        Assert.False(Engine().CanRetry(report));
+        Assert.Contains(report.Issues, issue => issue.Message.Contains("interrupted changes", StringComparison.Ordinal));
+        Assert.Empty(Directory.EnumerateFileSystemEntries(target.DisplayPath));
+        Assert.Equal("displaced data", File.ReadAllText(From(saved)));
+    }
+
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern bool CreateHardLink(string name, string existing, IntPtr attributes);
 

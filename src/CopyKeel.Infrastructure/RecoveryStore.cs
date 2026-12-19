@@ -85,7 +85,7 @@ public sealed partial class RecoveryStore
         }
     }
 
-    internal void CheckCapacity(Endpoint destination)
+    internal void CheckCapacity(Endpoint destination, Endpoint? restoreSource = null)
     {
         var records = Directory.EnumerateFiles(directory, "*.json").Take(RecordLimit - 8).ToArray();
         if (records.Length >= RecordLimit - 8)
@@ -102,6 +102,11 @@ public sealed partial class RecoveryStore
             {
                 throw new SafetyException($"An active recovery record needs attention. {Path.GetFileName(path)}. {failure.Message}");
             }
+            // Once names can move, a displaced folder or an unconfirmed install
+            // can look exactly like ordinary user data. Do not restore either.
+            if (restoreSource is not null && record.Backup.Overlaps(restoreSource) &&
+                (record.Stage >= MutationStage.Prepared || record.Manual is not null))
+                throw new SafetyException("This backup contains interrupted changes. Review them in Tools before restoring.");
             if (record.Backup.Volume == destination.Volume &&
                 (record.Backup.RootId == destination.RootId || Covers(record.Backup.RelativeRoot, destination.RelativeRoot) ||
                  Covers(destination.RelativeRoot, record.Backup.RelativeRoot)))

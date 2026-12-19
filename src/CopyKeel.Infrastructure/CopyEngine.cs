@@ -67,7 +67,7 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
         {
             using var restoreRoots = PinRestore(plan, control);
             CheckPlan(plan);
-            recovery.CheckCapacity(plan.Backup);
+            CheckRecovery(plan);
             for (var index = 0; index < plan.Operations.Length; index++)
             {
                 control.Checkpoint();
@@ -118,7 +118,7 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
             control.Checkpoint();
             using var restoreRoots = PinRestore(plan, control);
             using var exclusive = recovery.Lock();
-            recovery.CheckCapacity(plan.Backup);
+            CheckRecovery(plan);
             CheckPlan(plan);
             for (var index = 0; index < plan.Operations.Length; index++)
             {
@@ -244,6 +244,9 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
         return result;
     }
 
+    private void CheckRecovery(SyncPlan plan) =>
+        recovery.CheckCapacity(plan.Backup, plan.Restore.HasValue ? plan.Original : null);
+
     private RestoreLocations.RootLease? PinRestore(SyncPlan plan, OperationControl control)
     {
         if (plan.Restore is null && restoration is null)
@@ -258,7 +261,7 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
     {
         control ??= new OperationControl(CancellationToken.None);
         using var restoreRoots = PinRestore(plan, control);
-        recovery.CheckCapacity(plan.Backup);
+        CheckRecovery(plan);
         // The approval dialog shows the plan's space snapshot and disables
         // approval when insufficient. Dry runs and execution check live space.
         CheckPlan(plan, beforeApproval: true);
@@ -277,7 +280,7 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
             return false;
         try
         {
-            recovery.CheckCapacity(report.Plan.Backup);
+            CheckRecovery(report.Plan);
             return true;
         }
         catch (Exception failure) when (Expected(failure))
