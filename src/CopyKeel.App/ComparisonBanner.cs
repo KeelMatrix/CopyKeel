@@ -20,7 +20,7 @@ internal sealed record ComparisonBanner(ComparisonTone Tone, string Title, strin
         if (cancelled || !summary.Complete)
         {
             var detail = cancelled ? "The comparison was cancelled. Run it again to finish checking both folders." :
-                "Some items are unscanned. Scan those folders to check the rest.";
+                "Some items are unscanned. Verify interrupted files or scan the remaining folders.";
             if (needsBackup)
                 detail += " The scanned items include changes to back up.";
             return new(ComparisonTone.Yellow, "Comparison incomplete", detail);

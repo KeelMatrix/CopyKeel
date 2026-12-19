@@ -9,7 +9,7 @@ using Microsoft.Win32.SafeHandles;
 
 namespace CopyKeel.Infrastructure;
 
-public enum RunStatus : byte { Pending, Completed, Failed, Skipped, IncompleteMetadata, CompletedRecoveryPending, RecoveryRequired, CompletedCleanupPending }
+public enum RunStatus : byte { Pending, Completed, Failed, Skipped, IncompleteMetadata, CompletedRecoveryPending, RecoveryRequired, CompletedCleanupPending, RecompareRequired }
 public sealed record RunIssue(string Path, OperationPhase Phase, string Message, bool Warning);
 public sealed record RunReport(SyncPlan Plan, ImmutableArray<RunStatus> Results, IReadOnlyList<RunIssue> Issues,
     long OmittedIssues, long ErrorCount, bool Interrupted, bool DryRun,
@@ -192,6 +192,10 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
                             control.Checkpoint();
                         }
                     }
+                }
+                catch (ComparisonChangedException failure)
+                {
+                    run.End(index, RunStatus.RecompareRequired, failure.Message);
                 }
                 catch (OperationCanceledException)
                 {
@@ -763,6 +767,9 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
             throw new StaleDataException("Another item appeared in the backup. Compare again to choose a fresh name.");
     }
 
+    private sealed class ComparisonChangedException(string side)
+        : IOException($"The {side} file contents changed since verification. Compare again before replacing the backup.");
+
     private void StageAndInstall(SyncPlan plan, PlannedOperation operation, int index, OperationControl control,
         Run run, Action<ActiveMutation> save, Action<ActiveMutation> remember, Action onInstalled)
     {
@@ -820,6 +827,23 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
         CheckSpace(plan.Backup, checked(operation.Size + (ntfs ? streams.Sum(stream => stream.Size) : 0)));
         RecordTiming(CopyStage.Validation, native);
 
+        if (operation.Evidence is { } evidence)
+        {
+            // Read the very handle retained through displacement. Its share mode
+            // excludes writes and renames, including during the source transfer.
+            if (prior is null)
+                throw new ComparisonChangedException("backup");
+            // This read belongs to replacement setup, separate from verification
+            // of the staged copy. Count activity without advancing staged bytes.
+            native = StartTiming();
+            using var borrowed = new SafeFileHandle(prior.DangerousGetHandle(), ownsHandle: false);
+            using var reader = new FileStream(borrowed, FileAccess.Read, 1);
+            var digest = WindowsFileSystem.HashStream(reader, control, progress.AddVerified, out var length);
+            if (length != operation.Size || FileDigest.From(digest) != evidence.Backup)
+                throw new ComparisonChangedException("backup");
+            RecordTiming(CopyStage.Verification, native, length);
+        }
+
         var record = new ActiveMutation(Guid.NewGuid(), plan.Backup, operation.RelativePath, parentIdentity,
             previous is { } priorInfo ? RecoveryFile.Capture(priorInfo) : null);
         run.RequireSafe();
@@ -873,6 +897,9 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
             if (output.Length < copied && ntfs && sparse)
                 output.SetLength(copied);
             var sourceDigest = originalHash?.GetHashAndReset();
+            if (operation.Evidence is { } expected &&
+                (sourceDigest is null || FileDigest.From(sourceDigest) != expected.Original))
+                throw new ComparisonChangedException("original");
             var stagingFile = new StreamFile(parent, record.TempName, stagedInfo.Identity);
             var streamDigest = ntfs ? NtfsStreams.Copy(sourceFile, stagingFile, streams, control,
                 bytes => progress.Transfer(index, 0, bytes), Revalidate) : null;
@@ -1057,7 +1084,7 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
         }
 
         void Measure(OperationPhase stage, double from, long bytes = 0) =>
-            progress.Record(stage, operation.Size, progress.ActiveSeconds - from, bytes);
+            progress.Record(stage, operation.Size, progress.ActiveSeconds - from, bytes, index);
     }
 
     private long StartTiming() => timings is null ? 0 : Stopwatch.GetTimestamp();
@@ -1215,7 +1242,7 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
                 {
                     RunStatus.Completed => OperationOutcome.Completed,
                     RunStatus.CompletedRecoveryPending or RunStatus.CompletedCleanupPending => OperationOutcome.CommittedWithIssues,
-                    RunStatus.Failed or RunStatus.RecoveryRequired => OperationOutcome.Failed,
+                    RunStatus.Failed or RunStatus.RecompareRequired or RunStatus.RecoveryRequired => OperationOutcome.Failed,
                     _ => OperationOutcome.Skipped
                 });
             if (message is not null)

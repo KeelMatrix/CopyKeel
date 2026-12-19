@@ -21,6 +21,7 @@ public readonly record struct PlannedOperation(
     DirectoryIdentity? OriginalParent = null, DirectoryIdentity? BackupParent = null,
     DirectoryIdentity? OriginalDirectory = null, KeptBackup? Keep = null)
 {
+    internal ComparisonDigests? Evidence { get; init; }
     public long Size => Type == OperationType.CreateDirectory ? 0 : Original.Size;
     public string InputPath => ArchiveSource ?? RelativePath;
 }
@@ -140,7 +141,12 @@ public static class PlanBuilder
                 ?? throw new StaleDataException("The backup item needs to be checked again. Compare the folders.")) : null;
             operations.Add(new(entry.Backup is null ? OperationType.CopyFile : OperationType.UpdateFile,
                 relative, original, entry.Backup, entry.Approved, dependency, false,
-                OriginalParent: sourceParent, BackupParent: backupParent, Keep: keep));
+                OriginalParent: sourceParent, BackupParent: backupParent, Keep: keep)
+            {
+                Evidence = entry.Result.Verification == VerificationState.Sha256Different
+                    ? session.GetEvidence(id) ?? throw new StaleDataException("Verify the changed file again before copying.")
+                    : null
+            });
         }
 
         var partial = session.Get(0).Scan != ScanState.Complete;
@@ -275,7 +281,7 @@ public static class PlanBuilder
         var warnings = ImmutableArray.CreateBuilder<string>();
         var notes = ImmutableArray.CreateBuilder<string>();
         if (partial)
-            warnings.Add("Only discovered changes are included. Unscanned folders may be created empty.");
+            warnings.Add("Only checked results are included. Unverified items may be missing and unscanned folders may be created empty.");
         if (links > 0)
             warnings.Add("Links keep their original targets. They may point outside the backup or require Windows Subsystem for Linux.");
         if (encrypted)

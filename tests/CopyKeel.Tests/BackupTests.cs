@@ -45,6 +45,105 @@ public sealed class BackupTests : IDisposable
         Assert.Empty(state.Recovery.Reconcile().Warnings);
     }
 
+    [Theory]
+    [InlineData(false, ComparisonMode.Fast, VerificationMode.Basic)]
+    [InlineData(true, ComparisonMode.Strict, VerificationMode.Size)]
+    [InlineData(false, ComparisonMode.Smart, VerificationMode.Sha256)]
+    [InlineData(true, ComparisonMode.Fast, VerificationMode.Basic)]
+    public void Verified_replacement_refuses_same_stamp_edits_and_requires_recomparison(
+        bool changeSource, ComparisonMode mode, VerificationMode verification)
+    {
+        var (original, backup, state) = Prepare();
+        var source = Path.Combine(original.DisplayPath, "item");
+        var prior = Path.Combine(backup.DisplayPath, "item");
+        var time = DateTime.UtcNow.AddDays(-1);
+        File.WriteAllText(source, "AAAA");
+        File.WriteAllText(prior, "BBBB");
+        File.SetLastWriteTimeUtc(source, time);
+        File.SetLastWriteTimeUtc(prior, mode == ComparisonMode.Smart ? time.AddMinutes(-1) : time);
+        var service = new ComparisonService(disk);
+        var engine = new CopyEngine(disk, state.Recovery);
+        var profile = Guid.NewGuid();
+        var options = new CopyOptions { Verification = verification };
+        (ComparisonSession Session, SyncPlan Plan) Compare()
+        {
+            var session = service.Compare(original, backup, new() { Mode = mode }, control, new());
+            var id = Assert.Single(session.Traverse());
+            if (mode == ComparisonMode.Fast)
+                service.Verify(session, [id], control, new());
+            Assert.Equal(VerificationState.Sha256Different, session.Get(id).Result.Verification);
+            if (session.Get(id).Result.Action == ProposedAction.Review)
+                session.ApproveReview(id);
+            return (session, PlanBuilder.Build(session, profile, options, 4096));
+        }
+
+        var (session, plan) = Compare();
+        var changed = changeSource ? source : prior;
+        var timestamp = File.GetLastWriteTimeUtc(changed);
+        File.WriteAllText(changed, "CCCC");
+        File.SetLastWriteTimeUtc(changed, timestamp);
+        var expectedBackup = File.ReadAllText(prior);
+        var retry = PlanBuilder.Retry(plan, new HashSet<int> { 0 }, 4096);
+        foreach (var stale in new[] { plan, retry })
+        {
+            var report = engine.Execute(stale.Approve(session), control, new(stale));
+            Assert.False(report.Successful);
+            Assert.False(report.IsRetryable(0));
+            Assert.Contains("compare", Assert.Single(report.Issues).Message, StringComparison.OrdinalIgnoreCase);
+            Assert.Equal(expectedBackup, File.ReadAllText(prior));
+            Assert.Single(Directory.GetFileSystemEntries(backup.DisplayPath));
+            Assert.Empty(state.Recovery.Reconcile().Warnings);
+        }
+        var (fresh, renewed) = Compare();
+        var result = engine.Execute(renewed.Approve(fresh), control, new(renewed));
+        Assert.True(result.Successful, string.Join(Environment.NewLine, result.Issues));
+        Assert.Equal(File.ReadAllText(source), File.ReadAllText(prior));
+    }
+
+    [Fact]
+    public void Cancelling_the_prior_content_check_preserves_the_backup_and_retry_evidence()
+    {
+        var (original, backup, state) = Prepare();
+        var source = Path.Combine(original.DisplayPath, "item");
+        var prior = Path.Combine(backup.DisplayPath, "item");
+        var data = new byte[4 << 20];
+        File.WriteAllBytes(prior, data);
+        data[0]++;
+        File.WriteAllBytes(source, data);
+        var time = DateTime.UtcNow.AddDays(-1);
+        File.SetLastWriteTimeUtc(prior, time);
+        var session = new ComparisonService(disk).Compare(original, backup, new() { Mode = ComparisonMode.Strict }, control, new());
+        var plan = PlanBuilder.Build(session, Guid.NewGuid(), new(), 4096);
+        var engine = new CopyEngine(disk, state.Recovery);
+        using var cancel = new CancellationTokenSource();
+        var clock = new CallbackClock();
+        var tracker = new ProgressTracker(plan, clock);
+        clock.OnRead = Check;
+        void Check()
+        {
+            clock.OnRead = null;
+            if (tracker.Snapshot().VerifiedBytes > 0)
+                cancel.Cancel();
+            else
+                clock.OnRead = Check;
+        }
+        var report = engine.Execute(plan.Approve(session), new(cancel.Token), tracker);
+        Assert.True(report.Interrupted);
+        Assert.True(report.IsRetryable(0));
+        Assert.Equal(0, tracker.Snapshot().TransferredBytes);
+        Assert.Equal(0, File.ReadAllBytes(prior)[0]);
+        Assert.Single(Directory.GetFiles(backup.DisplayPath));
+        Assert.Empty(state.Recovery.Reconcile().Warnings);
+        data[0]++;
+        File.WriteAllBytes(prior, data);
+        File.SetLastWriteTimeUtc(prior, time);
+        var retry = PlanBuilder.Retry(plan, new HashSet<int> { 0 }, 4096);
+        Assert.Same(plan.Operations[0].Evidence, retry.Operations[0].Evidence);
+        var changed = engine.Execute(retry.Approve(session), control, new(retry));
+        Assert.Equal(RunStatus.RecompareRequired, Assert.Single(changed.Results));
+        Assert.Equal(data, File.ReadAllBytes(prior));
+    }
+
     [Fact]
     public void New_nested_files_and_empty_directories_are_installed()
     {

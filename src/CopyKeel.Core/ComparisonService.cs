@@ -6,6 +6,7 @@ public sealed class ComparisonService(IScanFileSystem fileSystem)
 {
     private readonly record struct Folder(int Id, string Path, int Levels, bool Verify = false);
     private readonly record struct FolderCursor(int NextSibling, string ParentPath, int Levels);
+    private readonly record struct PairResult(ComparisonResult Result, string? Error, ComparisonDigests? Evidence = null);
     private readonly record struct NamePair(int Original, int Backup, int OriginalEnd, int BackupEnd);
 
     public ComparisonSession Compare(Endpoint original, Endpoint backup, ComparisonOptions options,
@@ -390,7 +391,7 @@ public sealed class ComparisonService(IScanFileSystem fileSystem)
 
         if (toHash.Count > 0)
         {
-            var results = new (ComparisonResult Result, string? Error)[toHash.Count];
+            var results = new PairResult[toHash.Count];
             try
             {
                 using var suspended = control.SuspendWorker();
@@ -413,7 +414,7 @@ public sealed class ComparisonService(IScanFileSystem fileSystem)
                 throw;
             }
             for (var i = 0; i < toHash.Count; i++)
-                session.UpdateResult(toHash[i], results[i].Result, results[i].Error);
+                session.UpdateResult(toHash[i], results[i].Result, results[i].Error, results[i].Evidence);
         }
 
         void Append(string name, FileStamp? source, FileStamp? destination, bool collision)
@@ -554,11 +555,21 @@ public sealed class ComparisonService(IScanFileSystem fileSystem)
     private void VerifyFile(ComparisonSession session, ComparisonEntry item, string path, long tolerance,
         OperationControl control, ProgressTracker progress)
     {
-        var verified = HashPair(session, item, path, tolerance, control, progress);
-        session.UpdateResult(item.Id, verified.Result, verified.Error);
+        try
+        {
+            var verified = HashPair(session, item, path, tolerance, control, progress);
+            control.Checkpoint();
+            session.UpdateResult(item.Id, verified.Result, verified.Error, verified.Evidence);
+        }
+        catch (OperationCanceledException)
+        {
+            session.UpdateResult(item.Id, new(ComparisonStatus.Unscanned, ProposedAction.Inspect,
+                VerificationState.Revalidate), "Verification stopped. Verify this file again before copying.");
+            throw;
+        }
     }
 
-    private (ComparisonResult Result, string? Error) HashPair(ComparisonSession session, ComparisonEntry entry, string path,
+    private PairResult HashPair(ComparisonSession session, ComparisonEntry entry, string path,
         long tolerance, OperationControl control, ProgressTracker progress)
     {
         try
@@ -566,23 +577,26 @@ public sealed class ComparisonService(IScanFileSystem fileSystem)
             control.Checkpoint();
             progress.Observe(OperationPhase.Hashing, path);
             bool? equal = null;
+            ComparisonDigests? verified = null;
             var parents = session.DirectoryIdentities(entry.Parent);
             if (entry.Original!.Value.Size == entry.Backup!.Value.Size)
             {
                 var original = fileSystem.Hash(session.Original, path, entry.Original.Value, parents.Original, control, progress.AddVerified);
                 var backup = fileSystem.Hash(session.Backup, path, entry.Backup.Value, parents.Backup, control, progress.AddVerified);
                 equal = original.AsSpan().SequenceEqual(backup);
+                if (equal == false)
+                    verified = new(FileDigest.From(original), FileDigest.From(backup));
             }
             if (fileSystem.ReadStamp(session.Original, path, parents.Original) != entry.Original ||
                 fileSystem.ReadStamp(session.Backup, path, parents.Backup) != entry.Backup)
                 throw new StaleDataException("A file changed during verification. Compare the directory again.");
             var result = ComparisonResult.Classify(entry.Original, entry.Backup, tolerance, equal);
             return Restriction(session, entry.Original, entry.Backup, result) is { } reason
-                ? (Blocked(result), reason) : (result, null);
+                ? new(Blocked(result), reason) : new(result, null, verified);
         }
         catch (Exception failure) when (IsFileError(failure))
         {
-            return (new(ComparisonStatus.Error, ProposedAction.Report, VerificationState.Revalidate), failure.Message);
+            return new(new(ComparisonStatus.Error, ProposedAction.Report, VerificationState.Revalidate), failure.Message);
         }
     }
 

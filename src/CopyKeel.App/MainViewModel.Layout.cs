@@ -82,6 +82,7 @@ internal sealed partial class MainViewModel
         ReportHeading = $"{title} {outcome}";
         var parts = new List<string>();
         Add(RunStatus.Failed, "failed");
+        Add(RunStatus.RecompareRequired, "need a new comparison");
         Add(RunStatus.Skipped, "skipped");
         Add(RunStatus.Pending, "unfinished");
         Add(RunStatus.RecoveryRequired, "need recovery");

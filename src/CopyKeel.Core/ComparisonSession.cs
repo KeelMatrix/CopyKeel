@@ -23,6 +23,17 @@ public sealed record ComparisonSummary(long[] Counts, bool Complete, long Approv
 public readonly record struct SelectionTotals(long Files, long Directories, long Bytes);
 public readonly record struct NodeHandle(int Id, int Generation);
 
+// Store only differing, replaceable pairs. Copy the digests by value so a
+// scanner buffer or subsequent refresh cannot mutate an approved plan.
+internal readonly record struct FileDigest(ulong A, ulong B, ulong C, ulong D)
+{
+    public static FileDigest From(ReadOnlySpan<byte> hash) => hash.Length == 32
+        ? System.Runtime.InteropServices.MemoryMarshal.Read<FileDigest>(hash)
+        : throw new InvalidDataException("Expected a SHA-256 file digest.");
+}
+
+internal sealed record ComparisonDigests(FileDigest Original, FileDigest Backup);
+
 public sealed class ComparisonSession
 {
     private struct Node
@@ -70,6 +81,8 @@ public sealed class ComparisonSession
     private readonly NodeStore nodes = new();
     private readonly Stack<int> free = new();
     private readonly Dictionary<int, (DirectoryIdentity? Original, DirectoryIdentity? Backup)> directories = [];
+    private readonly Dictionary<int, ComparisonDigests> evidence = [];
+    internal ComparisonDigests? GetEvidence(int id) => evidence.GetValueOrDefault(id);
     private int nextGeneration;
     private ComparisonSummary? summary;
 
@@ -427,9 +440,23 @@ public sealed class ComparisonSession
             directories.TryGetValue(id, out var identities) &&
             (original is null || original.Value.IsDirectory && identities.Original.HasValue) &&
             (backup is null || backup.Value.IsDirectory && identities.Backup.HasValue);
-        var unchanged = !replaceIdentity && typeMatches && name == previous.Name && flags == (previous.Flags & (HasOriginal | HasBackup)) &&
-            (knownDirectory || original.GetValueOrDefault() == previous.Original && backup.GetValueOrDefault() == previous.Backup) &&
-            result.Action == previous.Result.Action && result.Verification != VerificationState.Revalidate;
+        var sameEntry = !replaceIdentity && typeMatches && name == previous.Name && flags == (previous.Flags & (HasOriginal | HasBackup)) &&
+            (knownDirectory || original.GetValueOrDefault() == previous.Original && backup.GetValueOrDefault() == previous.Backup);
+        if (id >= 0 && previous.Result.Verification is VerificationState.Sha256Different or VerificationState.Revalidate)
+        {
+            // A metadata-only merge cannot supersede a verified mismatch or
+            // restore eligibility after interrupted verification.
+            if (sameEntry && result.Verification == VerificationState.Metadata &&
+                (previous.Result.Status == ComparisonStatus.Unscanned || evidence.ContainsKey(id)))
+            {
+                result = previous.Result;
+                scan = previous.Scan;
+                detail = previous.Detail;
+            }
+            else
+                evidence.Remove(id);
+        }
+        var unchanged = sameEntry && result.Action == previous.Result.Action && result.Verification != VerificationState.Revalidate;
         if (unchanged)
             flags |= (byte)(previous.Flags & (Selected | Approved | HasSelection));
         if ((flags & HasSelection) == 0 && result.Action is (ProposedAction.Copy or ProposedAction.Update or ProposedAction.Prepare))
@@ -582,11 +609,20 @@ public sealed class ComparisonSession
             n.Flags |= Selected;
     }
 
-    internal void UpdateResult(int id, ComparisonResult result, string? detail = null)
+    internal void UpdateResult(int id, ComparisonResult result, string? detail = null, ComparisonDigests? verified = null)
     {
         ref var n = ref At(id);
-        if (n.Result.Action != result.Action || result.Verification == VerificationState.Revalidate)
+        if (n.Result.Action != result.Action || result.Verification == VerificationState.Revalidate ||
+            (n.Flags & Approved) != 0 && GetEvidence(id) != verified)
+        {
             n.Flags &= HasOriginal | HasBackup;
+            if (result.Action == ProposedAction.Update)
+                n.Flags |= Selected;
+        }
+        if (verified is not null)
+            evidence[id] = verified;
+        else if (evidence.Count != 0)
+            evidence.Remove(id);
         n.Result = result;
         n.Detail = detail;
         n.Scan = result.Status switch
@@ -606,6 +642,7 @@ public sealed class ComparisonSession
             foreach (var child in Children(id))
                 pending.Push(child);
             At(id) = default;
+            evidence.Remove(id);
             directories.Remove(id);
             free.Push(id);
         }

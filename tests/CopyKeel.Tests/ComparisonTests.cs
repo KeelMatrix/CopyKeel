@@ -139,6 +139,95 @@ public sealed class ComparisonTests
         Assert.All(plan.Operations, item => Assert.Equal(OperationType.CopyFile, item.Type));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Interrupted_file_verification_revokes_approval_and_keeps_unrelated_operations(bool originalNewer)
+    {
+        var disk = new TestDisk();
+        var source = originalNewer ? File with { LastWriteTicks = Now + TimeSpan.TicksPerMinute } : File;
+        disk.Put(Source, "", new("changed", source), new("other", File));
+        disk.Put(Target, "", new DiskEntry("changed", File));
+        disk.Content[(Target.RootId, "changed")] = "old";
+        var service = new ComparisonService(disk);
+        var session = service.Compare(Source, Target, new() { Mode = ComparisonMode.Strict }, Control, new());
+        var id = Entry(session, "changed").Id;
+        if (!originalNewer)
+            session.ApproveReview(id);
+        var old = PlanBuilder.Build(session, Guid.NewGuid(), new(), 4096);
+        Assert.Equal(2, old.Operations.Length);
+        using var cancellation = new CancellationTokenSource();
+        disk.OnHash = cancellation.Cancel;
+        Assert.ThrowsAny<OperationCanceledException>(() =>
+            service.Verify(session, [id], new(cancellation.Token), new()));
+        var row = session.Get(id);
+        Assert.Equal(VerificationState.Revalidate, row.Result.Verification);
+        Assert.False(row.Approved || row.Selected || row.Eligible);
+        Assert.False(old.Matches(session));
+        var summary = session.Summarize();
+        Assert.False(summary.Complete);
+        Assert.Equal(0, summary.ApprovedReviews);
+        Assert.Equal(1, summary[ComparisonStatus.Unscanned]);
+        Assert.Equal(CopyKeel.App.ComparisonTone.Yellow, CopyKeel.App.ComparisonBanner.FromSummary(summary).Tone);
+        var remaining = PlanBuilder.Build(session, Guid.NewGuid(), new(), 4096);
+        Assert.Equal("other", Assert.Single(remaining.Operations).RelativePath);
+        Assert.True(remaining.Summary.Partial);
+        Assert.NotEmpty(remaining.Summary.Warnings);
+        disk.OnHash = null;
+        service.Verify(session, [id], Control, new());
+        Assert.True(session.Summarize().Complete);
+        Assert.False(session.Get(id).Approved);
+        if (!originalNewer)
+            session.ApproveReview(id);
+        Assert.Equal(2, PlanBuilder.Build(session, Guid.NewGuid(), new(), 4096).Operations.Length);
+    }
+
+    [Fact]
+    public void Changed_content_on_reverification_requires_a_new_decision_even_if_metadata_matches()
+    {
+        var disk = new TestDisk();
+        disk.Put(Source, "", new DiskEntry("changed", File));
+        disk.Put(Target, "", new DiskEntry("changed", File));
+        disk.Content[(Target.RootId, "changed")] = "old";
+        var service = new ComparisonService(disk);
+        var session = service.Compare(Source, Target, new(), Control, new());
+        var id = Assert.Single(session.Traverse());
+        service.Verify(session, [id], Control, new());
+        session.ApproveReview(id);
+        service.Verify(session, [id], Control, new());
+        Assert.True(session.Get(id).Approved);
+        disk.Content[(Source.RootId, "changed")] = "new contents";
+        service.Verify(session, [id], Control, new());
+        Assert.False(session.Get(id).Approved);
+        Assert.Empty(PlanBuilder.Build(session, Guid.NewGuid(), new(), 4096).Operations);
+    }
+
+    [Fact]
+    public void A_metadata_rescan_cannot_drop_verified_evidence_or_reuse_it_for_another_entry()
+    {
+        var disk = new TestDisk();
+        disk.Put(Source, "", new("changed", File), new("same", File), new("other", File));
+        disk.Put(Target, "", new("changed", File), new("same", File));
+        disk.Content[(Target.RootId, "changed")] = "old";
+        var service = new ComparisonService(disk);
+        var session = service.Compare(Source, Target, new(), Control, new());
+        Assert.Equal(0, disk.HashCount);
+        var id = Entry(session, "changed").Id;
+        service.Verify(session, [id, Entry(session, "same").Id], Control, new());
+        session.ApproveReview(id);
+        Assert.Null(session.GetEvidence(Entry(session, "same").Id));
+        var evidence = Assert.IsType<ComparisonDigests>(session.GetEvidence(id));
+        service.Rescan(session, Entry(session, "other").Id, Control, new());
+        Assert.Equal(4, disk.HashCount);
+        var plan = PlanBuilder.Build(session, Guid.NewGuid(), new(), 4096);
+        Assert.Same(evidence, plan.Operations.Single(op => op.RelativePath == "changed").Evidence);
+        disk.Put(Source, "", new("changed", File with { Size = 14 }), new("same", File));
+        service.Rescan(session, id, Control, new());
+        Assert.Null(session.GetEvidence(id));
+        Assert.False(session.Get(id).Approved);
+        Assert.NotNull(plan.Operations.Single(op => op.RelativePath == "changed").Evidence);
+    }
+
     [Fact]
     public void Verifying_a_size_difference_rechecks_stamps_without_claiming_a_digest()
     {
@@ -399,6 +488,7 @@ public sealed class ComparisonTests
         private int hashCount;
         public int HashCount => hashCount;
         public bool CaseSensitive { get; init; }
+        public Action? OnHash { get; set; }
         public bool ChangeWhenHashing { get; set; }
 
         public void Put(Endpoint root, string relative, params DiskEntry[] entries) => directories[(root.RootId, relative)] = entries;
@@ -418,6 +508,8 @@ public sealed class ComparisonTests
         public byte[] Hash(Endpoint root, string relative, FileStamp expected, OperationControl control, Action<int>? bytes = null)
         {
             Interlocked.Increment(ref hashCount);
+            OnHash?.Invoke();
+            control.Checkpoint();
             if (ChangeWhenHashing)
                 throw new StaleDataException("The fixture changed during hashing.");
             bytes?.Invoke((int)expected.Size);

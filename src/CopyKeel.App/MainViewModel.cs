@@ -1138,7 +1138,11 @@ internal sealed partial class MainViewModel : Observable
             Banner = sessionApplied ? ResultsOutOfDate() : ComparisonBanner.Failed(ComparisonIssue.Explain(failure.Message));
             throw;
         }
-        comparisonInterrupted |= interrupted;
+        // Interrupted verification marks the affected results incomplete. A
+        // successful recheck can clear that condition without hiding an earlier
+        // interruption of the original comparison.
+        if (kind != RefreshKind.Verify)
+            comparisonInterrupted |= interrupted;
         if (kind is RefreshKind.Immediate or RefreshKind.Extend or RefreshKind.Recursive or RefreshKind.Prepare)
             foreach (var handle in items.Where(current.Contains))
                 expanded.Add(handle);
