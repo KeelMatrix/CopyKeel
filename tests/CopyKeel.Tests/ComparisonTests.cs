@@ -10,8 +10,71 @@ public sealed class ComparisonTests
     private static readonly FileStamp File = new(10, Now, FileAttributes.Normal);
     private static readonly FileStamp Folder = new(0, Now, FileAttributes.Directory);
     private static readonly Endpoint Source = new(@"C:\Original", "", new("source", 1, "NTFS"), "Original", 100);
-    private static readonly Endpoint Target = new(@"D:\Backup", "", new("backup", 2, "exFAT"), "Backup", 200);
+    private static readonly Endpoint Target = new(@"D:\Backup", "", new("backup", 2, "NTFS"), "Backup", 200);
     private static readonly OperationControl Control = new(CancellationToken.None);
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(8)]
+    public void New_files_are_staged_once_even_with_idle_workers(int workers)
+    {
+        const long size = 10L << 30;
+        var disk = new TestDisk();
+        disk.Put(Source, "", new DiskEntry("image", File with { Size = size }));
+        var session = new ComparisonService(disk).Compare(Source, Target, new(), Control, new());
+        var summary = PlanBuilder.Build(session, Guid.NewGuid(), new() { Workers = workers }, 4096,
+            availableBytes: 11L << 30).Summary;
+        Assert.Equal(11L << 30, summary.AvailableBytes);
+        Assert.Equal(size, summary.Space.Incoming);
+        Assert.Equal(size, summary.Space.Growth);
+        Assert.Equal(size, summary.Space.Peak - summary.Space.Margin);
+        Assert.Equal(size / 100, summary.Space.Margin);
+    }
+
+    [Fact]
+    public void Parallel_peak_combines_growth_with_concurrent_replacement_overlap_and_directory_space()
+    {
+        const int cluster = 4096;
+        static FileStamp Size(long bytes) => File with { Size = bytes };
+        static FileStamp Prior(long bytes) => File with { Size = bytes, LastWriteTicks = Now - TimeSpan.TicksPerMinute };
+        var disk = new TestDisk();
+        disk.Put(Source, "", new("new", Size(1)), new("larger", Size(5 * cluster)), new("smaller", Size(2 * cluster)),
+            new("review", Size(4 * cluster)), new("directory", Folder));
+        disk.Put(Target, "", new("larger", Prior(1)), new("smaller", Prior(5 * cluster)), new("review", Size(3 * cluster)));
+        var session = new ComparisonService(disk).Compare(Source, Target, new(), Control, new());
+        session.ApproveReview(Entry(session, "review").Id);
+
+        var plan = PlanBuilder.Build(session, Guid.NewGuid(), new() { Workers = 2 }, cluster);
+        var summary = plan.Summary;
+        Assert.Equal(4, summary.Files);
+        Assert.Equal(3, summary.Replacements);
+        Assert.Equal(1, summary.Reviewed);
+        Assert.Equal(1, summary.Directories);
+        Assert.Equal(4 * cluster, summary.Space.Growth);
+        // Growth 1 + 4 + 0 + 1, plus 1 folder and 3 + 2 clusters in concurrent staging.
+        Assert.Equal(12 * cluster, summary.Space.Peak - summary.Space.Margin);
+        var versions = PlanBuilder.Build(session, Guid.NewGuid(), new() { Workers = 8, PreserveVersions = true }, cluster);
+        var space = versions.Summary.Space;
+        Assert.Equal((1 + 5 + 2 + 4 + 1 + 3 * 3) * cluster, space.Growth);
+        Assert.Equal(space.Growth, space.Peak - space.Margin);
+    }
+
+    [Fact]
+    public void Replacing_compressed_or_sparse_files_does_not_assume_full_size_will_be_freed()
+    {
+        var disk = new TestDisk();
+        disk.Put(Source, "", new DiskEntry("sparse", File with { Attributes = FileAttributes.SparseFile, Size = 1L << 30 }));
+        disk.Put(Target, "", new DiskEntry("sparse", File with
+        {
+            Attributes = FileAttributes.Compressed, Size = 1L << 30, LastWriteTicks = Now - TimeSpan.TicksPerMinute
+        }));
+        var session = new ComparisonService(disk).Compare(Source, Target, new(), Control, new());
+        var summary = PlanBuilder.Build(session, Guid.NewGuid(), new() { Workers = 2 }, 4096).Summary;
+        Assert.Equal(1L << 30, summary.Space.Growth);
+        Assert.Empty(summary.Warnings);
+        Assert.Contains(summary.Notes, note => note.Contains("alternate streams", StringComparison.Ordinal));
+    }
 
     [Fact]
     public void Classifications_distinguish_metadata_from_SHA256_and_protect_newer_backups()

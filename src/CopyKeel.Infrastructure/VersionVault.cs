@@ -198,10 +198,10 @@ public sealed class VersionVault
         if (!restore && expected.HasValue)
             throw new SafetyException("Choose a new filename for the exported version.");
         missing.Reverse();
-        var allocation = new WindowsFileSystem().Details(target).AllocationUnit;
+        var details = new WindowsFileSystem().Details(target);
         return PlanBuilder.ArchiveTransfer(input, target, version.Key.Profile, DataName, relativeTarget,
-            stamp.Stamp, expected, missing, options with { PreserveVersions = restore && expected.HasValue }, allocation,
-            existingTargetParent);
+            stamp.Stamp, expected, missing, options with { PreserveVersions = restore && expected.HasValue }, details.AllocationUnit,
+            existingTargetParent, details.AvailableBytes);
     }
 
     internal static WindowsFileSystem.DirectoryLease PinExisting(Endpoint backup, VersionKey key)

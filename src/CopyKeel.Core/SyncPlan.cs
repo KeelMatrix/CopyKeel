@@ -27,7 +27,15 @@ public readonly record struct PlannedOperation(
 
 public readonly record struct SpaceEstimate(long Incoming, long Growth, long Peak, long Margin);
 public sealed record PlanSummary(long Files, long Directories, long Reviewed, SpaceEstimate Space, bool Partial,
-    ImmutableArray<string> Warnings);
+    ImmutableArray<string> Warnings)
+{
+    public long Replacements { get; init; }
+    public long Links { get; init; }
+    public int LinkConflicts { get; init; }
+    public ImmutableArray<PlannedOperation> LinkPreview { get; init; } = [];
+    public long? AvailableBytes { get; init; }
+    public ImmutableArray<string> Notes { get; init; } = [];
+}
 
 public sealed class SyncPlan
 {
@@ -99,7 +107,7 @@ public sealed class ApprovedPlan
 public static class PlanBuilder
 {
     public static SyncPlan Build(ComparisonSession session, Guid profileId, CopyOptions options, int allocationUnit,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default, long? availableBytes = null)
     {
         options.Validate();
         var operations = ImmutableArray.CreateBuilder<PlannedOperation>();
@@ -138,12 +146,12 @@ public static class PlanBuilder
         var partial = session.Get(0).Scan != ScanState.Complete;
         var approved = operations.ToImmutable();
         return new(session.Identity, session.Revision, profileId, session.Original, session.Backup, options, approved,
-            Summarize(session.Backup, options, approved, partial, allocationUnit));
+            Summarize(session.Backup, options, approved, partial, allocationUnit, availableBytes, cancellationToken));
     }
 
     internal static SyncPlan ArchiveTransfer(Endpoint source, Endpoint destination, Guid profileId, string sourceName,
         string target, FileStamp sourceStamp, FileStamp? expected, IEnumerable<string> parents, CopyOptions options, int allocationUnit,
-        DirectoryIdentity? existingTargetParent = null)
+        DirectoryIdentity? existingTargetParent = null, long? availableBytes = null)
     {
         if (profileId == Guid.Empty || !RelativePath.IsSafeName(sourceName) || sourceStamp.IsDirectory ||
             sourceStamp.Reparse || expected is { IsDirectory: true } or { Reparse: true })
@@ -165,16 +173,18 @@ public static class PlanBuilder
             BackupParent: operations.Count == 0 ? existingTargetParent : null));
         var list = operations.ToImmutable();
         return new(Guid.Empty, 0, profileId, source, destination, options, list,
-            Summarize(destination, options, list, partial: false, allocationUnit), archiveTransfer: true);
+            Summarize(destination, options, list, partial: false, allocationUnit, availableBytes), archiveTransfer: true);
     }
 
     public static SyncPlan Retry(SyncPlan plan, IReadOnlySet<int> retryIndices, int allocationUnit,
-        IReadOnlyDictionary<int, DirectoryIdentity>? createdDirectories = null)
+        IReadOnlyDictionary<int, DirectoryIdentity>? createdDirectories = null, long? availableBytes = null,
+        CancellationToken cancellationToken = default)
     {
         var operations = ImmutableArray.CreateBuilder<PlannedOperation>();
         var indices = new Dictionary<int, int>();
         for (var index = 0; index < plan.Operations.Length; index++)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (!retryIndices.Contains(index))
                 continue;
             var operation = plan.Operations[index];
@@ -191,19 +201,25 @@ public static class PlanBuilder
         }
         var list = operations.ToImmutable();
         return new(plan.SessionIdentity, plan.Revision, plan.ProfileId, plan.Original, plan.Backup, plan.Options, list,
-            Summarize(plan.Backup, plan.Options, list, plan.Summary.Partial, allocationUnit), plan.IsArchiveTransfer);
+            Summarize(plan.Backup, plan.Options, list, plan.Summary.Partial, allocationUnit, availableBytes, cancellationToken),
+            plan.IsArchiveTransfer);
     }
 
     private static PlanSummary Summarize(Endpoint backup, CopyOptions options, ImmutableArray<PlannedOperation> operations,
-        bool partial, int allocationUnit)
+        bool partial, int allocationUnit, long? availableBytes, CancellationToken cancellationToken = default)
     {
         long files = 0, directories = 0, reviewed = 0, incoming = 0, growth = 0, peak = 0, reservedGrowth = 0;
-        var largest = new PriorityQueue<long, long>();
-        var warnsSpecial = false;
-        var fatLimit = false;
+        long replacements = 0, links = 0, versionSpace = 0;
+        var conflicts = 0;
+        var preview = ImmutableArray.CreateBuilder<PlannedOperation>();
+        var transient = new PriorityQueue<long, long>();
+        var special = false;
+        var encrypted = false;
+        var ntfs = backup.Volume.FileSystem == "NTFS";
         allocationUnit = Math.Max(allocationUnit, 512);
         foreach (var operation in operations)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (operation.Type == OperationType.CreateDirectory)
             {
                 directories++;
@@ -212,45 +228,87 @@ public static class PlanBuilder
             var original = operation.Original;
             files++;
             reviewed += operation.ConflictApproved ? 1 : 0;
-            warnsSpecial |= (original.Attributes & (FileAttributes.SparseFile | FileAttributes.Encrypted | FileAttributes.Compressed)) != 0;
-            fatLimit |= backup.Volume.FileSystem == "FAT32" && original.Size > uint.MaxValue;
+            links += original.Link is null ? 0 : 1;
+            if (operation.Keep is not null)
+            {
+                conflicts++;
+                if (preview.Count < 100)
+                    preview.Add(operation);
+            }
+            else if (operation.Type == OperationType.UpdateFile)
+                replacements++;
+            if (!ntfs && FileRestriction(backup.Volume.FileSystem, original, operation.ExpectedBackup) is { } problem)
+                throw new SafetyException($"{operation.RelativePath} — {problem} Choose an NTFS backup drive.");
+            special |= (original.Attributes & (FileAttributes.SparseFile | FileAttributes.Compressed)) != 0;
+            encrypted |= original.Attributes.HasFlag(FileAttributes.Encrypted) ||
+                (operation.Keep is null && operation.ExpectedBackup?.Attributes.HasFlag(FileAttributes.Encrypted) == true);
             checked
             {
                 incoming += original.Size;
-                var allocation = Allocate(original.Size, allocationUnit);
-                var old = options.PreserveVersions || operation.Keep is not null ? 0 : Allocate(operation.ExpectedBackup?.Size ?? 0, allocationUnit);
+                var allocation = original.Link is null ? Allocate(original.Size, allocationUnit) : allocationUnit;
+                var old = 0L;
+                if (operation.ExpectedBackup is { } previous && operation.Keep is null)
+                {
+                    if (options.PreserveVersions)
+                        // Path folder, dated folder and metadata. The old file stays on the same volume.
+                        versionSpace += 2L * allocationUnit + Allocate(256L + operation.RelativePath.Length * 6L, allocationUnit);
+                    else if ((previous.Attributes & (FileAttributes.SparseFile | FileAttributes.Compressed)) == 0)
+                        old = Allocate(previous.Size, allocationUnit);
+                }
                 peak = Math.Max(peak, reservedGrowth + allocation);
                 growth += allocation - old;
-                reservedGrowth += Math.Max(0, allocation - old);
-                if (options.Workers > 1)
+                var permanent = Math.Max(0, allocation - old);
+                reservedGrowth += permanent;
+                // Staging becomes the final file. Only the part overlapping the old file
+                // needs temporary space beyond positive growth, at most once per worker.
+                if (options.Workers > 1 && allocation > permanent)
                 {
-                    largest.Enqueue(allocation, allocation);
-                    if (largest.Count >= options.Workers)
-                        largest.Dequeue();
+                    transient.Enqueue(allocation - permanent, allocation - permanent);
+                    if (transient.Count > options.Workers)
+                        transient.Dequeue();
                 }
             }
         }
 
         var warnings = ImmutableArray.CreateBuilder<string>();
+        var notes = ImmutableArray.CreateBuilder<string>();
         if (partial)
-            warnings.Add("Comparison is partial. The plan contains only discovered changes.");
-        if (reviewed > 0)
-            warnings.Add($"{reviewed:N0} explicitly reviewed destination file(s) will be replaced.");
-        if (operations.Any(operation => operation.Original.Link is not null))
-            warnings.Add("Symbolic links keep their original target paths. A link may still point outside the backup or require WSL.");
-        if (warnsSpecial)
-            warnings.Add("Some original files are compressed, encrypted, or sparse. The plan preserves ordinary file data only.");
-        if (files > 0 && backup.Volume.FileSystem == "NTFS")
-            warnings.Add("New backup files inherit destination security. CopyKeel does not transfer original ACLs or ownership.");
-        if (fatLimit)
-            warnings.Add("FAT32 cannot store a file larger than 4 GiB minus one byte. Those operations will fail safely.");
-        if (backup.Volume.FileSystem is "FAT32" or "exFAT" && operations.Any(operation => operation.Type == OperationType.UpdateFile))
-            warnings.Add("This backup filesystem allows new files only. Existing files will be kept because replacement recovery is unverified.");
-        var directorySpace = checked(directories * allocationUnit);
-        peak = checked(peak + directorySpace + largest.UnorderedItems.Sum(item => item.Element));
+            warnings.Add("Only discovered changes are included. Unscanned folders may be created empty.");
+        if (links > 0)
+            warnings.Add("Links keep their original targets. They may point outside the backup or require Windows Subsystem for Linux.");
+        if (encrypted)
+            warnings.Add("Encrypted files need an encrypted backup folder. Its encryption settings control who can open these files.");
+        if (special && !ntfs)
+            warnings.Add("Compressed or sparse files use ordinary storage on this drive and may take more space.");
+        if (files > links && ntfs)
+        {
+            notes.Add("New files inherit backup folder permissions and ownership.");
+            notes.Add("NTFS copies preserve alternate streams, compression and sparse storage. Space estimates use main file sizes. Extra streams can need more space.");
+        }
+        else if (files > links)
+            notes.Add("This drive cannot store extra data streams. CopyKeel reports any it finds during copying.");
+        var overhead = checked(directories * allocationUnit + versionSpace);
+        if (options.Workers > 1)
+            peak = checked(reservedGrowth + transient.UnorderedItems.Sum(item => item.Element));
+        peak = checked(peak + overhead);
         var margin = operations.IsEmpty ? 0 : Math.Max(16L << 20, peak / 100);
-        return new(files, directories, reviewed, new(incoming, growth + directorySpace, checked(peak + margin), margin),
-            partial, warnings.ToImmutable());
+        return new(files, directories, reviewed, new(incoming, checked(growth + overhead), checked(peak + margin), margin),
+            partial, warnings.ToImmutable())
+        {
+            Replacements = replacements, Links = links, LinkConflicts = conflicts, LinkPreview = preview.ToImmutable(),
+            AvailableBytes = availableBytes, Notes = notes.ToImmutable()
+        };
+    }
+
+    internal static string? FileRestriction(string fileSystem, FileStamp original, FileStamp? backup)
+    {
+        if (fileSystem == "NTFS")
+            return null;
+        if (fileSystem == "FAT32" && original.Size > uint.MaxValue)
+            return "FAT32 cannot store a file of 4 GiB or larger.";
+        if (original.Attributes.HasFlag(FileAttributes.Encrypted))
+            return $"{fileSystem} cannot preserve this file's encryption.";
+        return backup.HasValue ? $"{fileSystem} backups allow new files only. CopyKeel cannot safely recover a replacement on this drive." : null;
     }
 
     private static long Allocate(long bytes, int cluster) => checked((bytes + cluster - 1) / cluster * cluster);
