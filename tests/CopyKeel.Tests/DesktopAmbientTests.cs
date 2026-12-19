@@ -2,6 +2,7 @@ using System.Runtime.CompilerServices;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
+using System.Windows.Media;
 using System.Windows.Threading;
 using CopyKeel.App;
 using CopyKeel.Core;
@@ -278,6 +279,12 @@ public sealed partial class DesktopTests
             await WaitFor(() => art.IsRunning);
             Assert.True(model.Busy && model.Commands["Cancel"].CanExecute(null));
             Assert.Equal("Pause", model.PauseLabel);
+            await WaitFor(() => art.ElapsedSeconds > 0.15);
+            var grid = test.Window.ResultGrid;
+            var border = Assert.IsType<Border>(grid.Template.FindName("border", grid));
+            Assert.Equal(Assert.IsType<SolidColorBrush>(test.Window.FindResource("CardBackground")).Color,
+                Assert.IsType<SolidColorBrush>(border.Background).Color);
+            Assert.False(grid.IsEnabled);
             if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("COPYKEEL_TEST_RENDER")))
                 DesktopLayoutTests.Capture(test.Window.Workspace, 96, fresh ? "Live-fresh" : "Live-copy");
             model.RunCommand("Pause");

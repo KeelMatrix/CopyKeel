@@ -65,6 +65,7 @@ internal sealed partial class AmbientOverlay : Canvas
         owner.StateChanged += WindowChanged;
         owner.Closed += Detach;
         SystemParameters.StaticPropertyChanged += PreferencesChanged;
+        table.IsEnabledChanged += VisibilityChanged;
         table.ItemContainerGenerator.ItemsChanged += ItemsChanged;
         table.AddHandler(ScrollViewer.ScrollChangedEvent, new ScrollChangedEventHandler(Scrolled));
         guide.IsVisibleChanged += VisibilityChanged;
@@ -80,6 +81,7 @@ internal sealed partial class AmbientOverlay : Canvas
         owner.Closed -= Detach;
         owner = null;
         SystemParameters.StaticPropertyChanged -= PreferencesChanged;
+        table.IsEnabledChanged -= VisibilityChanged;
         table.ItemContainerGenerator.ItemsChanged -= ItemsChanged;
         table.RemoveHandler(ScrollViewer.ScrollChangedEvent, new ScrollChangedEventHandler(Scrolled));
         guide.IsVisibleChanged -= VisibilityChanged;
@@ -191,6 +193,10 @@ internal sealed partial class AmbientOverlay : Canvas
     {
         try
         {
+            // Fluent's Disabled storyboard paints white over the dark grid.
+            // Restore the theme after that transition, leaving input disabled.
+            if (CanDisplay && !table.IsEnabled)
+                VisualStateManager.GoToState(table, "Normal", false);
             var bounds = CanDisplay ? FindSpace() : Rect.Empty;
             if (bounds.Width < 240 || bounds.Height < 160)
             {

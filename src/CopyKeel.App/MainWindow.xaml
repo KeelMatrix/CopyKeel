@@ -124,6 +124,7 @@
                         </DockPanel>
                     </StackPanel>
                     <DataGrid x:Name="ResultGrid" Grid.Row="1" AutoGenerateColumns="False" IsReadOnly="False"
+                              Background="{DynamicResource CardBackground}"
                               IsEnabled="{Binding ShowControls}" FrozenColumnCount="2" CanUserAddRows="False" CanUserDeleteRows="False" CanUserReorderColumns="True"
                               SelectionMode="Extended" SelectionUnit="FullRow" HeadersVisibility="Column"
                               EnableRowVirtualization="True" EnableColumnVirtualization="True" VirtualizingPanel.IsVirtualizing="True"
