@@ -5,6 +5,7 @@
     <UseWPF>true</UseWPF>
   </PropertyGroup>
   <ItemGroup>
+    <ProjectReference Include="../../src/CopyKeel.App/CopyKeel.App.csproj" />
     <ProjectReference Include="../../src/CopyKeel.Infrastructure/CopyKeel.Infrastructure.csproj" />
   </ItemGroup>
 </Project>
