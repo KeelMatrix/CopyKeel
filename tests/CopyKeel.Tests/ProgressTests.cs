@@ -113,6 +113,67 @@ public sealed class ProgressTests
     }
 
     [Fact]
+    public void Mixed_cache_slowdown_stabilizes_within_fifteen_seconds_at_benchmark_cadence()
+    {
+        var plan = Plan(1, _ => 0);
+        var result = Benchmarks.EtaScenario.MixedSlowdown(plan.Original, plan.Backup);
+        Assert.Equal(148, result.Observations);
+        Assert.InRange(result.First!.Value, 1.5, 2);
+        Assert.InRange(result.MedianError, 0, 0.06);
+        Assert.InRange(result.Coverage, 0.79, 1);
+        Assert.InRange(result.Stabilized!.Value, 0, 15);
+    }
+
+    [Fact]
+    public void One_slow_transfer_among_many_fast_files_does_not_reprice_the_queue()
+    {
+        const int count = 500;
+        const long size = 16L << 20;
+        const int rate = 80 << 20;
+        const double flush = 0.01;
+        var plan = Plan(count, _ => size, VerificationMode.Basic);
+        var clock = new Clock();
+        var tracker = new ProgressTracker(plan, clock);
+        for (var index = 0; index < 64; index++)
+            Work(plan, tracker, clock, index, rate, flush);
+        var steady = Midpoint(tracker.Snapshot());
+        Work(plan, tracker, clock, 64, rate / 25d, flush);
+        Assert.InRange(Midpoint(tracker.Snapshot()), steady * 0.95, steady * 1.20);
+        for (var index = 65; index < 75; index++)
+            Work(plan, tracker, clock, index, rate, flush);
+        Assert.InRange(Midpoint(tracker.Snapshot()), steady * 0.9, steady * 1.1);
+    }
+
+    [Fact]
+    public void Queue_retains_overhead_between_measured_transfer_and_next_phase()
+    {
+        var plan = Plan(200, _ => 4096, VerificationMode.Basic, workers: 2);
+        var clock = new Clock();
+        var tracker = new ProgressTracker(plan, clock);
+        for (var index = 0; index < 100; index += 2)
+        {
+            for (var i = index; i <= index + 1; i++)
+            {
+                tracker.Begin(i, plan.Operations[i]);
+                tracker.Record(OperationPhase.Setup, 4096, 0.003);
+            }
+            clock.Advance(0.003);
+            tracker.Stage(index, OperationPhase.Copying);
+            tracker.Stage(index + 1, OperationPhase.Copying);
+            clock.Advance(0.01);
+            tracker.Transfer(index, 4096);
+            tracker.Transfer(index + 1, 4096);
+            tracker.Record(OperationPhase.Copying, 4096, 0.01, 4096, index);
+            tracker.Record(OperationPhase.Copying, 4096, 0.01, 4096, index + 1);
+            clock.Advance(0.04); // Unmeasured validation before entering the next stage.
+            tracker.Complete(index, OperationOutcome.Completed);
+            tracker.Complete(index + 1, OperationOutcome.Completed);
+        }
+        var remaining = 50 * 0.053;
+        Assert.InRange(Midpoint(tracker.Snapshot()), remaining * 0.90, remaining * 1.15);
+    }
+
+    [Fact]
     public void Millions_of_small_files_are_estimated_by_per_file_cost()
     {
         const int total = 1_000_000;

@@ -58,15 +58,15 @@ public sealed class ProgressTracker
     {
         public long Samples;
         public double AverageBytes;
-        public double AverageSeconds;
+        public double AverageOverhead;
 
-        public void Add(long bytes, double seconds)
+        public void Add(long bytes, double overhead)
         {
             Samples++;
             // Retain the cost of occasional long disk operations instead of clipping them as outliers.
             var weight = 1d / Math.Min(Samples, 128);
             AverageBytes += (bytes - AverageBytes) * weight;
-            AverageSeconds += (seconds - AverageSeconds) * weight;
+            AverageOverhead += (overhead - AverageOverhead) * weight;
         }
     }
 
@@ -79,6 +79,7 @@ public sealed class ProgressTracker
         public bool Flushed;
         public double? RemovalStartedAt;
         public double StartedAt;
+        public double MeasuredDataSeconds;
         public double StageSince;
         public double LastActivity;
         public double RetryUntil;
@@ -193,6 +194,10 @@ public sealed class ProgressTracker
                         weight = Math.Max(weight, 0.5);
                     else if (sampleCount >= 5)
                     {
+                        // A single slow transfer also has a long sampling interval. Do not give
+                        // it extra influence while waiting for confirmation from the next files.
+                        if (resetOnShift && streak != 0)
+                            weight = 0.05;
                         Span<double> ordered = stackalloc double[13];
                         recent.AsSpan(0, sampleCount).CopyTo(ordered);
                         ordered[..sampleCount].Sort();
@@ -401,10 +406,11 @@ public sealed class ProgressTracker
             work.RetryUntil = now + delay.TotalSeconds;
             work.StartedAt = work.RetryUntil;
             SetStage(work, OperationPhase.Setup, now);
+            work.MeasuredDataSeconds = 0;
         }
     }
 
-    public void Record(OperationPhase stage, long fileSize, double seconds, long bytes = 0)
+    public void Record(OperationPhase stage, long fileSize, double seconds, long bytes = 0, int? index = null)
     {
         if (seconds <= 0 || !double.IsFinite(seconds) ||
             (stage == OperationPhase.Copying && bytes == 0) ||
@@ -419,6 +425,10 @@ public sealed class ProgressTracker
             GetPerformance(stage, AllSizes).Add(now, rate);
             if (bytes > 0 && RateFor(stage) is not null)
             {
+                // Only measured transfer time is priced by byte. Keep time between phases,
+                // including validation and recovery, in per-file overhead.
+                if ((index.HasValue || active.Count == 1) && active.TryGetValue(index ?? current, out var work))
+                    work.MeasuredDataSeconds += seconds;
                 var series = dataObservations[stage == OperationPhase.Copying ? 0 : 1, bucket] ??= new();
                 series.Bytes.Add(now, bytes);
                 series.Seconds.Add(now, seconds);
@@ -452,7 +462,8 @@ public sealed class ProgressTracker
                 var normalSeconds = (work.RemovalStartedAt ?? now) - work.StartedAt;
                 if (outcome == OperationOutcome.Completed && normalSeconds > 0)
                 {
-                    completedObservations[operation.ExpectedBackup.HasValue ? 1 : 0, bucket].Add(operation.Size, normalSeconds);
+                    completedObservations[operation.ExpectedBackup.HasValue ? 1 : 0, bucket]
+                        .Add(operation.Size, Math.Max(0, normalSeconds - work.MeasuredDataSeconds));
                 }
             }
             switch (outcome)
@@ -724,10 +735,15 @@ public sealed class ProgressTracker
             if (averageBytes < observed.AverageBytes / 4 || averageBytes > observed.AverageBytes * 4)
                 return modeled;
 
-            // Use completed files of the same size class and replacement type to capture all per-file costs.
-            var unit = TransferCost(OperationPhase.Copying, bucket).SecondsPerByte +
-                (verification == VerificationMode.Sha256 ? TransferCost(OperationPhase.Verifying, bucket).SecondsPerByte : 0);
-            var observedCost = group.Count * observed.AverageSeconds + (group.Bytes - group.Count * observed.AverageBytes) * unit;
+            // Learn fixed overhead from comparable files, but price all queued bytes at current
+            // phase rates. Historical bandwidth must not dominate after a sustained speed change.
+            var observedCost = group.Count * observed.AverageOverhead;
+            if (group.Bytes > 0)
+            {
+                observedCost += StageCost(OperationPhase.Copying, bucket, group.Count, group.Bytes);
+                if (verification == VerificationMode.Sha256)
+                    observedCost += StageCost(OperationPhase.Verifying, bucket, group.Count, group.Bytes);
+            }
             var weight = Math.Min(0.9, observed.Samples / 10d);
             return observedCost > 0 ? modeled + (observedCost - modeled) * weight : modeled;
         }
@@ -817,7 +833,8 @@ public sealed class ProgressTracker
             : broad?.Value ?? fallback;
     }
 
-    private Performance GetPerformance(OperationPhase stage, int bucket) => stats[(int)stage, bucket] ??= new Performance();
+    private Performance GetPerformance(OperationPhase stage, int bucket) =>
+        stats[(int)stage, bucket] ??= new Performance(resetOnShift: bucket != AllSizes && RateFor(stage) is not null);
 
     private LiveRate? RateFor(OperationPhase stage) => stage switch
     {
