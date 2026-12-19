@@ -29,7 +29,7 @@ public sealed partial class DesktopTests
         model.OriginalPath = test.Source;
         model.BackupPath = test.Target;
         model.RunCommand("Compare");
-        await WaitFor(() => model.Idle && model.Rows.Count == 1);
+        await WaitFor(() => model.Idle && model.Rows.Count == 1 && model.Banner is not null);
         await DriveDialogs(Application.Current, model, "Apply", ("PlanReview", CheckSpace));
         await WaitFor(() => model.Idle);
         Assert.False(model.IsApplied);
@@ -67,7 +67,7 @@ public sealed partial class DesktopTests
         model.OriginalPath = test.Source;
         model.BackupPath = test.Target;
         model.RunCommand("Compare");
-        await WaitFor(() => model.Idle && model.Rows.Count == 1);
+        await WaitFor(() => model.Idle && model.Rows.Count == 1 && model.Banner is not null);
         var row = Assert.Single(model.Rows);
         model.Highlight([row]);
         Assert.Equal("Conflict", row.Status);
@@ -77,6 +77,60 @@ public sealed partial class DesktopTests
         foreach (var key in new[] { "Prepare", "Immediate", "Extend", "Recursive", "Verify", "Apply" })
             Assert.False(model.Commands[key].CanExecute(null));
         await DriveDialogs(Application.Current, model, "ReviewIssue", ("ReviewItem", dialog => dialog.Close()));
+    });
+
+    [Fact]
+    public Task Cancel_in_a_file_hash_keeps_only_unrelated_changes_until_successful_verification() => Scenario(async test =>
+    {
+        var model = test.Model;
+        var disk = new WindowsFileSystem();
+        var backup = disk.Identify(test.Target);
+        var file = Path.Combine(test.Target, "item");
+        File.WriteAllText(file, "same");
+        File.SetLastWriteTimeUtc(file, DateTime.UtcNow.AddDays(-1));
+        File.WriteAllText(Path.Combine(test.Source, "item"), "same");
+        File.WriteAllText(Path.Combine(test.Source, "other"), "other");
+        model.OriginalPath = test.Source;
+        model.BackupPath = test.Target;
+        model.RunCommand("Compare");
+        await WaitFor(() => model.Idle && model.Rows.Count == 2 && model.Commands["Apply"].CanExecute(null));
+        var session = Assert.IsType<ComparisonSession>(SessionField(model));
+        var revision = session.Revision;
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var reads = new TestFormatDisk(disk, backup)
+        {
+            OnRead = operation =>
+            {
+                started.TrySetResult();
+                if (!operation.Token.WaitHandle.WaitOne(TimeSpan.FromSeconds(5)))
+                    throw new TimeoutException("The test did not cancel the read.");
+                operation.Checkpoint();
+            }
+        };
+        ServiceField(model) = new ComparisonService(reads);
+        var item = model.Rows.Single(row => row.Name == "item");
+        Assert.True(item.Entry.Selected);
+        model.Highlight([item]);
+        Assert.True(model.Commands["Verify"].CanExecute(null), model.Status);
+        model.RunCommand("Verify");
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        model.RunCommand("Cancel");
+        await WaitFor(() => model.Idle && model.Rows.Count == 2 && model.Rows.All(row => row.Revision > revision));
+        var cancelled = model.Rows.Single(row => row.Name == "item");
+        Assert.Equal(VerificationState.Revalidate, cancelled.Entry.Result.Verification);
+        Assert.False(cancelled.CanPick);
+        Assert.Contains("incomplete", model.Banner!.Title, StringComparison.OrdinalIgnoreCase);
+        var plan = PlanBuilder.Build(session, Guid.NewGuid(), new(), 4096);
+        Assert.True(plan.Summary.Partial);
+        Assert.Equal("other", Assert.Single(plan.Operations).RelativePath);
+        reads.OnRead = null;
+        revision = session.Revision;
+        model.Highlight([cancelled]);
+        model.RunCommand("Verify");
+        await WaitFor(() => model.Idle && model.Rows.Count == 2 && model.Rows.All(row => row.Revision > revision));
+        Assert.Equal(ComparisonStatus.ContentIdentical, model.Rows.Single(row => row.Name == "item").Entry.Result.Status);
+        Assert.True(session.Summarize().Complete);
+        Assert.Equal("Backup needed", model.Banner!.Title);
     });
 
     [Theory]
@@ -108,7 +162,7 @@ public sealed partial class DesktopTests
         Assert.True(model.Commands["Verify"].CanExecute(null));
         var revision = session.Revision;
         model.RunCommand("Verify");
-        await WaitFor(() => model.Idle && model.Rows.All(row => row.Revision > revision));
+        await WaitFor(() => model.Idle && model.Rows.Count == 2 && model.Rows.All(row => row.Revision > revision));
         Assert.Equal(ComparisonStatus.ContentIdentical, model.Rows.Single(row => row.Name == "same").Entry.Result.Status);
         var conflict = model.Rows.Single(row => row.Name == "diff").Entry;
         Assert.Equal(ProposedAction.Block, conflict.Result.Action);
@@ -127,6 +181,7 @@ public sealed partial class DesktopTests
 
     private sealed class TestFormatDisk(WindowsFileSystem disk, Endpoint backup) : IScanFileSystem
     {
+        public Action<OperationControl>? OnRead { get; set; }
         private Endpoint Real(Endpoint root) => root.DisplayPath == backup.DisplayPath ? backup : root;
         public DirectoryListing List(Endpoint root, string relative, CancellationToken cancellationToken) =>
             disk.List(Real(root), relative, cancellationToken);
@@ -136,6 +191,10 @@ public sealed partial class DesktopTests
         public byte[] Hash(Endpoint root, string relative, FileStamp stamp, OperationControl control, Action<int>? bytes) =>
             disk.Hash(Real(root), relative, stamp, control, bytes);
         public byte[] Hash(Endpoint root, string relative, FileStamp stamp, DirectoryIdentity? parent, OperationControl control, Action<int>? bytes) =>
-            disk.Hash(Real(root), relative, stamp, parent, control, bytes);
+            disk.Hash(Real(root), relative, stamp, parent, control, count =>
+            {
+                bytes?.Invoke(count);
+                OnRead?.Invoke(control);
+            });
     }
 }
