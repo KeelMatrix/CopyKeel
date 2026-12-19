@@ -24,7 +24,8 @@ internal static class AmbientRaster
             {
                 var start = Stopwatch.GetTimestamp();
                 var before = GC.GetAllocatedBytesForCurrentThread();
-                surface.Draw(pattern, i < 0 ? 0 : i * 0.05, false);
+                // Warm the dynamic path, including the retained-geometry case.
+                surface.Draw(pattern, i < 0 ? (i + 20) * 0.05 : i * 0.05, false);
                 var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
                 var submitted = Stopwatch.GetTimestamp();
                 target.Clear();
