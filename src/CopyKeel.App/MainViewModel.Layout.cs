@@ -8,11 +8,17 @@ namespace CopyKeel.App;
 internal sealed partial class MainViewModel
 {
     public bool HasComparison => session is not null;
+    public bool HasProfile => ActiveProfile is not null;
+    public bool ShowControls => !HasProgress;
+    public bool ShowComparisonTools => HasComparison && ResultTab == 0;
+    public bool ShowReportActions => HasReport && ResultTab == 1;
     public bool ShowSelection => HasComparison && !sessionApplied && ResultTab == 0;
     public bool ShowReviewAndCopy { get; private set; }
     public bool ShowPrepare => ShowSelection && highlighted is [var handle] &&
         Rows.Any(row => row.Handle == handle && row.Entry.IsDirectory && row.Entry.Scan is ScanState.Unscanned or ScanState.Partial);
     public bool HasFilters => !string.IsNullOrWhiteSpace(Search) || Filter != Filters[0];
+    public bool CanSwitchLayout => !HasFilters;
+    public bool ShowCompareAll => Profiles.Count > 0 && !ShowReviewAndCopy;
     public bool EffectiveFlat { get => Flat || HasFilters; set { if (!HasFilters) Flat = value; } }
     public string ComparisonEmptyTitle => HasComparison
         ? HasFilters ? "No matching items" : "No items to list"
@@ -23,6 +29,7 @@ internal sealed partial class MainViewModel
 
     private void AddLayoutCommands(Dictionary<string, ICommand> commands)
     {
+        Profiles.CollectionChanged += (_, _) => Notify(nameof(ShowCompareAll));
         commands.Add("ClearFilters", new UiCommand(_ =>
         {
             Search = "";
@@ -34,12 +41,18 @@ internal sealed partial class MainViewModel
     private void NotifyLayout()
     {
         if (Idle)
-            ShowReviewAndCopy = ShowSelection && CanApply();
+            ShowReviewAndCopy = ShowSelection && session!.Get(0).SelectedCount > 0;
         Notify(nameof(HasComparison));
+        Notify(nameof(HasProfile));
+        Notify(nameof(ShowControls));
+        Notify(nameof(ShowComparisonTools));
+        Notify(nameof(ShowReportActions));
         Notify(nameof(ShowSelection));
         Notify(nameof(ShowReviewAndCopy));
         Notify(nameof(ShowPrepare));
         Notify(nameof(HasFilters));
+        Notify(nameof(CanSwitchLayout));
+        Notify(nameof(ShowCompareAll));
         Notify(nameof(EffectiveFlat));
         Notify(nameof(ComparisonEmptyTitle));
         Notify(nameof(ComparisonEmptyHelp));
@@ -55,7 +68,7 @@ internal sealed partial class MainViewModel
     {
         var plan = report.Plan;
         ReportLocations = plan.IsArchiveTransfer
-            ? $"Saved version → {Path.Combine(plan.Backup.DisplayPath, plan.Operations[0].RelativePath)}"
+            ? $"Saved version → {Path.Combine(plan.Backup.DisplayPath, plan.Operations[^1].RelativePath)}"
             : freshItem is not null
                 ? $"{Path.Combine(plan.Original.DisplayPath, freshItem)} → {Path.Combine(plan.Backup.DisplayPath, freshItem)}"
                 : $"{plan.Original.DisplayPath} → {plan.Backup.DisplayPath}";
@@ -86,6 +99,7 @@ internal sealed partial class MainViewModel
             "All approved changes were applied. Compare again to refresh the results.";
         Issues = report.Issues.Select(issue => new ReportIssue(issue)).ToArray();
         Notify(nameof(HasReport));
+        Notify(nameof(ShowReportActions));
         Notify(nameof(ReportHeading));
         Notify(nameof(ReportSummary));
         Notify(nameof(ReportLocations));

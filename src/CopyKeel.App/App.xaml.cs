@@ -11,9 +11,11 @@ public partial class App : Application
     protected override void OnStartup(StartupEventArgs e)
     {
         ApplyTheme(AppTheme.System);
-        SystemParameters.StaticPropertyChanged += (_, _) =>
+        SystemParameters.StaticPropertyChanged += (_, change) =>
         {
-            if (theme == AppTheme.System || SystemParameters.HighContrast)
+            if (change.PropertyName == nameof(SystemParameters.HighContrast))
+                ApplyTheme(theme);
+            else if (theme == AppTheme.System || SystemParameters.HighContrast)
                 ApplyColors();
         };
         base.OnStartup(e);
@@ -23,7 +25,7 @@ public partial class App : Application
     {
         theme = value;
 #pragma warning disable WPF0001 // CopyKeel targets the .NET 10 WPF Fluent theme API.
-        ThemeMode = value switch
+        ThemeMode = SystemParameters.HighContrast ? ThemeMode.System : value switch
         {
             AppTheme.Dark => ThemeMode.Dark,
             AppTheme.Light => ThemeMode.Light,
@@ -43,6 +45,7 @@ public partial class App : Application
             Resources["SubtleBorder"] = SystemColors.WindowTextBrush;
             Resources["MutedText"] = SystemColors.WindowTextBrush;
             Resources["KeelAccent"] = SystemColors.HighlightBrush;
+            Resources["KeelAccentForeground"] = SystemColors.HighlightTextBrush;
             foreach (var tone in Enum.GetValues<ComparisonTone>())
             {
                 Resources[$"Comparison{tone}Surface"] = SystemColors.WindowBrush;
@@ -54,7 +57,8 @@ public partial class App : Application
         Resources["CardBackground"] = Brush(dark ? "#FF1D242A" : "#FFFFFFFF");
         Resources["SubtleBorder"] = Brush(dark ? "#FF3A454D" : "#FFD8E0E6");
         Resources["MutedText"] = Brush(dark ? "#FFB9C5CB" : "#FF465864");
-        Resources["KeelAccent"] = Brush(dark ? "#FF197C71" : "#FF12665E");
+        Resources["KeelAccent"] = Brush(dark ? "#FF187469" : "#FF12665E");
+        Resources["KeelAccentForeground"] = Brushes.White;
         ComparisonColors(ComparisonTone.Green, dark ? "#FF19382B" : "#FFEAF7EE", dark ? "#FF89E0AE" : "#FF11603B");
         ComparisonColors(ComparisonTone.Yellow, dark ? "#FF43341A" : "#FFFFF5D6", dark ? "#FFFFD176" : "#FF754A00");
         ComparisonColors(ComparisonTone.Red, dark ? "#FF48242A" : "#FFFCECED", dark ? "#FFFFA5AB" : "#FFA32828");

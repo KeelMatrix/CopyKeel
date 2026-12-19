@@ -17,7 +17,7 @@
                 <Setter Property="Padding" Value="16,5"/>
                 <Setter Property="FontWeight" Value="SemiBold"/>
                 <Setter Property="Background" Value="{DynamicResource KeelAccent}"/>
-                <Setter Property="Foreground" Value="White"/>
+                <Setter Property="Foreground" Value="{DynamicResource KeelAccentForeground}"/>
                 <Setter Property="BorderBrush" Value="{DynamicResource KeelAccent}"/>
             </Style>
             <Style x:Key="Surface" TargetType="Border">
