@@ -11,7 +11,7 @@ using CopyKeel.Infrastructure;
 
 namespace CopyKeel.App;
 
-internal sealed class MainViewModel : Observable
+internal sealed partial class MainViewModel : Observable
 {
     private readonly LocalState store;
     private readonly WindowsFileSystem disk;
@@ -60,7 +60,12 @@ internal sealed class MainViewModel : Observable
     private string progressTiming = "";
     private string progressDetails = "";
     private string progressPath = "";
-    private string volumeText = "Choose a backup folder to identify its volume.";
+    private string volumeText = "";
+    private string volumeDetailsText = "";
+    private string originalError = "";
+    private string backupError = "";
+    private int validationVersion;
+    private string progressCounts = "";
     private string summary = "Choose folders and compare to review proposed changes.";
     private ComparisonBanner? banner;
     private bool comparisonInterrupted;
@@ -121,9 +126,9 @@ internal sealed class MainViewModel : Observable
         Add("BrowseBackup", _ => Browse(true));
         Add("Settings", _ => EditSettings());
         Add("Exclusions", _ => EditExclusions());
-        Add("SaveProfile", _ => SaveProfile(false));
+        Add("SaveProfile", _ => SaveProfile(false), () => Idle && ActiveProfile is not null);
+        Add("Manual", _ => Manual(), () => Idle && ActiveProfile is not null);
         Add("NewProfile", _ => SaveProfile(true));
-        Add("DuplicateProfile", _ => DuplicateProfile(), () => Idle && ActiveProfile is not null);
         Add("DeleteProfile", _ => DeleteProfile(), () => Idle && ActiveProfile is not null);
         Add("Rebind", _ => SaveProfile(false, rebind: true), () => Idle && ActiveProfile is not null);
         Add("Import", _ => Import());
@@ -164,6 +169,7 @@ internal sealed class MainViewModel : Observable
         Add("Recovery", _ => ReviewRecovery());
         Add("Rename", _ => Advisory(duplicates: false), HasSession);
         Add("Duplicates", _ => Advisory(duplicates: true), HasSession);
+        AddLayoutCommands(commands);
         Commands = commands;
 
         void Add(string name, Func<object?, Task> action, Func<bool>? allowed = null) =>
@@ -189,35 +195,99 @@ internal sealed class MainViewModel : Observable
         get => activeProfile;
         set
         {
-            if (!Set(ref activeProfile, value) || loadingProfile)
+            if (loadingProfile || value == activeProfile || Busy)
                 return;
-            loadingProfile = true;
-            try
-            {
-                ClearSession();
-                comparison = value?.Comparison ?? new();
-                copy = value?.Copy ?? new();
-                OriginalPath = value?.OriginalPath ?? OriginalPath;
-                BackupPath = value is null ? BackupPath : "";
-                backupTouched = false;
-                displayedProfileBackup = null;
-                Mode = comparison.Mode;
-                Depth = Depths.FirstOrDefault(item => !item.Custom && item.Depth == comparison.Depth) ?? Depths[^1];
-                if (Depth.Custom)
-                    CustomDepth = comparison.Depth?.ToString() ?? "20";
-            }
-            finally
-            {
-                loadingProfile = false;
-            }
-            ScheduleVolume();
-            Notify(nameof(OptionsText));
-            CommandManager.InvalidateRequerySuggested();
+            LoadProfile(value);
         }
     }
 
-    public ComparisonMode Mode { get => mode; set { if (Set(ref mode, value)) ConfigurationChanged(); } }
-    public string OriginalPath { get => originalPath; set { if (Set(ref originalPath, value)) ConfigurationChanged(); } }
+    private void LoadProfile(Profile? value)
+    {
+        loadingProfile = true;
+        try
+        {
+            activeProfile = value;
+            Notify(nameof(ActiveProfile));
+            ClearSession();
+            comparison = value?.Comparison ?? new();
+            copy = value?.Copy ?? new();
+            OriginalPath = value?.OriginalPath ?? OriginalPath;
+            BackupPath = value is null ? BackupPath : "";
+            backupTouched = false;
+            displayedProfileBackup = null;
+            Mode = comparison.Mode;
+            Depth = Depths.FirstOrDefault(item => !item.Custom && item.Depth == comparison.Depth) ?? Depths[^1];
+            if (Depth.Custom)
+                CustomDepth = comparison.Depth?.ToString() ?? "20";
+        }
+        finally
+        {
+            loadingProfile = false;
+        }
+        ScheduleVolume();
+        NotifyConfiguration();
+    }
+
+    private Task Manual()
+    {
+        ClearSession();
+        DetachProfile();
+        ScheduleVolume();
+        Status = "Choose folders for a manual comparison. Your saved profile is unchanged.";
+        return Task.CompletedTask;
+    }
+
+    private void DetachProfile()
+    {
+        activeProfile = null;
+        displayedProfileBackup = null;
+        backupTouched = false;
+        copy = copy with { PreserveVersions = false };
+        Notify(nameof(ActiveProfile));
+        NotifyConfiguration();
+    }
+
+    private static bool SameOptions(ComparisonOptions left, ComparisonOptions right) =>
+        left with { Exclusions = right.Exclusions } == right && left.Exclusions.SequenceEqual(right.Exclusions);
+
+    public bool IsModified => ActiveProfile is { } saved &&
+        (!string.Equals(OriginalPath, saved.OriginalPath, StringComparison.OrdinalIgnoreCase) ||
+         (backupTouched && !string.Equals(BackupPath, displayedProfileBackup, StringComparison.OrdinalIgnoreCase)) ||
+         (Depth.Custom && (!int.TryParse(CustomDepth, out var limit) || limit != saved.Comparison.Depth)) ||
+         (!Depth.Custom && Depth.Depth != saved.Comparison.Depth) || Mode != saved.Comparison.Mode ||
+         copy != saved.Copy || !SameOptions(comparison with { Mode = Mode, Depth = saved.Comparison.Depth }, saved.Comparison));
+
+    public string ProfileState => ActiveProfile is null ? "Manual selection" :
+        IsModified ? "Unsaved changes" : "Saved profile";
+
+    public string DepthExplanation
+    {
+        get
+        {
+            var limit = Depth.Custom ? int.TryParse(CustomDepth, out var value) ? value : 0 : Depth.Depth;
+            return limit switch
+            {
+                null => "Checks every subfolder except exclusions.",
+                < 1 or > 32767 => "Enter a depth from 1 to 32,767.",
+                1 => "Lists folders such as Photos, leaving their contents unchecked.",
+                2 => @"Lists Photos\Trips but leaves its contents unchecked.",
+                _ => $"Folders {limit} levels down are listed with contents unchecked. For example, Photos is level 1."
+            };
+        }
+    }
+
+    private void NotifyConfiguration()
+    {
+        Notify(nameof(OptionsText));
+        Notify(nameof(IsModified));
+        Notify(nameof(ProfileState));
+        Notify(nameof(DepthExplanation));
+        NotifyLayout();
+        CommandManager.InvalidateRequerySuggested();
+    }
+
+    public ComparisonMode Mode    public ComparisonMode Mode { get => mode; set { if (Set(ref mode, value)) ConfigurationChanged(); } }
+    public string OriginalPath { get => originalPath; set { if (Set(ref originalPath, value)) { ConfigurationChanged(); ScheduleVolume(); } } }
     public string BackupPath
     {
         get => backupPath;
@@ -262,13 +332,17 @@ internal sealed class MainViewModel : Observable
     public FilterChoice Filter { get => filter; set { if (value is not null && Set(ref filter, value)) ScheduleFilter(); } }
     public string Status { get => status; private set => Set(ref status, value); }
     public string VolumeText { get => volumeText; private set => Set(ref volumeText, value); }
+    public string VolumeDetailsText { get => volumeDetailsText; private set => Set(ref volumeDetailsText, value); }
+    public string OriginalError { get => originalError; private set => Set(ref originalError, value); }
+    public string BackupError { get => backupError; private set => Set(ref backupError, value); }
+    public string ProgressCounts { get => progressCounts; private set => Set(ref progressCounts, value); }
     public string Summary { get => summary; private set => Set(ref summary, value); }
-    public ComparisonBanner? Banner { get => banner; private set => Set(ref banner, value); }
+    public ComparisonBanner? Banner { get => banner; private set { if (Set(ref banner, value)) NotifyLayout(); } }
     public string Selection { get => selection; private set => Set(ref selection, value); }
     public string OptionsText => $"{Text.Label(copy.Verification)} validation · Versions {(copy.PreserveVersions ? "on" : "off")} · {comparison.Exclusions.Length:N0} exclusion rules";
-    public bool Busy { get => busy; private set { if (Set(ref busy, value)) { Notify(nameof(Idle)); CommandManager.InvalidateRequerySuggested(); } } }
+    public bool Busy { get => busy; private set { if (Set(ref busy, value)) { Notify(nameof(Idle)); Notify(nameof(CanRetry)); NotifyLayout(); CommandManager.InvalidateRequerySuggested(); } } }
     public bool Idle => !Busy;
-    public bool HasProgress { get => hasProgress; private set => Set(ref hasProgress, value); }
+    public bool HasProgress { get => hasProgress; private set { if (Set(ref hasProgress, value)) NotifyLayout(); } }
     public bool Indeterminate { get => indeterminate; private set => Set(ref indeterminate, value); }
     public double ProgressValue { get => progressValue; private set => Set(ref progressValue, value); }
     public string ProgressHeading { get => progressHeading; private set => Set(ref progressHeading, value); }
@@ -323,7 +397,10 @@ internal sealed class MainViewModel : Observable
     private void ConfigurationChanged()
     {
         if (!loadingProfile)
+        {
             ClearSession();
+            NotifyConfiguration();
+        }
     }
 
     private void ClearSession()
@@ -355,6 +432,8 @@ internal sealed class MainViewModel : Observable
 
     private void ScheduleVolume()
     {
+        validationVersion++;
+        OriginalError = BackupError = VolumeText = VolumeDetailsText = "";
         volumeTimer.Stop();
         volumeTimer.Start();
     }
@@ -362,48 +441,82 @@ internal sealed class MainViewModel : Observable
     private async Task RefreshVolume()
     {
         if (Busy)
+        {
+            volumeTimer.Start();
             return;
+        }
+        var request = validationVersion;
+        var original = OriginalPath;
         var text = BackupPath;
         var saved = ActiveProfile;
         var edited = backupTouched;
         var displayedBackup = displayedProfileBackup;
-        try
+        Endpoint? source = null;
+        Endpoint? backup = null;
+        VolumeDetails? details = null;
+        var sourceError = "";
+        var targetError = "";
+        await Task.Run(() =>
         {
-            var result = await Task.Run(() =>
+            try
             {
-                if (string.IsNullOrWhiteSpace(text) && (saved?.Destination is null || edited))
-                    return ((Endpoint?)null, (VolumeDetails?)null);
-                var endpoint = ResolveBackup(text, saved, edited, displayedBackup);
-                return (endpoint, disk.Details(endpoint));
-            });
-            if (text != BackupPath || saved != ActiveProfile || edited != backupTouched || Busy)
-                return;
-            if (result.Item1 is { } target && result.Item2 is { } details)
-            {
-                if (string.IsNullOrWhiteSpace(text))
-                    ShowBackupPath(target.DisplayPath);
-                VolumeText = VolumeLabel(details) + (saved?.Destination is { } binding && binding != target.Binding ? " · New folder pair; saved profile kept" : "");
+                if (original.Length > 0)
+                    source = disk.Identify(original.Trim());
             }
-            else
-                VolumeText = "Choose a backup folder to identify its volume.";
-        }
-        catch (Exception failure) when (failure is IOException or UnauthorizedAccessException or ArgumentException)
+            catch (Exception failure) when (IsLocationError(failure))
+            {
+                sourceError = LocationError(failure, "original");
+            }
+            try
+            {
+                if (text.Length > 0 || saved?.Destination is not null && !edited)
+                {
+                    backup = ResolveBackup(text, saved, edited, displayedBackup);
+                    details = disk.Details(backup);
+                    if (source is not null)
+                        WindowsFileSystem.ValidateRoots(source, backup);
+                }
+            }
+            catch (Exception failure) when (IsLocationError(failure))
+            {
+                targetError = LocationError(failure, "backup");
+            }
+        });
+        if (request != validationVersion || saved != ActiveProfile || Busy)
+            return;
+        OriginalError = sourceError;
+        BackupError = targetError;
+        if (backup is not null && details is not null)
         {
-            if (text == BackupPath && saved == ActiveProfile && Idle)
-                VolumeText = ComparisonIssue.Explain(failure.Message);
+            if (string.IsNullOrWhiteSpace(text))
+                ShowBackupPath(backup.DisplayPath);
+            ShowVolume(details);
         }
     }
 
+    private static bool IsLocationError(Exception failure) =>
+        failure is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or Win32Exception;
+
+    private static string LocationError(Exception error, string side) =>
+        $"Check the {side} folder. {ComparisonIssue.Explain(error.Message)}";
+
+    private void ShowVolume(VolumeDetails details)
+    {
+        VolumeText = VolumeLabel(details);
+        VolumeDetailsText = $"{VolumeText} · Serial {details.Key.Serial:X8} · {details.Key.Id}";
+    }
+
     private static string VolumeLabel(VolumeDetails details) =>
-        $"{(string.IsNullOrWhiteSpace(details.Label) ? "Backup volume" : details.Label)} · {details.Key.FileSystem} · " +
-        $"{details.Key.Serial:X8} · {Text.Bytes(details.AvailableBytes)} free";
+        $"{(string.IsNullOrWhiteSpace(details.Label) ? "Backup drive" : details.Label)} · {details.Key.FileSystem} · {Text.Bytes(details.AvailableBytes)} free";
 
     private void ShowBackupPath(string path)
     {
+        validationVersion++;
         backupPath = path;
         backupTouched = false;
         displayedProfileBackup = ActiveProfile is null ? null : path;
         Notify(nameof(BackupPath));
+        NotifyConfiguration();
     }
 
     private ComparisonOptions CurrentComparison()
@@ -435,6 +548,11 @@ internal sealed class MainViewModel : Observable
 
     private async Task Compare(bool integrity = false)
     {
+        if (integrity)
+        {
+            Mode = ComparisonMode.Strict;
+            Depth = Depths.Single(choice => choice.Depth is null && !choice.Custom);
+        }
         var original = OriginalPath;
         var backup = BackupPath;
         var edited = backupTouched;
@@ -446,18 +564,27 @@ internal sealed class MainViewModel : Observable
         VolumeDetails? volume = null;
         var interrupted = false;
         var detached = false;
+        validationVersion++;
+        volumeTimer.Stop();
+        OriginalError = BackupError = "";
+        var checkingSide = "";
         try
         {
             var options = CurrentComparison();
-            if (integrity)
-                options = options with { Mode = ComparisonMode.Strict, Depth = null };
             await Track((operation, tracker) =>
             {
                 tracker.Observe(OperationPhase.Discovering, original);
+                checkingSide = "original";
+                if (string.IsNullOrWhiteSpace(original))
+                    throw new ArgumentException("Choose an existing original folder.");
                 var source = disk.Identify(original.Trim());
+                checkingSide = "backup";
+                if (string.IsNullOrWhiteSpace(backup) && profile?.Destination is null)
+                    throw new ArgumentException("Choose an existing backup folder.");
                 var target = ResolveBackup(backup, profile, edited, displayedBackup);
                 WindowsFileSystem.ValidateRoots(source, target);
                 volume = disk.Details(target);
+                checkingSide = "";
                 scanned = new(source, target, options);
                 comparisonService.Scan(scanned, 0, options.Depth ?? int.MaxValue, operation, tracker, partial =>
                 {
@@ -479,6 +606,10 @@ internal sealed class MainViewModel : Observable
         }
         catch (Exception failure)
         {
+            if (checkingSide == "original")
+                OriginalError = LocationError(failure, checkingSide);
+            if (checkingSide == "backup")
+                BackupError = LocationError(failure, checkingSide);
             Banner = ComparisonBanner.Failed(ComparisonIssue.Explain(failure.Message));
             throw;
         }
@@ -489,18 +620,14 @@ internal sealed class MainViewModel : Observable
                 !string.Equals(scanned.Original.DisplayPath, profile.OriginalPath, StringComparison.OrdinalIgnoreCase)))
             {
                 // A manually chosen folder pair is an independent session. Keep the profile and its versions intact.
-                activeProfile = null;
-                Notify(nameof(ActiveProfile));
-                copy = copy with { PreserveVersions = false };
-                Notify(nameof(OptionsText));
-                CommandManager.InvalidateRequerySuggested();
+                DetachProfile();
                 profile = null;
                 detached = true;
             }
             session = scanned;
             ShowBackupPath(scanned.Backup.DisplayPath);
             if (volume is not null)
-                VolumeText = VolumeLabel(volume);
+                ShowVolume(volume);
             await RefreshRows(resetPage: true, counts: true);
             if (!interrupted && profile is not null)
                 UpdateProfile(profile with { LastCompared = DateTimeOffset.UtcNow });
@@ -548,9 +675,13 @@ internal sealed class MainViewModel : Observable
 
     private async Task CompareAll()
     {
+        if (IsModified && !dialogs.Confirm("Compare saved profiles",
+            $"Use the saved folders and settings for {ActiveProfile!.Name}? Loading the results will discard the unsaved edits. Cancel to save them first.",
+            "Use saved profiles", defaultAction: false))
+            return;
         var profiles = Profiles.ToArray();
-        var summaries = new List<string>();
-        var succeeded = new List<Guid>();
+        var summaries = new List<ProfileOutcome>();
+        var succeeded = new HashSet<Guid>();
         ComparisonSession? retained = null;
         Profile? retainedProfile = null;
         var current = ActiveProfile;
@@ -570,10 +701,8 @@ internal sealed class MainViewModel : Observable
                         var backup = disk.Resolve(profile.Destination!);
                         WindowsFileSystem.ValidateRoots(source, backup);
                         var compared = comparisonService.Compare(source, backup, profile.Comparison, operation, tracker);
-                        var counts = compared.Summarize();
-                        summaries.Add($"{profile.Name} · {ComparisonBanner.FromSummary(counts).Title} · " +
-                            $"{counts[ComparisonStatus.New]:N0} new · {counts[ComparisonStatus.Modified]:N0} modified · " +
-                            $"{counts[ComparisonStatus.Error]:N0} errors");
+                        var counts = compared.Summarize(operation.Token);
+                        summaries.Add(new(profile.Name, ComparisonBanner.FromSummary(counts).Title, FormatTotals(counts)));
                         succeeded.Add(profile.Id);
                         if (retained is null || profile.Id == current?.Id)
                         {
@@ -583,7 +712,7 @@ internal sealed class MainViewModel : Observable
                     }
                     catch (Exception failure) when (failure is IOException or ArgumentException or UnauthorizedAccessException)
                     {
-                        summaries.Add($"{profile.Name} · Comparison failed · {ComparisonIssue.Explain(failure.Message)}");
+                        summaries.Add(new(profile.Name, "Comparison failed", ComparisonIssue.Explain(failure.Message)));
                     }
                 }
                 return true;
@@ -592,13 +721,14 @@ internal sealed class MainViewModel : Observable
         catch (OperationCanceledException)
         {
             interrupted = true;
-            summaries.Add("Remaining comparisons cancelled.");
+            foreach (var remaining in profiles.Skip(summaries.Count))
+                summaries.Add(new(remaining.Name, "Cancelled", "No complete results."));
         }
         if (retained is not null)
         {
             ResultTab = 0;
-            ActiveProfile = retainedProfile;
-            ClearSession();
+            // Reapply saved settings even when the active profile object is already selected.
+            LoadProfile(retainedProfile);
             session = retained;
             ShowBackupPath(retained.Backup.DisplayPath);
             ScheduleVolume();
@@ -616,7 +746,34 @@ internal sealed class MainViewModel : Observable
             UpdateProfile(profile with { LastCompared = DateTimeOffset.UtcNow }, persist: false);
         store.SaveProfiles(Profiles);
         Status = $"Compared {succeeded.Count:N0} of {profiles.Length:N0} profiles.";
-        dialogs.Read("Profile comparison results", string.Join("\n", summaries));
+        if (retainedProfile is not null)
+            Status += $" Showing {retainedProfile.Name}.";
+        dialogs.ProfileResults(summaries, retainedProfile?.Name);
+    }
+
+    private static string FormatTotals(ComparisonSummary totals)
+    {
+        var parts = new List<string>();
+        void Count(string label, long count)
+        {
+            if (count > 0)
+                parts.Add($"{count:N0} {label}");
+        }
+
+        Count("new files", totals[ComparisonStatus.New]);
+        Count("new folders", totals[ComparisonStatus.NewDirectory]);
+        Count("modified", totals[ComparisonStatus.Modified]);
+        Count("different", totals[ComparisonStatus.Different]);
+        Count("conflicts", totals[ComparisonStatus.Conflict]);
+        Count("inaccessible", totals[ComparisonStatus.Error]);
+        Count("unscanned", totals[ComparisonStatus.Unscanned]);
+        Count("backup only", totals[ComparisonStatus.BackupOnly]);
+        Count("matching files", totals.Unchanged);
+        Count("matching links", totals[ComparisonStatus.MatchingLink]);
+        Count("excluded", totals[ComparisonStatus.Excluded]);
+        if (parts.Count == 0)
+            parts.Add("No file differences found");
+        return (totals.Complete ? "" : "Partial · ") + string.Join(" · ", parts);
     }
 
     private async Task RefreshRows(bool resetPage = false, bool counts = false)
@@ -659,12 +816,7 @@ internal sealed class MainViewModel : Observable
             {
                 summaryRevision = result.Revision;
                 Banner = sessionApplied ? ResultsOutOfDate() : ComparisonBanner.FromSummary(totals, comparisonInterrupted);
-                Summary = $"{(totals.Complete ? "Complete" : "Partial")} totals  ·  " +
-                    $"New {totals[ComparisonStatus.New] + totals[ComparisonStatus.NewDirectory]:N0}  ·  " +
-                    $"Modified {totals[ComparisonStatus.Modified]:N0}  ·  Different {totals[ComparisonStatus.Different]:N0}  ·  " +
-                    $"Unchanged {totals.Unchanged:N0}  ·  Backup only {totals[ComparisonStatus.BackupOnly]:N0}\n" +
-                    $"Conflicts {totals[ComparisonStatus.Conflict]:N0}  ·  Inaccessible {totals[ComparisonStatus.Error]:N0}  ·  " +
-                    $"Excluded {totals[ComparisonStatus.Excluded]:N0}  ·  Unscanned {totals[ComparisonStatus.Unscanned]:N0}";
+                Summary = FormatTotals(totals);
             }
         }
         catch (OperationCanceledException) when (request.IsCancellationRequested)
@@ -863,7 +1015,7 @@ internal sealed class MainViewModel : Observable
                 current.Exclude(handle.Id);
         });
         comparison = current.Options;
-        Notify(nameof(OptionsText));
+        NotifyConfiguration();
         await RefreshRows(counts: true);
     }
 
@@ -910,7 +1062,7 @@ internal sealed class MainViewModel : Observable
         if (action == IssueAction.Exclude)
         {
             comparison = current.Options;
-            Notify(nameof(OptionsText));
+            NotifyConfiguration();
         }
         await RefreshRows(counts: true);
         Status = action == IssueAction.Exclude ? "Path excluded. You can back up the remaining selected items." :
@@ -1053,10 +1205,11 @@ internal sealed class MainViewModel : Observable
         UpdateProfile(profile);
         if (existing is null)
             ActiveProfile = profile;
+        NotifyConfiguration();
         if (rebind || (existing is not null && existing.Destination != profile.Destination))
             ClearSession();
         ShowBackupPath(target.backup.DisplayPath);
-        VolumeText = VolumeLabel(target.Item3);
+        ShowVolume(target.Item3);
         Status = $"Saved profile {name}.";
     }
 
@@ -1083,20 +1236,6 @@ internal sealed class MainViewModel : Observable
         {
             loadingProfile = false;
         }
-    }
-
-    private Task DuplicateProfile()
-    {
-        var current = ActiveProfile!;
-        var name = dialogs.Name("Duplicate profile", current.Name + " copy");
-        if (name is not null)
-        {
-            var duplicate = current with { Id = Guid.NewGuid(), Name = name, LastCompared = null, LastSynchronized = null };
-            UpdateProfile(duplicate);
-            ActiveProfile = duplicate;
-            Status = $"Created profile {name}.";
-        }
-        return Task.CompletedTask;
     }
 
     private Task DeleteProfile()
@@ -1381,30 +1520,32 @@ internal sealed class MainViewModel : Observable
 
     private Task EditSettings()
     {
-        dialogs.CreateSettingsWindow(settings, CurrentComparison(), copy, ApplySettings).ShowDialog();
+        dialogs.CreateSettingsWindow(settings, CurrentComparison(), copy, ApplySettings, ActiveProfile?.Name).ShowDialog();
         return Task.CompletedTask;
     }
 
     private void ApplySettings(AppSettings nextSettings, ComparisonOptions nextComparison, CopyOptions nextCopy)
     {
         store.SaveSettings(nextSettings);
-        if (nextComparison != comparison && nextComparison != CurrentComparison())
+        var pageSizeChanged = nextSettings.PageSize != settings.PageSize;
+        if (!SameOptions(nextComparison, CurrentComparison()))
             ClearSession();
         settings = nextSettings;
         comparison = nextComparison;
         copy = nextCopy;
         ((App)Application.Current).ApplyTheme(settings.Theme);
-        Notify(nameof(OptionsText));
-        ScheduleFilter();
+        NotifyConfiguration();
+        if (pageSizeChanged && session is not null)
+            ScheduleFilter();
     }
 
     private Task EditExclusions()
     {
-        if (dialogs.Exclusions(comparison.Exclusions) is { } rules)
+        if (dialogs.Exclusions(comparison.Exclusions) is { } rules && !rules.SequenceEqual(comparison.Exclusions))
         {
             comparison = comparison with { Exclusions = rules };
             ClearSession();
-            Notify(nameof(OptionsText));
+            NotifyConfiguration();
         }
         return Task.CompletedTask;
     }
