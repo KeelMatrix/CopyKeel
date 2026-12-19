@@ -453,12 +453,10 @@ public sealed class ComparisonService(IScanFileSystem fileSystem)
             if (prior >= 0 && folder.Levels == 1 && !invalidateBoundary && directory &&
                 scan == ScanState.Unscanned && result.Action != ProposedAction.Block)
             {
-                var old = session.Get(prior);
                 var identities = session.DirectoryIdentities(prior);
                 try
                 {
-                    replaced = Changed(session.Original, source, old.Original, identities.Original) ||
-                        Changed(session.Backup, destination, old.Backup, identities.Backup);
+                    replaced = Changed(session.Original, identities.Original) || Changed(session.Backup, identities.Backup);
                 }
                 catch (Exception failure) when (IsFileError(failure))
                 {
@@ -467,8 +465,7 @@ public sealed class ComparisonService(IScanFileSystem fileSystem)
                     detail = failure.Message;
                 }
 
-                bool Changed(Endpoint side, FileStamp? current, FileStamp? before, DirectoryIdentity? identity) =>
-                    (current != before || session.FirstChild(prior) >= 0) && identity.HasValue &&
+                bool Changed(Endpoint side, DirectoryIdentity? identity) => identity.HasValue &&
                     fileSystem.Probe(side, RelativePath.Join(folder.Path, name), control)?.Identity != identity;
             }
             if (prior >= 0)

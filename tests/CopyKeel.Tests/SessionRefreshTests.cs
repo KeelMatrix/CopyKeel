@@ -106,6 +106,24 @@ public sealed class SessionRefreshTests
     }
 
     [Fact]
+    public void Replaced_empty_sibling_is_no_longer_reported_as_fully_scanned()
+    {
+        var disk = new TestDisk();
+        disk.Put(Original, "", 1, new("folder", DirectoryStamp), new("peer", FileStamp));
+        disk.Put(Original, "folder", 2);
+        disk.Put(Backup, "", 3);
+        var service = new ComparisonService(disk);
+        var session = service.Compare(Original, Backup, new(), Control(), new());
+        var prior = session.Handle(Find(session, 0, "folder"));
+        Assert.True(session.Summarize().Complete);
+        disk.Put(Original, "folder", 4, new DiskEntry("appeared", FileStamp));
+        service.Rescan(session, Find(session, 0, "peer"), Control(), new());
+        Assert.False(session.Contains(prior));
+        Assert.False(session.Summarize().Complete);
+        Assert.Equal(ScanState.Unscanned, session.Get(Find(session, 0, "folder")).Scan);
+    }
+
+    [Fact]
     public void One_file_rescan_per_parent_preserves_unrelated_discovered_subtrees_and_skips_stale_handles()
     {
         var disk = new TestDisk();
