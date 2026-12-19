@@ -132,6 +132,7 @@ internal sealed partial class MainViewModel : Observable
         var commands = new Dictionary<string, ICommand>();
         Add("Compare", _ => Compare());
         Add("CompareAll", _ => CompareAll(), () => Idle && Profiles.Count > 0);
+        Add("Restore", _ => OpenRestore(owner));
         Add("FreshBackup", _ => FreshBackup());
         Add("BrowseOriginal", _ => Browse(false));
         Add("BrowseBackup", _ => Browse(true));
@@ -186,7 +187,8 @@ internal sealed partial class MainViewModel : Observable
         Commands = commands;
 
         void Add(string name, Func<object?, Task> action, Func<bool>? allowed = null) =>
-            commands.Add(name, new UiCommand(action, allowed ?? (() => Idle), Error));
+            commands.Add(name, new UiCommand(action,
+                () => (!restoreOpen || name is "Pause" or "Cancel") && (allowed?.Invoke() ?? Idle), Error));
     }
 
     public IReadOnlyDictionary<string, ICommand> Commands { get; }
@@ -201,7 +203,8 @@ internal sealed partial class MainViewModel : Observable
         [new("1 level", 1), new("2 levels", 2), new("3 levels", 3), new("5 levels", 5),
          new("10 levels", 10), new("Unlimited", null), new("Custom", null, Custom: true)];
     public IReadOnlyList<FilterChoice> Filters { get; } = new[] { new FilterChoice("All statuses", null), new("Needs attention", null, true) }
-        .Concat(Enum.GetValues<ComparisonStatus>().Select(value => new FilterChoice(Text.Label(value), value))).ToArray();
+        .Concat(Enum.GetValues<ComparisonStatus>().Where(value => value != ComparisonStatus.AlreadyExists)
+            .Select(value => new FilterChoice(Text.Label(value), value))).ToArray();
 
     public Profile? ActiveProfile
     {
@@ -1494,7 +1497,7 @@ internal sealed partial class MainViewModel : Observable
         Status = $"{(report is null ? "Comparison" : "Session report")} exported to {file}.";
     }
 
-    private async Task<(Endpoint Folder, string Name)> ExportTarget(string file, string? profileOriginal = null)
+    internal async Task<(Endpoint Folder, string Name)> ExportTarget(string file, string? profileOriginal = null)
     {
         var path = Path.GetFullPath(file);
         var sources = ProtectedOriginals(profileOriginal);
@@ -1768,7 +1771,7 @@ internal sealed partial class MainViewModel : Observable
         };
     }
 
-    private async Task<T> Track<T>(Func<OperationControl, ProgressTracker, T> work, SyncPlan? plan = null, bool dryRun = false, string? heading = null)
+    internal async Task<T> Track<T>(Func<OperationControl, ProgressTracker, T> work, SyncPlan? plan = null, bool dryRun = false, string? heading = null)
     {
         if (Busy)
             throw new InvalidOperationException("CopyKeel is already working.");
@@ -1788,7 +1791,8 @@ internal sealed partial class MainViewModel : Observable
             operationHeading = heading;
             validationTotal = dryRun ? plan!.Operations.Length : 0;
             copyProgress = plan is null || dryRun ? null :
-                new(plan.IsArchiveTransfer ? "Transferring saved version" : "Backing up files");
+                new(plan.Restore.HasValue ? "Restoring files" :
+                    plan.IsArchiveTransfer ? "Transferring saved version" : "Backing up files");
             if (plan is not null)
             {
                 RefreshProgress();

@@ -2,6 +2,7 @@ using System.IO;
 using System.Windows;
 using System.Windows.Controls;
 using CopyKeel.Core;
+using CopyKeel.Infrastructure;
 
 namespace CopyKeel.App;
 
@@ -48,7 +49,7 @@ internal sealed partial class Dialogs
         return window.ShowDialog() == true;
     }
 
-    public bool ConfirmRestore(SyncPlan plan, ComparisonSummary scope, string drive, bool retry)
+    public bool ConfirmRestore(SyncPlan plan, ComparisonSummary scope, string drive, bool retry, bool suggested)
     {
         var totals = plan.Summary;
         if (plan.Restore is null || plan.Operations.IsDefaultOrEmpty || totals.Replacements != totals.Reviewed)
@@ -81,7 +82,21 @@ internal sealed partial class Dialogs
 
         AddButton(buttons, "Cancel", window.Close, cancel: true);
         var approve = AddButton(buttons, "Restore", () => window.DialogResult = true, primary: true, id: "ApproveRestore");
-        approve.IsEnabled = enough && totals.Replacements == 0;
+        var verifiedDrive = !suggested;
+        var verifiedFiles = totals.Replacements == 0;
+        void Enable() => approve.IsEnabled = enough && verifiedDrive && verifiedFiles;
+        Enable();
+        if (suggested)
+        {
+            var check = Identify(new CheckBox
+            {
+                Content = "I checked this drive and folder. A drive letter alone can refer to a different device.",
+                Margin = new Thickness(0, 8, 0, 0)
+            }, "ConfirmDrive");
+            check.Checked += (_, _) => { verifiedDrive = true; Enable(); };
+            check.Unchecked += (_, _) => { verifiedDrive = false; Enable(); };
+            body.Children.Add(check);
+        }
         if (totals.Replacements > 0)
         {
             var confirm = Identify(new CheckBox
@@ -89,11 +104,25 @@ internal sealed partial class Dialogs
                 Content = Paragraph($"Replace {totals.Replacements:N0} reviewed destination file(s). Their current contents will be lost. No previous version will be saved.", true),
                 Margin = new Thickness(0, 10, 0, 0), HorizontalContentAlignment = HorizontalAlignment.Stretch
             }, "ConfirmReplacements");
-            confirm.Checked += (_, _) => approve.IsEnabled = enough;
-            confirm.Unchecked += (_, _) => approve.IsEnabled = false;
+            confirm.Checked += (_, _) => { verifiedFiles = true; Enable(); };
+            confirm.Unchecked += (_, _) => { verifiedFiles = false; Enable(); };
             body.Children.Add(confirm);
         }
         return window.ShowDialog() == true;
+    }
+
+    public void RestoreIssues(RunReport run)
+    {
+        var (window, frame, buttons) = Frame("Restore issues", 855, 480, "RestoreIssues");
+        ExplainList(frame, $"Restoring to {run.Plan.Backup.DisplayPath}");
+        var grid = ListGrid(frame, "Restore issues", run.Issues.Select(issue => new ReportIssue(issue)).ToArray());
+        Column(grid, "Level", nameof(ReportIssue.Severity), 90);
+        Column(grid, "Relative path", nameof(ReportIssue.Path));
+        Column(grid, "Message", nameof(ReportIssue.Message));
+        SelectionDetails<ReportIssue>(frame, grid,
+            issue => issue.Path + "\n" + ComparisonIssue.Explain(issue.Message, restoring: true), rows: 5);
+        AddButton(buttons, "Close", window.Close, cancel: true);
+        window.ShowDialog();
     }
 
     private sealed class RestorePair(RestoreRow row)

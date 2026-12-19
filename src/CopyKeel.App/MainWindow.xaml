@@ -341,10 +341,11 @@
                             </Button>
                             <Button HorizontalAlignment="Stretch" Padding="3,3" Content="Settings…" Command="{Binding Commands[Settings]}"/>
                             <Button HorizontalAlignment="Stretch" Padding="3,3" Click="Menu_Click" Content="Tools ▾"
-                                    ToolTip="Verify files, find duplicates, view saved versions, or review interrupted backups.">
+                                    ToolTip="Restore files, verify backups, find duplicates or review interrupted changes.">
                                 <Button.ContextMenu>
                                     <ContextMenu>
                                         <MenuItem Header="Compare all saved profiles" Tag="CompareAll" Click="Action_Click"/>
+                                        <MenuItem Header="Restore from backup…" Tag="Restore" Click="Action_Click" AutomationProperties.AutomationId="RestoreFromBackup"/>
                                         <MenuItem Header="Fresh backup of a file or folder…" Tag="FreshBackup" Click="Action_Click"/>
                                         <Separator/>
                                         <MenuItem Header="Compare with SHA-256…" Tag="VerifyProfile" Click="Action_Click"/>
