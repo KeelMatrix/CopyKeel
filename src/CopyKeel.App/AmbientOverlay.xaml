@@ -1,0 +1,63 @@
+<Canvas x:Class="CopyKeel.App.AmbientOverlay" x:ClassModifier="internal"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:local="clr-namespace:CopyKeel.App"
+        ClipToBounds="True" Focusable="False">
+    <Canvas.Resources>
+        <Geometry x:Key="PauseShape">M2,1 H5.5 V13 H2 Z M8.5,1 H12 V13 H8.5 Z</Geometry>
+        <Geometry x:Key="PlayShape">M2,0.5 L13,7 2,13.5 Z</Geometry>
+        <Geometry x:Key="StopShape">M2,2 H12 V12 H2 Z</Geometry>
+        <Style x:Key="ArtControl" TargetType="Button">
+            <Setter Property="Width" Value="29"/>
+            <Setter Property="Height" Value="28"/>
+            <Setter Property="Foreground" Value="{DynamicResource MutedText}"/>
+            <Setter Property="Background" Value="{DynamicResource CardBackground}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource SubtleBorder}"/>
+            <Setter Property="AutomationProperties.Name" Value="{Binding ToolTip, RelativeSource={RelativeSource Self}}"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border Background="{TemplateBinding Background}" CornerRadius="6"
+                                BorderThickness="1" BorderBrush="{TemplateBinding BorderBrush}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+            <Style.Triggers>
+                <Trigger Property="IsMouseOver" Value="True">
+                    <Setter Property="Background" Value="{DynamicResource WindowSurface}"/>
+                    <Setter Property="BorderBrush" Value="{DynamicResource KeelAccent}"/>
+                </Trigger>
+                <Trigger Property="IsKeyboardFocused" Value="True">
+                    <Setter Property="BorderBrush" Value="{DynamicResource KeelAccent}"/>
+                    <Setter Property="Foreground" Value="{DynamicResource KeelAccent}"/>
+                </Trigger>
+                <Trigger Property="IsPressed" Value="True">
+                    <Setter Property="Background" Value="{DynamicResource KeelAccent}"/>
+                    <Setter Property="Foreground" Value="{DynamicResource KeelAccentForeground}"/>
+                </Trigger>
+            </Style.Triggers>
+        </Style>
+        <Style TargetType="Path">
+            <Setter Property="Width" Value="14"/>
+            <Setter Property="Height" Value="14"/>
+            <Setter Property="Fill" Value="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"/>
+        </Style>
+    </Canvas.Resources>
+    <local:AmbientSurface x:Name="Surface" Visibility="Collapsed"/>
+    <StackPanel x:Name="Controls" Orientation="Horizontal" Visibility="Collapsed">
+        <Button x:Name="PauseButton" Style="{StaticResource ArtControl}" Margin="0,0,4,0"
+                AutomationProperties.AutomationId="AmbientPause" ToolTip="Pause animation" Click="Pause_Click">
+            <Path x:Name="PauseIcon" Data="{StaticResource PauseShape}"/>
+        </Button>
+        <Button x:Name="StopButton" Style="{StaticResource ArtControl}"
+                AutomationProperties.AutomationId="AmbientStop" ToolTip="Stop animation" Click="Stop_Click">
+            <Path x:Name="StopIcon" Data="{StaticResource StopShape}"/>
+        </Button>
+        <Button x:Name="NextButton" Style="{StaticResource ArtControl}" Margin="4,0,0,0"
+                AutomationProperties.AutomationId="AmbientNext" ToolTip="Next animation" Click="Next_Click">
+            <Path Data="M1,1 L10,7 1,13 Z M10.5,1 H13 V13 H10.5 Z"/>
+        </Button>
+    </StackPanel>
+</Canvas>

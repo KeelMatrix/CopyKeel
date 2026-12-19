@@ -23,6 +23,7 @@ public partial class MainWindow : Window
     internal MainWindow(LocalState store, Action<string, bool>? launchExplorer = null)
     {
         InitializeComponent();
+        Ambient.Attach(ResultGrid, ComparisonEmpty);
         model = new(this, store, launchExplorer);
         model.PropertyChanged += ModelChanged;
         DataContext = model;

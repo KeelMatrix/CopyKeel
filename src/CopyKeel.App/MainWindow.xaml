@@ -226,6 +226,7 @@
                         <TextBlock Text="{Binding ComparisonEmptyHelp}" Margin="0,5,0,0" TextAlignment="Center"
                                    Style="{StaticResource Caption}" TextWrapping="Wrap"/>
                     </StackPanel>
+                    <local:AmbientOverlay x:Name="Ambient" Grid.Row="1"/>
                     <DockPanel Grid.Row="2" Margin="0,5,0,0"
                                Visibility="{Binding HasComparison, Converter={StaticResource VisibleWhenTrue}}">
                         <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Margin="5,0,0,0">
