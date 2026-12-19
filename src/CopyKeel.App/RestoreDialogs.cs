@@ -48,6 +48,54 @@ internal sealed partial class Dialogs
         return window.ShowDialog() == true;
     }
 
+    public bool ConfirmRestore(SyncPlan plan, ComparisonSummary scope, string drive, bool retry)
+    {
+        var totals = plan.Summary;
+        if (plan.Restore is null || plan.Operations.IsDefaultOrEmpty || totals.Replacements != totals.Reviewed)
+            throw new InvalidOperationException("Select missing items or review the files to replace.");
+        var (window, body, buttons) = Layout(retry ? "Review unfinished items" : "Review and restore", 705,
+            totals.Replacements > 0 ? 635 : 550, id: "RestorePlan");
+        AddPlanPath(body, "From · Backup", plan.Original.DisplayPath, "PlanSource");
+        AddPlanPath(body, "To · Restore", plan.Backup.DisplayPath, "PlanDestination");
+        body.Children.Add(Paragraph(drive));
+        long missing = totals.Files - totals.Replacements;
+        body.Children.Add(Identify(Paragraph(
+            $"Missing files to restore  {missing:N0}   ·   Folders to create  {totals.Directories:N0}\n" +
+            $"Reviewed replacements  {totals.Replacements:N0}   ·   Incoming  {Text.Bytes(totals.Space.Incoming)}",
+            emphasized: true), "PlanCounts"));
+        var skip = retry ? "Only unfinished items from the last attempt are included." :
+            $"Missing items left out  {Math.Max(0, scope.MissingFiles + scope.MissingDirectories - missing - totals.Directories):N0}" +
+            $"   ·   Existing files kept  {scope.ExistingFiles - totals.Replacements:N0}";
+        body.Children.Add(Paragraph($"{skip}\nBlocked  {scope.Blocked:N0}   ·   Unscanned folders  {scope.Unchecked:N0}" +
+            $"   ·   Destination only  {scope[ComparisonStatus.BackupOnly]:N0}"));
+        var enough = totals.AvailableBytes is long capacity && capacity >= totals.Space.Peak;
+        var available = totals.AvailableBytes is long free ? Text.Bytes(free) : "Unknown";
+        body.Children.Add(Identify(Paragraph($"Peak space needed  {Text.Bytes(totals.Space.Peak)}   ·   Available  {available}"), "PlanSpace"));
+        body.Children.Add(Paragraph("The backup stays unchanged. CopyKeel checks each transfer against the backup using SHA-256 before installing it."));
+        if (!enough)
+            body.Children.Add(Identify(Paragraph("Insufficient or unknown free space. Check the drive or select fewer files.", true), "InsufficientSpace"));
+        foreach (var warning in totals.Warnings)
+            body.Children.Add(Paragraph(warning, emphasized: true));
+        if (!totals.Notes.IsDefaultOrEmpty)
+            body.Children.Add(new Expander { Header = "File details", Content = Paragraph(string.Join("\n", totals.Notes)) });
+
+        AddButton(buttons, "Cancel", window.Close, cancel: true);
+        var approve = AddButton(buttons, "Restore", () => window.DialogResult = true, primary: true, id: "ApproveRestore");
+        approve.IsEnabled = enough && totals.Replacements == 0;
+        if (totals.Replacements > 0)
+        {
+            var confirm = Identify(new CheckBox
+            {
+                Content = Paragraph($"Replace {totals.Replacements:N0} reviewed destination file(s). Their current contents will be lost. No previous version will be saved.", true),
+                Margin = new Thickness(0, 10, 0, 0), HorizontalContentAlignment = HorizontalAlignment.Stretch
+            }, "ConfirmReplacements");
+            confirm.Checked += (_, _) => approve.IsEnabled = enough;
+            confirm.Unchecked += (_, _) => approve.IsEnabled = false;
+            body.Children.Add(confirm);
+        }
+        return window.ShowDialog() == true;
+    }
+
     private sealed class RestorePair(RestoreRow row)
     {
         public string Path => row.RelativePath;

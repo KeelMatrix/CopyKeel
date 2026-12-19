@@ -12,7 +12,7 @@ internal sealed partial class Dialogs
     public async Task<SyncPlan?> ConfirmPlan(SyncPlan plan, bool retry = false, string? freshItem = null,
         SavedVersion? version = null, bool restore = false)
     {
-        if (plan.IsArchiveTransfer != (version is not null) || plan.Operations.IsDefaultOrEmpty)
+        if (plan.Restore.HasValue || plan.IsArchiveTransfer != (version is not null) || plan.Operations.IsDefaultOrEmpty)
             throw new ArgumentException("Choose the changes to review first.");
         var summary = plan.Summary;
         var title = version is not null ? (restore ? "Restore saved version" : "Export saved version") :
@@ -35,9 +35,9 @@ internal sealed partial class Dialogs
                 source = Path.Combine(source, freshItem);
                 destination = Path.Combine(destination, freshItem);
             }
-            AddPath("From", source, "PlanSource");
+            AddPlanPath(body, "From", source, "PlanSource");
         }
-        AddPath("To", destination, "PlanDestination");
+        AddPlanPath(body, "To", destination, "PlanDestination");
 
         if (version is null)
         {
@@ -117,15 +117,15 @@ internal sealed partial class Dialogs
         if (window.ShowDialog() != true)
             return null;
         return delete ? await Task.Run(() => plan.WithLinkConflictRemoval(true)) : plan;
+    }
 
-        void AddPath(string label, string path, string id)
-        {
-            var row = new DockPanel();
-            var field = Identify(Copyable(path, label), id);
-            row.Children.Add(new Label { Content = label, Width = 52, Target = field });
-            row.Children.Add(field);
-            body.Children.Add(row);
-        }
+    private static void AddPlanPath(Panel body, string label, string path, string id)
+    {
+        var row = new DockPanel();
+        var field = Identify(Copyable(path, label), id);
+        row.Children.Add(new Label { Content = label, MinWidth = 52, Target = field });
+        row.Children.Add(field);
+        body.Children.Add(row);
     }
 
     private static void AddLinkNames(Panel body, SyncPlan plan)
