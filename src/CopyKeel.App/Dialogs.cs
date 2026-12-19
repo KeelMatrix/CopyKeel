@@ -20,20 +20,21 @@ internal sealed partial class Dialogs(Window owner)
         return dialog.ShowDialog(owner) == true ? dialog.FolderName : null;
     }
 
-    public (string Original, string BackupParent)? FreshBackup(string original, string backup)
+    public (string Original, string BackupParent)? FreshBackup(string original, string backup, string? error = null)
     {
-        var (window, body, buttons) = Layout("Fresh backup", 660, 380);
-        body.Children.Add(new TextBlock
-        {
-            Text = "Choose one file or folder and the folder in which its new copy should be created. The item must be absent from the backup. This copies the entire selected item, including hidden files and subfolders.",
-            TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 12)
-        });
-        var source = Field(body, "Original file or folder", original);
+        var (window, body, buttons) = Layout("Fresh backup", 655, 545, id: "FreshBackup");
+        var feedback = Identify(Paragraph(error is null ? "" : ComparisonIssue.Explain(error), emphasized: true), "FreshError");
+        feedback.Visibility = error is null ? Visibility.Collapsed : Visibility.Visible;
+        AutomationProperties.SetLiveSetting(feedback, AutomationLiveSetting.Polite);
+        body.Children.Add(feedback);
+        body.Children.Add(Paragraph("Copy one file or folder under its own name. The new location must be unused. " +
+            "CopyKeel includes subfolders and hidden files, ignoring scan depth and exclusion rules."));
+        var source = Identify(Field(body, "Original file or folder", original), "FreshOriginal");
         var browseSource = new WrapPanel { Margin = new Thickness(0, 0, 0, 10) };
         body.Children.Add(browseSource);
         AddButton(browseSource, "Choose file…", () =>
         {
-            var dialog = new OpenFileDialog { Title = "Choose original file", Filter = "All files|*.*" };
+            var dialog = new OpenFileDialog { Title = "Choose original file", Filter = "All files|*.*", DereferenceLinks = false };
             if (dialog.ShowDialog(window) == true)
                 source.Text = dialog.FileName;
         });
@@ -43,34 +44,45 @@ internal sealed partial class Dialogs(Window owner)
             if (dialog.ShowDialog(window) == true)
                 source.Text = dialog.FolderName;
         });
-        var destination = Field(body, "Backup parent folder", backup);
+        var destination = Identify(Field(body, "Create the copy inside this existing folder", backup), "FreshParent");
         AddButton(body, "Choose backup folder…", () =>
         {
             var dialog = new OpenFolderDialog { Title = "Choose folder in which to create the new copy" };
-            if (Directory.Exists(destination.Text))
-                dialog.InitialDirectory = destination.Text;
             if (dialog.ShowDialog(window) == true)
                 destination.Text = dialog.FolderName;
         });
-        var target = new TextBlock { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 12, 0, 0) };
+        var label = Paragraph("New backup location", emphasized: true);
+        label.Margin = new Thickness(0, 12, 0, 4);
+        body.Children.Add(label);
+        var target = Identify(Copyable("", "New backup location"), "FreshDestination");
         body.Children.Add(target);
+        AddButton(buttons, "Cancel", window.Close, cancel: true);
+        var prepare = AddButton(buttons, "Prepare backup", () => window.DialogResult = true,
+            primary: true, id: "PrepareFresh", defaultAction: true);
         source.TextChanged += (_, _) => ShowTarget();
         destination.TextChanged += (_, _) => ShowTarget();
         ShowTarget();
-        AddButton(buttons, "Cancel", window.Close, cancel: true);
-        AddButton(buttons, "Prepare backup", () => window.DialogResult = true, primary: true);
         return window.ShowDialog() == true ? (source.Text.Trim(), destination.Text.Trim()) : null;
 
         void ShowTarget()
         {
+            prepare.IsEnabled = false;
+            target.Text = "Choose an original file or folder and an existing backup folder.";
             try
             {
-                var name = Path.GetFileName(Path.TrimEndingDirectorySeparator(source.Text.Trim()));
-                target.Text = string.IsNullOrWhiteSpace(destination.Text) || string.IsNullOrWhiteSpace(name)
-                    ? "Choose both paths to see the new location."
-                    : $"New copy  {Path.Combine(destination.Text.Trim(), name)}";
+                string input = source.Text.Trim(), output = destination.Text.Trim();
+                if (!Path.IsPathFullyQualified(input) || !Path.IsPathFullyQualified(output))
+                    return;
+                var name = Path.GetFileName(Path.TrimEndingDirectorySeparator(Path.GetFullPath(input)));
+                if (string.IsNullOrWhiteSpace(name))
+                {
+                    target.Text = "To back up a whole drive, use Compare in the main window.";
+                    return;
+                }
+                target.Text = Path.Combine(Path.GetFullPath(output), name);
+                prepare.IsEnabled = true;
             }
-            catch (ArgumentException)
+            catch (Exception failure) when (failure is ArgumentException or IOException or NotSupportedException)
             {
                 target.Text = "Enter valid original and backup paths.";
             }
@@ -89,12 +101,12 @@ internal sealed partial class Dialogs(Window owner)
         return dialog.ShowDialog(owner) == true ? dialog.FileName : null;
     }
 
-    public bool Confirm(string title, string message, string action, bool defaultAction = true)
+    public bool Confirm(string title, string message, string action, bool defaultAction = false)
     {
-        var (window, body, buttons) = Layout(title, 580, 255);
+        var (window, body, buttons) = Layout(title, 580, 300, id: "Confirmation");
         body.Children.Add(new TextBlock { Text = message, TextWrapping = TextWrapping.Wrap, LineHeight = 21 });
         AddButton(buttons, "Cancel", () => window.DialogResult = false, cancel: true);
-        var approve = AddButton(buttons, action, () => window.DialogResult = true, primary: true);
+        var approve = AddButton(buttons, action, () => window.DialogResult = true, primary: true, id: "Confirm");
         approve.IsDefault = defaultAction;
         return window.ShowDialog() == true;
     }
@@ -172,8 +184,10 @@ internal sealed partial class Dialogs(Window owner)
 
     public string? Name(string title, string initial)
     {
-        var (window, body, buttons) = Layout(title, 420, 135);
-        var input = Field(body, "Profile name", initial);
+        var (window, body, buttons) = Layout(title, 440, 285, id: "ProfileName");
+        var input = Identify(Field(body, "Profile name", initial), "Name");
+        var feedback = Paragraph("");
+        body.Children.Add(feedback);
         input.SelectAll();
         window.Loaded += (_, _) => input.Focus();
         AddButton(buttons, "Cancel", () => window.DialogResult = false, cancel: true);
@@ -181,19 +195,25 @@ internal sealed partial class Dialogs(Window owner)
         {
             if (input.Text.Trim().Length is > 0 and <= 120)
                 window.DialogResult = true;
-        }, primary: true);
+            else
+            {
+                feedback.Text = "Enter a name between 1 and 120 characters.";
+                input.Focus();
+                input.SelectAll();
+            }
+        }, primary: true, id: "Save", defaultAction: true);
         return window.ShowDialog() == true ? input.Text.Trim() : null;
     }
 
     public string[]? Exclusions(string[] initial)
     {
-        var (window, body, buttons) = Layout("Exclusions", 580, 560);
+        var (window, body, buttons) = Layout("Exclusions", 590, 580, id: "Exclusions");
         body.Children.Add(new TextBlock
         {
-            Text = "Enter one rule per line. When you save, CopyKeel skips matches in both folders. A skipped folder and its contents stay out of the comparison.",
+            Text = "Enter one rule per line. Matches are skipped on both sides, including the contents of skipped folders. Save or update a profile to reuse these rules.",
             TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 10)
         });
-        var rules = Field(body, "Exclusion rules", string.Join('\n', initial));
+        var rules = Identify(Field(body, "Exclusion rules", string.Join('\n', initial)), "Rules");
         rules.AcceptsReturn = true;
         rules.Height = 130;
         rules.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
@@ -217,7 +237,7 @@ internal sealed partial class Dialogs(Window owner)
         examples.Inlines.Add("Use Settings to exclude files and folders marked hidden or system.");
         body.Children.Add(new Expander { Header = "Rule examples", Content = examples, Margin = new Thickness(0, 0, 0, 16) });
 
-        var target = Field(body, "Check a rule or path", "");
+        var target = Identify(Field(body, "Check a rule or path", ""), "CheckPath");
         body.Children.Add(new TextBlock
         {
             Text = "Paste a rule to check it, or enter a path like src/node_modules to see whether your rules would skip it.",
@@ -252,9 +272,11 @@ internal sealed partial class Dialogs(Window owner)
             }
             catch (ArgumentException failure)
             {
+                rules.Focus();
                 feedback.Text = failure.Message;
+                feedback.BringIntoView();
             }
-        }, primary: true);
+        }, primary: true, id: "SaveRules", defaultAction: true);
         return window.ShowDialog() == true ? valid : null;
 
         void CheckInput()
@@ -311,40 +333,49 @@ internal sealed partial class Dialogs(Window owner)
     }
 
     public Window CreateSettingsWindow(AppSettings settings, ComparisonOptions comparison, CopyOptions copy,
-        Action<AppSettings, ComparisonOptions, CopyOptions> apply)
+        Action<AppSettings, ComparisonOptions, CopyOptions> apply, string? profileName = null)
     {
-        var feedback = new TextBlock
-        {
-            TextWrapping = TextWrapping.Wrap,
-            HorizontalAlignment = HorizontalAlignment.Right
-        };
+        var feedback = Identify(new TextBlock { TextWrapping = TextWrapping.Wrap }, "SettingsFeedback");
         AutomationProperties.SetLiveSetting(feedback, AutomationLiveSetting.Polite);
-        var (window, body, buttons) = Layout("Settings", 580, 580, feedback);
+        var (window, body, buttons) = Layout("Settings", 590, 710, feedback, "Settings");
         window.Title = "Settings";
-        var theme = Explain(Choice(body, "Theme", Enum.GetValues<AppTheme>(), settings.Theme),
-            "System follows your Windows appearance. Light and Dark set it for CopyKeel.");
-        var verification = Explain(Choice(body, "Check copied files", new[] { "Basic", "Size", "SHA-256" }, Text.Label(copy.Verification)),
-            "Basic checks that the expected number of bytes was copied.\n" +
-            "Size adds an extra size check on the new file.\n" +
-            "SHA-256 reads the new copy again to check its contents against the original.");
-        var page = Explain(Field(body, "Results per page (100–2000)", settings.PageSize.ToString()),
-            "How many results appear before you need to switch to the next page.");
-        var tolerance = Explain(Field(body, "File time tolerance (0–60000 ms)", comparison.ToleranceMilliseconds.ToString()),
-            "Modification times within this gap count as equal during comparison. 2000 ms is 2 seconds.");
-        var enumeration = Explain(Field(body, "Folder scans at once (1–2)", comparison.EnumerationWorkers.ToString()),
-            "1 scans the original and backup one at a time. 2 can scan both at once.");
-        var hashing = Explain(Field(body, "File content checks at once (1–8)", comparison.HashWorkers.ToString()),
-            "Limits how many files CopyKeel checks at once when a comparison needs to read file contents.");
-        var copies = Explain(Field(body, "Files copied at once (1–8)", copy.Workers.ToString()),
+        var advanced = new StackPanel { Margin = new Thickness(6, 10, 0, 0) };
+        var tuning = Identify(new Expander { Header = "Advanced comparison and copy settings", Content = advanced }, "Advanced");
+        var numbers = new List<(TextBox Input, TextBlock Error, string Label, int Minimum, int Maximum)>();
+
+        body.Children.Add(Paragraph("Application preferences", emphasized: true));
+        body.Children.Add(Paragraph("Apply or Save remembers these preferences for every profile."));
+        var theme = Explain(body, Choice(body, "Theme", Enum.GetValues<AppTheme>(), settings.Theme), "Theme",
+            "System follows your Windows appearance. Light and Dark override it for CopyKeel.");
+        var page = Number(body, "Results per page", "PageSize", settings.PageSize, 100, 2000,
+            "Choose how many rows appear on each page of the comparison.");
+
+        body.Children.Add(Paragraph("Current comparison and backup", emphasized: true));
+        body.Children.Add(Paragraph(profileName is null
+            ? "Apply or Save changes this setup. Save a profile from the main window to reuse it later."
+            : $"Apply or Save changes this setup. Update “{profileName}” from the main window to keep changes in the profile."));
+        var verification = Explain(body,
+            Choice(body, "Check copied files", new[] { "Basic", "Size", "SHA-256" }, Text.Label(copy.Verification)),
+            "Verification", "Basic checks the number of bytes transferred. Size also checks the new file length. " +
+                "SHA-256 reads the new file again to check its contents against the original.");
+        var versions = Flag("Preserve previous backup versions", "Versions", copy.PreserveVersions,
+            "Keep a copy of each file you replace. Uses extra space and requires a saved profile.");
+        var hidden = Flag("Exclude hidden files and folders", "ExcludeHidden", comparison.ExcludeHidden,
+            "Skip items marked Hidden in Windows on both sides.");
+        var system = Flag("Exclude system files and folders", "ExcludeSystem", comparison.ExcludeSystem,
+            "Skip items marked System in Windows on both sides.");
+
+        body.Children.Add(tuning);
+        var tolerance = Number(advanced, "Time tolerance in milliseconds", "Tolerance", comparison.ToleranceMilliseconds, 0, 60000,
+            "Modification times within this gap count as equal. 2000 milliseconds is 2 seconds.");
+        var enumeration = Number(advanced, "Folder scans at once", "EnumerationWorkers", comparison.EnumerationWorkers, 1, 2,
+            "1 scans each side in turn. 2 can scan the original and backup at the same time.");
+        var hashing = Number(advanced, "File content checks at once", "HashWorkers", comparison.HashWorkers, 1, 8,
+            "Limits how many files CopyKeel reads at once when it compares contents.");
+        var copies = Number(advanced, "Files copied at once", "CopyWorkers", copy.Workers, 1, 8,
             "1 copies one file at a time. Higher values may be faster on SSDs and slower on hard drives.");
-        var retries = Explain(Field(body, "Copy retry attempts (0–5)", copy.Retries.ToString()),
-            "Extra tries after a temporary problem, such as a locked file. With 0, each copy gets one attempt.");
-        var hidden = Flag("Exclude hidden files and folders", comparison.ExcludeHidden,
-            "Skip items marked Hidden in Windows when comparing the original and backup.");
-        var system = Flag("Exclude system files and folders", comparison.ExcludeSystem,
-            "Skip items marked System in Windows when comparing the original and backup.");
-        var versions = Flag("Preserve previous backup versions", copy.PreserveVersions,
-            "Keep the old backup file when it is replaced. Saved versions use extra disk space.");
+        var retries = Number(advanced, "Extra copy attempts", "Retries", copy.Retries, 0, 5,
+            "Try again after a temporary problem such as a locked file. With 0, each copy gets one attempt.");
         AddButton(buttons, "Reset defaults", () =>
         {
             theme.SelectedItem = AppTheme.System;
@@ -354,29 +385,53 @@ internal sealed partial class Dialogs(Window owner)
             enumeration.Text = hashing.Text = copies.Text = "1";
             retries.Text = "2";
             hidden.IsChecked = system.IsChecked = versions.IsChecked = false;
-            feedback.Text = "";
-        }).ToolTip = "Fill in the standard settings. Apply or Save to use them.";
+            foreach (var number in numbers)
+                number.Error.Visibility = Visibility.Collapsed;
+            feedback.Text = "Defaults shown. Choose Apply or Save to use them.";
+        }, id: "ResetDefaults").ToolTip = "Fill in the standard settings. Apply or Save to use them.";
         AddButton(buttons, "Cancel", () => window.DialogResult = false, cancel: true).ToolTip =
-            "Close and discard edits made since you last applied settings.";
-        AddButton(buttons, "Apply", () => ApplyChanges(close: false)).ToolTip =
+            "Discard edits made since you last applied settings.";
+        AddButton(buttons, "Apply", () => ApplyChanges(close: false), id: "Apply").ToolTip =
             "Use these settings and keep this window open.";
-        AddButton(buttons, "Save", () => ApplyChanges(close: true), primary: true).ToolTip =
+        AddButton(buttons, "Save", () => ApplyChanges(close: true), primary: true, id: "Save", defaultAction: true).ToolTip =
             "Use these settings and close this window.";
         return window;
 
         void ApplyChanges(bool close)
         {
+            var values = new Dictionary<TextBox, int>();
+            foreach (var (input, error, label, min, max) in numbers)
+            {
+                if (!int.TryParse(input.Text, out var value) || value < min || value > max)
+                {
+                    if (input.Parent == advanced)
+                        tuning.IsExpanded = true;
+                    error.Text = $"Enter a whole number from {min} to {max}.";
+                    error.Visibility = Visibility.Visible;
+                    feedback.Text = $"Check {label.ToLowerInvariant()}.";
+                    window.UpdateLayout();
+                    input.Focus();
+                    input.SelectAll();
+                    error.BringIntoView();
+                    return;
+                }
+                values.Add(input, value);
+            }
+
             try
             {
-                var nextSettings = settings with { Theme = (AppTheme)theme.SelectedItem, PageSize = int.Parse(page.Text) };
+                var nextSettings = settings with { Theme = (AppTheme)theme.SelectedItem, PageSize = values[page] };
                 var nextComparison = comparison with
                 {
-                    ToleranceMilliseconds = int.Parse(tolerance.Text), HashWorkers = int.Parse(hashing.Text),
-                    EnumerationWorkers = int.Parse(enumeration.Text), ExcludeHidden = hidden.IsChecked == true,
+                    ToleranceMilliseconds = values[tolerance], HashWorkers = values[hashing],
+                    EnumerationWorkers = values[enumeration], ExcludeHidden = hidden.IsChecked == true,
                     ExcludeSystem = system.IsChecked == true
                 };
-                var nextCopy = copy with { Workers = int.Parse(copies.Text), Retries = int.Parse(retries.Text),
-                    Verification = (VerificationMode)verification.SelectedIndex, PreserveVersions = versions.IsChecked == true };
+                var nextCopy = copy with
+                {
+                    Workers = values[copies], Retries = values[retries],
+                    Verification = (VerificationMode)verification.SelectedIndex, PreserveVersions = versions.IsChecked == true
+                };
                 nextSettings.Validate();
                 nextComparison.Validate();
                 nextCopy.Validate();
@@ -386,32 +441,45 @@ internal sealed partial class Dialogs(Window owner)
                 else
                     feedback.Text = "Settings applied.";
             }
-            catch (Exception failure) when (failure is ArgumentException or FormatException or OverflowException
-                or IOException or UnauthorizedAccessException)
+            catch (Exception failure) when (failure is ArgumentException or IOException or UnauthorizedAccessException)
             {
-                feedback.Text = failure.Message;
+                feedback.Text = ComparisonIssue.Explain(failure.Message);
             }
         }
 
-        CheckBox Flag(string label, bool value, string explanation)
+        CheckBox Flag(string label, string id, bool value, string explanation)
         {
             var check = new CheckBox { Content = label, IsChecked = value, Margin = new Thickness(0, 2, 0, 4) };
             body.Children.Add(check);
-            return Explain(check, explanation);
+            return Explain(body, check, id, explanation);
         }
 
-        T Explain<T>(T control, string explanation) where T : Control
+        TextBox Number(Panel parent, string label, string id, int value, int min, int max, string explanation)
         {
-            var margin = control.Margin;
-            control.Margin = new Thickness(margin.Left, margin.Top, margin.Right, 4);
-            AutomationProperties.SetHelpText(control, explanation);
-            body.Children.Add(new TextBlock
+            var input = Field(parent, $"{label} ({min}–{max})", value.ToString());
+            var error = Identify(Paragraph("", emphasized: true), id + "Error");
+            error.Visibility = Visibility.Collapsed;
+            AutomationProperties.SetLiveSetting(error, AutomationLiveSetting.Polite);
+            input.TextChanged += (_, _) =>
             {
-                Text = explanation, TextWrapping = TextWrapping.Wrap,
-                Style = (Style)owner.FindResource("Caption"),
+                error.Visibility = Visibility.Collapsed;
+                feedback.Text = "";
+            };
+            parent.Children.Add(error);
+            numbers.Add((input, error, label, min, max));
+            return Explain(parent, input, id, explanation);
+        }
+
+        T Explain<T>(Panel parent, T control, string id, string explanation) where T : Control
+        {
+            control.Margin = new Thickness(0, 0, 0, 4);
+            AutomationProperties.SetHelpText(control, explanation);
+            parent.Children.Add(new TextBlock
+            {
+                Text = explanation, TextWrapping = TextWrapping.Wrap, Style = (Style)owner.FindResource("Caption"),
                 Margin = new Thickness(0, 0, 0, 10)
             });
-            return control;
+            return Identify(control, id);
         }
     }
 
@@ -452,44 +520,91 @@ internal sealed partial class Dialogs(Window owner)
         }
     }
 
-    private (Window Window, StackPanel Body, StackPanel Buttons) Layout(string title, double width, double height,
-        FrameworkElement? footerStatus = null)
+    private (Window Window, StackPanel Body, WrapPanel Buttons) Layout(string title, double width, double height,
+        FrameworkElement? footerStatus = null, string? id = null)
     {
-        var window = new Window
-        {
-            Owner = owner, Title = title + " · CopyKeel", Width = width, SizeToContent = SizeToContent.Height,
-            MaxHeight = Math.Max(400, SystemParameters.WorkArea.Height - 50), MinWidth = 360, ResizeMode = ResizeMode.CanResize,
-            WindowStartupLocation = WindowStartupLocation.CenterOwner, ShowInTaskbar = false,
-            FontFamily = owner.FontFamily, FontSize = owner.FontSize
-        };
-        window.SetResourceReference(Control.BackgroundProperty, "WindowSurface");
-        var layout = new DockPanel { Margin = new Thickness(22) };
-        var buttons = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right,
-            Margin = new Thickness(0, 16, 0, 0) };
-        DockPanel.SetDock(buttons, Dock.Bottom);
-        layout.Children.Add(buttons);
+        var (window, frame, buttons) = Frame(title, width, height, id);
         if (footerStatus is not null)
         {
             DockPanel.SetDock(footerStatus, Dock.Bottom);
-            layout.Children.Add(footerStatus);
+            frame.Children.Add(footerStatus);
         }
-        var heading = new TextBlock { Text = title, FontSize = 22, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, 0, 14) };
-        DockPanel.SetDock(heading, Dock.Top);
-        layout.Children.Add(heading);
         var body = new StackPanel();
-        layout.Children.Add(new ScrollViewer { Content = body, VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-            MaxHeight = Math.Min(height, window.MaxHeight - 145) });
-        window.Content = layout;
+        frame.Children.Add(Identify(new ScrollViewer
+        {
+            Content = body, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Focusable = false,
+            Padding = new Thickness(0, 0, 6, 0)
+        }, "DialogScroll"));
         return (window, body, buttons);
     }
 
-    private Button AddButton(Panel buttons, string label, Action action, bool primary = false, bool cancel = false)
+    // List windows use their own scrolling surface so paging and row virtualization still work.
+    private (Window Window, DockPanel Frame, WrapPanel Buttons) Frame(string title, double width, double height,
+        string? id = null)
     {
-        var button = new Button { Content = label, IsDefault = primary, IsCancel = cancel,
-            Style = (Style)owner.FindResource(primary ? "PrimaryButton" : "ToolbarButton") };
+        var area = SystemParameters.WorkArea;
+        var window = new Window
+        {
+            Owner = owner, Title = title + " · CopyKeel", Width = Math.Min(width, area.Width),
+            Height = Math.Min(height, area.Height), MinWidth = Math.Min(360, area.Width),
+            MinHeight = Math.Min(285, area.Height), ResizeMode = ResizeMode.CanResize,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner, ShowInTaskbar = false,
+            FontFamily = owner.FontFamily, FontSize = owner.FontSize
+        };
+        if (id is not null)
+            Identify(window, id);
+        window.SetResourceReference(Control.BackgroundProperty, "WindowSurface");
+        var layout = new DockPanel { Margin = new Thickness(16, 12, 10, 12) };
+        var buttons = Identify(new WrapPanel
+        {
+            HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 8, 0, 0)
+        }, "DialogActions");
+        DockPanel.SetDock(buttons, Dock.Bottom);
+        layout.Children.Add(buttons);
+        var heading = Paragraph(title, emphasized: true);
+        heading.FontSize = 20;
+        DockPanel.SetDock(heading, Dock.Top);
+        layout.Children.Add(heading);
+        window.Content = layout;
+        return (window, layout, buttons);
+    }
+
+    private Button AddButton(Panel buttons, string label, Action action, bool primary = false, bool cancel = false,
+        string? id = null, bool defaultAction = false)
+    {
+        var button = new Button
+        {
+            Content = label, IsDefault = defaultAction, IsCancel = cancel, Margin = new Thickness(0, 4, 6, 0),
+            Style = (Style)owner.FindResource(primary ? "PrimaryButton" : "ToolbarButton")
+        };
+        if (id is not null || cancel)
+            Identify(button, id ?? "Cancel");
         button.Click += (_, _) => action();
         buttons.Children.Add(button);
         return button;
+    }
+
+    private static T Identify<T>(T element, string id) where T : FrameworkElement
+    {
+        AutomationProperties.SetAutomationId(element, id);
+        return element;
+    }
+
+    private static TextBlock Paragraph(string text, bool emphasized = false) => new()
+    {
+        Text = text, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 8),
+        FontWeight = emphasized ? FontWeights.SemiBold : FontWeights.Normal
+    };
+
+    private static TextBox Copyable(string text, string name)
+    {
+        var box = new TextBox
+        {
+            Text = text, IsReadOnly = true, TextWrapping = TextWrapping.Wrap, AcceptsReturn = true,
+            Margin = new Thickness(0, 0, 0, 8), Padding = new Thickness(6)
+        };
+        AutomationProperties.SetName(box, name);
+        return box;
     }
 
     private static TextBox Field(Panel body, string title, string value)
