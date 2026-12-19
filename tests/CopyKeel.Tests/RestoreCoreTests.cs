@@ -283,6 +283,35 @@ public sealed class RestoreCoreTests
         Assert.Equal("new", Assert.Single(Plan(session).Operations).RelativePath);
     }
 
+    [Theory]
+    [InlineData(RestoreMode.MissingOnly)]
+    [InlineData(RestoreMode.ReviewAll)]
+    public void Rechecking_a_folder_that_became_a_pair_of_files_uses_the_current_restore_mode(RestoreMode mode)
+    {
+        disk.Put(Backup, "", new DiskEntry("item", Folder));
+        disk.Put(Destination, "", new DiskEntry("item", Folder));
+        disk.Put(Backup, "item", new DiskEntry("old child", Photo));
+        var session = Scan(mode);
+        var item = Row(session, "item").Id;
+        disk.Put(Backup, "", new DiskEntry("item", Photo));
+        disk.Put(Destination, "", new DiskEntry("item", Photo));
+        disk.Bytes[(Destination.RootId, "item")] = "other";
+        new ComparisonService(disk).Rescan(session, item, control, new());
+        Assert.Empty(session.Children(item));
+        Assert.Empty(Plan(session).Operations);
+        if (mode == RestoreMode.ReviewAll)
+        {
+            Assert.Equal(VerificationState.Sha256Different, session.Get(item).Result.Verification);
+            session.ApproveReview(item);
+            Assert.True(Assert.Single(Plan(session).Operations).ConflictApproved);
+        }
+        else
+        {
+            Assert.Equal(0, disk.HashCount);
+            Assert.Throws<InvalidOperationException>(() => session.ApproveReview(item));
+        }
+    }
+
     [Fact]
     public void Missing_only_rescans_and_verifications_cannot_enable_replacements()
     {

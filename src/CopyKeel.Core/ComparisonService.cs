@@ -82,7 +82,7 @@ public sealed class ComparisonService(IScanFileSystem fileSystem)
         try
         {
             var folder = new Folder(root, session.GetPath(root), levels);
-            if (root == 0 || RefreshNode(session, folder, exclusions, control))
+            if (root == 0 || RefreshNode(session, folder, exclusions, control, progress))
                 ScanBranch(session, folder, exclusions, control, progress, firstDirectory, refreshing);
         }
         catch (OperationCanceledException) when (refreshing && session.Contains(root))
@@ -172,7 +172,7 @@ public sealed class ComparisonService(IScanFileSystem fileSystem)
                 var folder = new Folder(handle.Id, session.GetPath(handle.Id), levels, kind == RefreshKind.Verify);
                 try
                 {
-                    if (handle.Id == 0 || RefreshNode(session, folder, exclusions, control, stale))
+                    if (handle.Id == 0 || RefreshNode(session, folder, exclusions, control, progress, stale))
                         ScanBranch(session, folder, exclusions, control, progress, null, refreshBoundary: !parentOnly);
                 }
                 catch (OperationCanceledException) when (session.Contains(handle.Id))
@@ -306,7 +306,7 @@ public sealed class ComparisonService(IScanFileSystem fileSystem)
     }
 
     private bool RefreshNode(ComparisonSession session, Folder folder, Exclusions exclusions, OperationControl control,
-        HashSet<int>? missing = null)
+        ProgressTracker progress, HashSet<int>? missing = null)
     {
         try
         {
@@ -327,7 +327,13 @@ public sealed class ComparisonService(IScanFileSystem fileSystem)
                 throw new StaleDataException("Could not identify the existing backup item. Compare again.");
             session.UpdateDirectory(folder.Id, original?.Stamp, backup?.Stamp, result, scan, detail,
                 original?.Identity, backup?.Identity);
-            return CanScan(session, session.Get(folder.Id));
+            var refreshed = session.Get(folder.Id);
+            // The old folder can now be two ordinary files. No child listing
+            // will run the usual pair verification in that case.
+            if (session.Restore == RestoreMode.ReviewAll && refreshed.CanVerifyFile &&
+                result.Action != ProposedAction.Block)
+                VerifyFile(session, refreshed, folder.Path, 0, control, progress);
+            return CanScan(session, refreshed);
         }
         catch (Exception failure) when (IsFileError(failure))
         {
