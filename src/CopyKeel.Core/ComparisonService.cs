@@ -18,6 +18,25 @@ public sealed class ComparisonService(IScanFileSystem fileSystem)
         return session;
     }
 
+    public ComparisonSession CompareRestore(Endpoint source, Endpoint destination, RestoreMode mode, int? depth,
+        OperationControl control, ProgressTracker progress)
+    {
+        if (!Enum.IsDefined(mode))
+            throw new ArgumentOutOfRangeException(nameof(mode));
+        if (source.Overlaps(destination))
+            throw new SafetyException("Choose separate backup and restore folders. Neither can be inside the other.");
+        // Profiles provide locations only. Restore always starts without exclusions.
+        var options = new ComparisonOptions
+        {
+            Depth = depth, Mode = mode == RestoreMode.ReviewAll ? ComparisonMode.Strict : ComparisonMode.Fast,
+            ToleranceMilliseconds = 0
+        };
+        options.Validate();
+        var session = new ComparisonSession(source, destination, options) { Restore = mode, RestoreScanner = fileSystem };
+        Scan(session, 0, depth ?? int.MaxValue, control, progress);
+        return session;
+    }
+
     public ComparisonSession CompareNewItem(Endpoint originalParent, Endpoint backupParent, string name,
         ComparisonOptions options, OperationControl control, ProgressTracker progress)
     {
@@ -41,7 +60,7 @@ public sealed class ComparisonService(IScanFileSystem fileSystem)
         session.ReplaceChildren(0, [id]);
         progress.AddDiscovered(1);
         progress.AddCompared(1);
-        if (CanScan(session.Get(id)))
+        if (CanScan(session, session.Get(id)))
         {
             session.SetDirectoryIdentities(id, source.Identity, null);
             ScanBranch(session, new Folder(id, name, int.MaxValue), exclusions, control, progress, null, refreshBoundary: false);
@@ -111,13 +130,13 @@ public sealed class ComparisonService(IScanFileSystem fileSystem)
                 {
                     control.Checkpoint();
                     var child = session.Get(id);
-                    if (CanScan(child) && child.Scan is ScanState.Unscanned or ScanState.Failed)
+                    if (CanScan(session, child) && child.Scan is ScanState.Unscanned or ScanState.Failed)
                         targets.Add(session.Handle(id));
                 }
             }
-            else if (kind == RefreshKind.Rescan && !CanScan(entry) && entry.Parent >= 0)
+            else if (kind == RefreshKind.Rescan && !CanScan(session, entry) && entry.Parent >= 0)
                 targets.Add(session.Handle(entry.Parent));
-            else if (CanScan(entry) || kind == RefreshKind.Verify && entry.CanVerifyFile)
+            else if (CanScan(session, entry) || kind == RefreshKind.Verify && entry.CanVerifyFile)
                 targets.Add(handle);
         }
         if (targets.Count == 0)
@@ -145,7 +164,7 @@ public sealed class ComparisonService(IScanFileSystem fileSystem)
                     progress.AddCompared(1);
                     continue;
                 }
-                if (!CanScan(item))
+                if (!CanScan(session, item))
                     continue;
                 var parentOnly = kind == RefreshKind.Rescan && !selected.Contains(handle);
                 var levels = recursive ? int.MaxValue : kind == RefreshKind.Rescan && handle.Id == 0 && !parentOnly
@@ -214,7 +233,7 @@ public sealed class ComparisonService(IScanFileSystem fileSystem)
                 if (sibling >= 0)
                     ancestry.Push(cursor with { NextSibling = sibling });
                 var entry = session.Get(id);
-                if (CanScan(entry))
+                if (CanScan(session, entry))
                 {
                     work = new Folder(id, RelativePath.Join(cursor.ParentPath, entry.Name), cursor.Levels, root.Verify);
                     break;
@@ -308,7 +327,7 @@ public sealed class ComparisonService(IScanFileSystem fileSystem)
                 throw new StaleDataException("Could not identify the existing backup item. Compare again.");
             session.UpdateDirectory(folder.Id, original?.Stamp, backup?.Stamp, result, scan, detail,
                 original?.Identity, backup?.Identity);
-            return CanScan(session.Get(folder.Id));
+            return CanScan(session, session.Get(folder.Id));
         }
         catch (Exception failure) when (IsFileError(failure))
         {
@@ -476,7 +495,9 @@ public sealed class ComparisonService(IScanFileSystem fileSystem)
                 session.SetDirectoryIdentities(id, null, kept);
             children.Add(id);
             if (!directory && (folder.Verify || session.Options.Mode != ComparisonMode.Fast) &&
-                session.Get(id).CanVerifyFile && (folder.Verify || source!.Value.Size == destination!.Value.Size &&
+                session.Get(id).CanVerifyFile && (folder.Verify ||
+                session.Restore == RestoreMode.ReviewAll && result.Action != ProposedAction.Block ||
+                source!.Value.Size == destination!.Value.Size &&
                 (session.Options.Mode == ComparisonMode.Strict || source.Value.LastWriteTicks != destination.Value.LastWriteTicks)))
                 toHash.Add(id);
         }
@@ -493,7 +514,9 @@ public sealed class ComparisonService(IScanFileSystem fileSystem)
     {
         var attributes = (original?.Attributes ?? 0) | (backup?.Attributes ?? 0);
         var unscanned = attributes.HasFlag(FileAttributes.Directory) ? ScanState.Unscanned : ScanState.Complete;
-        if (Exclusions.IsReservedName(name))
+        if (Exclusions.IsReservedName(name) && (!session.Restore.HasValue || Exclusions.IsPotentialArtifact(name) &&
+            (!name.Equals(".CopyKeel", StringComparison.OrdinalIgnoreCase) ||
+             (attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0)))
         {
             var path = RelativePath.Join(parent, name);
             if (!collision && !attributes.HasFlag(FileAttributes.ReparsePoint) &&
@@ -511,6 +534,20 @@ public sealed class ComparisonService(IScanFileSystem fileSystem)
         if (collision || !RelativePath.IsSafeName(name))
             return (new(ComparisonStatus.Conflict, ProposedAction.Block), unscanned,
                 collision ? "Names collide under Windows case folding." : "Unsafe Windows name.");
+        if (session.Restore.HasValue)
+        {
+            if (original is null)
+                return (new(ComparisonStatus.BackupOnly, ProposedAction.Keep), ScanState.Complete,
+                    "Only in the destination. This item and its contents stay untouched.");
+            if (attributes.HasFlag(FileAttributes.ReparsePoint))
+                return (new(ComparisonStatus.Conflict, ProposedAction.Block), ScanState.Complete,
+                    "Restore skips links and placeholders. Choose a backup containing the ordinary files instead.");
+            if (backup.HasValue && original.Value.IsDirectory != backup.Value.IsDirectory)
+                return (new(ComparisonStatus.Conflict, ProposedAction.Block), ScanState.Complete,
+                    "A file and a folder have the same name. Move or rename the destination item, then compare again.");
+            if (session.Restore == RestoreMode.MissingOnly && backup.HasValue && !original.Value.IsDirectory)
+                return (new(ComparisonStatus.AlreadyExists, ProposedAction.Keep), ScanState.Complete, null);
+        }
         if (attributes.HasFlag(FileAttributes.ReparsePoint))
         {
             if (original?.Link is { } sourceLink)
@@ -531,6 +568,8 @@ public sealed class ComparisonService(IScanFileSystem fileSystem)
             return (new(ComparisonStatus.Conflict, ProposedAction.Block), ScanState.Complete, "The link or its destination needs review.");
         }
         var result = ComparisonResult.Classify(original, backup, TimeSpan.FromMilliseconds(session.Options.ToleranceMilliseconds).Ticks);
+        if (session.Restore == RestoreMode.ReviewAll && result.Action == ProposedAction.Update)
+            result = new(ComparisonStatus.Different, ProposedAction.Review, result.Verification);
         // A timestamp difference alone can disappear after Smart or Strict comparison.
         if (session.Options.Mode == ComparisonMode.Fast || original?.Size != backup?.Size)
         {
@@ -581,20 +620,41 @@ public sealed class ComparisonService(IScanFileSystem fileSystem)
             bool? equal = null;
             ComparisonDigests? verified = null;
             var parents = session.DirectoryIdentities(entry.Parent);
-            if (entry.Original!.Value.Size == entry.Backup!.Value.Size)
+            var reviewing = session.Restore == RestoreMode.ReviewAll;
+            if (entry.Original!.Value.Size == entry.Backup!.Value.Size || reviewing)
             {
                 var original = fileSystem.Hash(session.Original, path, entry.Original.Value, parents.Original, control, progress.AddVerified);
                 var backup = fileSystem.Hash(session.Backup, path, entry.Backup.Value, parents.Backup, control, progress.AddVerified);
                 equal = original.AsSpan().SequenceEqual(backup);
+                if (equal == true && entry.Original.Value.Size != entry.Backup.Value.Size)
+                    throw new StaleDataException("File lengths changed during comparison. Compare the folders again.");
                 if (equal == false)
-                    verified = new(FileDigest.From(original), FileDigest.From(backup));
+                {
+                    // Bind both identities and change stamps to the reviewed digests.
+                    // Equal pairs need no retained evidence.
+                    var files = reviewing ? new RestoreEvidence(
+                        Observe(session.Original, entry.Original.Value), Observe(session.Backup, entry.Backup.Value)) : null;
+                    verified = new(FileDigest.From(original), FileDigest.From(backup), files);
+                }
             }
             if (fileSystem.ReadStamp(session.Original, path, parents.Original) != entry.Original ||
                 fileSystem.ReadStamp(session.Backup, path, parents.Backup) != entry.Backup)
                 throw new StaleDataException("A file changed during verification. Compare the directory again.");
             var result = ComparisonResult.Classify(entry.Original, entry.Backup, tolerance, equal);
-            return Restriction(session, entry.Original, entry.Backup, result) is { } reason
-                ? new(Blocked(session, entry.Original, entry.Backup, result), reason) : new(result, null, verified);
+            if (Restriction(session, entry.Original, entry.Backup, result) is { } reason)
+                return new(Blocked(session, entry.Original, entry.Backup, result), reason);
+            if (reviewing && verified is not null)
+                result = new(result.Status == ComparisonStatus.Conflict ? ComparisonStatus.Conflict : ComparisonStatus.Different,
+                    ProposedAction.Review, VerificationState.Sha256Different);
+            return new(result, null, verified);
+
+            PathObservation Observe(Endpoint root, FileStamp expected)
+            {
+                if (fileSystem.Probe(root, path, control) is not { Identity: not null, Changed: not null } observed ||
+                    observed.Stamp != expected)
+                    throw new StaleDataException("A file changed or is unavailable. Compare again before restoring.");
+                return observed;
+            }
         }
         catch (Exception failure) when (IsFileError(failure))
         {
@@ -628,7 +688,8 @@ public sealed class ComparisonService(IScanFileSystem fileSystem)
         return new(a, b, endA, endB);
     }
 
-    private static bool CanScan(ComparisonEntry item) => item.IsDirectory &&
+    private static bool CanScan(ComparisonSession session, ComparisonEntry item) => item.IsDirectory &&
+        (!session.Restore.HasValue || item.Original.HasValue) &&
         item.Result.Action != ProposedAction.Block && item.Scan != ScanState.Excluded;
 
     internal static bool IsFileError(Exception failure) => failure is IOException or UnauthorizedAccessException or ArgumentException;

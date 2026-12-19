@@ -11,7 +11,7 @@ public readonly record struct ComparisonEntry(
     public bool KeepsBoth => Original?.Link is not null && Result.Action == ProposedAction.Update;
     public bool CanVerifyFile => Scan != ScanState.Excluded && !IsDirectory &&
         Original is { Reparse: false } && Backup is { Reparse: false } &&
-        (Result.Action is not (ProposedAction.Block or ProposedAction.Report) || Result.ReplacementRestricted);
+        (Result.Action is not (ProposedAction.Block or ProposedAction.Report or ProposedAction.Keep) || Result.ReplacementRestricted);
     public bool Eligible => Result.Action is ProposedAction.Copy or ProposedAction.Update or ProposedAction.Prepare ||
         (Result.Action == ProposedAction.Review && Approved);
 }
@@ -20,6 +20,12 @@ public sealed record ComparisonSummary(long[] Counts, bool Complete, long Approv
     long KeepBothCount = 0, long NewLinks = 0)
 {
     public long this[ComparisonStatus status] => Counts[(int)status];
+    public long MissingFiles => this[ComparisonStatus.New];
+    public long MissingDirectories => this[ComparisonStatus.NewDirectory];
+    public long Unchecked => this[ComparisonStatus.Unscanned];
+    public long Existing { get; init; }
+    public long ExistingFiles { get; init; }
+    public long Blocked { get; init; }
     public long Unchanged => this[ComparisonStatus.ProbablyIdentical] + this[ComparisonStatus.ContentIdentical];
 }
 
@@ -35,7 +41,8 @@ internal readonly record struct FileDigest(ulong A, ulong B, ulong C, ulong D)
         : throw new InvalidDataException("Expected a SHA-256 file digest.");
 }
 
-internal sealed record ComparisonDigests(FileDigest Original, FileDigest Backup);
+internal sealed record RestoreEvidence(PathObservation Source, PathObservation? Target);
+internal sealed record ComparisonDigests(FileDigest Original, FileDigest Backup, RestoreEvidence? Restoration = null);
 
 public sealed class ComparisonSession
 {
@@ -99,6 +106,9 @@ public sealed class ComparisonSession
             new(ComparisonStatus.MatchedDirectory, ProposedAction.Skip), ScanState.Unscanned);
     }
 
+    // Only an explicit restore scan can supply the read-only source for preflight.
+    internal IScanFileSystem? RestoreScanner { get; init; }
+    public RestoreMode? Restore { get; internal init; }
     public Endpoint Original { get; }
     public Endpoint Backup { get; }
     public ComparisonOptions Options { get; private set; }
@@ -230,12 +240,24 @@ public sealed class ComparisonSession
         if (summary is { } cached)
             return cached with { Counts = [.. cached.Counts] };
         var counts = new long[Enum.GetValues<ComparisonStatus>().Length];
+        long existing = 0, existingFiles = 0, blocked = 0;
         long approvedReviews = 0, selectedReviews = 0, keepBoth = 0, newLinks = 0;
         foreach (var id in Traverse())
         {
             cancellationToken.ThrowIfCancellationRequested();
             var n = nodes[id];
             counts[(int)n.Result.Status]++;
+            if (Restore.HasValue)
+            {
+                if ((n.Flags & (HasOriginal | HasBackup)) == (HasOriginal | HasBackup))
+                {
+                    existing++;
+                    if (!n.Original.IsDirectoryObject && !n.Original.Reparse && !n.Backup.IsDirectoryObject && !n.Backup.Reparse)
+                        existingFiles++;
+                }
+                if (n.Result.Action is ProposedAction.Block or ProposedAction.Report)
+                    blocked++;
+            }
             if (n.Result.Action == ProposedAction.Update && n.Original.Link is not null)
                 keepBoth++;
             if (n.Result.Action == ProposedAction.Copy && n.Original.Link is not null)
@@ -251,7 +273,11 @@ public sealed class ComparisonSession
         }
         if (nodes[0].Scan == ScanState.Failed)
             counts[(int)ComparisonStatus.Error]++;
-        summary = new(counts, nodes[0].Scan == ScanState.Complete, approvedReviews, selectedReviews, keepBoth, newLinks);
+        summary = new(counts, nodes[0].Scan == ScanState.Complete, approvedReviews, selectedReviews, keepBoth, newLinks)
+        {
+            Existing = existing, ExistingFiles = existingFiles,
+            Blocked = blocked + (Restore.HasValue && nodes[0].Scan == ScanState.Failed ? 1 : 0)
+        };
         return summary with { Counts = [.. counts] };
     }
 
@@ -357,6 +383,8 @@ public sealed class ComparisonSession
         ref var n = ref At(id);
         if (n.Result.Action != ProposedAction.Review || n.Scan != ScanState.Complete)
             throw new InvalidOperationException("This entry cannot be approved.");
+        if (Restore.HasValue && (Restore != RestoreMode.ReviewAll || GetEvidence(id)?.Restoration?.Target is null))
+            throw new InvalidOperationException("Compare both files again before replacing the destination file.");
         var before = n;
         n.Flags |= Approved;
         var reviewed = SetSelection(id, true);
@@ -376,12 +404,20 @@ public sealed class ComparisonSession
         if (selected)
             n.Flags |= Selected;
         else
+        {
             n.Flags &= unchecked((byte)~Selected);
+            // Keeping the destination revokes the decision. A later folder
+            // check must never re-enable a previously reviewed replacement.
+            if (Restore.HasValue)
+                n.Flags &= unchecked((byte)~Approved);
+        }
         return n.Result.Action != ProposedAction.Review || selected == wasSelected ? 0 : selected ? 1 : -1;
     }
 
     private void SelectionChanged(int reviewed, int approvals = 0)
     {
+        if (Restore.HasValue && reviewed < 0)
+            approvals += reviewed;
         if (summary is not null && (reviewed != 0 || approvals != 0))
             summary = summary with
             {
@@ -403,7 +439,7 @@ public sealed class ComparisonSession
         for (var parent = after.Parent; parent >= 0; parent = nodes[parent].Parent)
         {
             ref var n = ref At(parent);
-            if (Eligible(n) && (n.Flags & Selected) == 0)
+            if ((Eligible(n) || ImplicitRestoreParent(n)) && (n.Flags & Selected) == 0)
             {
                 // The first/last checked descendant adds/removes this implicit parent.
                 var delta = (n.SelectedCount + selected > 0 ? 1 : 0) - (n.SelectedCount > 0 ? 1 : 0);
@@ -417,6 +453,9 @@ public sealed class ComparisonSession
             n.ImplicitDirectories += implicitFolders;
         }
     }
+
+    private bool ImplicitRestoreParent(in Node n) => Restore.HasValue && n.Result.Status == ComparisonStatus.NewDirectory &&
+        n.Result.Action == ProposedAction.Inspect && n.Scan == ScanState.Partial;
 
     private static bool Eligible(Node n) => n.Result.Action is ProposedAction.Copy or ProposedAction.Update or ProposedAction.Prepare ||
         (n.Result.Action == ProposedAction.Review && (n.Flags & Approved) != 0);
@@ -461,7 +500,9 @@ public sealed class ComparisonSession
             else
                 evidence.Remove(id);
         }
-        var unchanged = sameEntry && result.Action == previous.Result.Action && result.Verification != VerificationState.Revalidate;
+        var unchanged = sameEntry && (result.Action == previous.Result.Action ||
+            ImplicitRestoreParent(previous) && result.Action == ProposedAction.Prepare) &&
+            result.Verification != VerificationState.Revalidate;
         if (unchanged)
             flags |= (byte)(previous.Flags & (Selected | Approved | HasSelection));
         if ((flags & HasSelection) == 0 && result.Action is (ProposedAction.Copy or ProposedAction.Update or ProposedAction.Prepare))
@@ -688,12 +729,11 @@ public sealed class ComparisonSession
     private void Refresh(int id)
     {
         ref var n = ref At(id);
-        var candidate = Eligible(n);
-        n.CandidateCount = candidate ? 1 : 0;
-        n.SelectedCount = candidate && (n.Flags & Selected) != 0 ? 1 : 0;
+        n.CandidateCount = 0;
+        n.SelectedCount = 0;
         var directory = n.Original.IsDirectory;
         n.SelectedDirectories = 0;
-        n.SelectedBytes = n.SelectedCount > 0 && !directory ? n.Original.Size : 0;
+        n.SelectedBytes = 0;
         var implicitDirectories = 0;
         if (n.Scan == ScanState.Partial)
             n.Scan = ScanState.Complete;
@@ -708,7 +748,29 @@ public sealed class ComparisonSession
             if (n.Scan == ScanState.Complete && entry.Scan is ScanState.Partial or ScanState.Unscanned or ScanState.Failed)
                 n.Scan = ScanState.Partial;
         }
-        if (directory && candidate && n.SelectedCount > 0)
+        if (Restore.HasValue && n.Result.Status == ComparisonStatus.NewDirectory)
+        {
+            // Unknown contents are never an empty-directory request. A partially
+            // scanned directory can still be needed to hold a checked child.
+            var complete = n.Scan == ScanState.Complete;
+            n.Result = n.Result with { Action = complete ? ProposedAction.Prepare : ProposedAction.Inspect };
+            if (!complete)
+                n.Flags &= unchecked((byte)~Selected);
+            else if ((n.Flags & HasSelection) == 0)
+                n.Flags |= Selected;
+        }
+        var candidate = Eligible(n);
+        if (candidate)
+        {
+            n.CandidateCount++;
+            if ((n.Flags & Selected) != 0)
+            {
+                n.SelectedCount++;
+                if (!directory)
+                    n.SelectedBytes += n.Original.Size;
+            }
+        }
+        if (directory && (candidate || ImplicitRestoreParent(n)) && n.SelectedCount > 0)
         {
             n.SelectedDirectories++;
             if ((n.Flags & Selected) == 0)

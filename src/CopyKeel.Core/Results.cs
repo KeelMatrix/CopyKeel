@@ -1,5 +1,7 @@
 namespace CopyKeel.Core;
 
+public enum RestoreFilter { All, Missing, Existing, Different, DestinationOnly, Unchecked, Blocked }
+
 public enum ResultField { Name, Path, Status, OriginalSize, BackupSize, OriginalTime, BackupTime, Action, Verification, Scan }
 
 public sealed record ResultQuery(string Search, ComparisonStatus? Status, bool Flat, ResultField Sort, bool Descending,
@@ -8,16 +10,32 @@ public sealed record ResultQuery(string Search, ComparisonStatus? Status, bool F
     public static bool NeedsAttention(ComparisonStatus status) =>
         status is ComparisonStatus.Conflict or ComparisonStatus.Different or ComparisonStatus.Error;
 
-    public bool IsFlat => Flat || !string.IsNullOrWhiteSpace(Search) || Status.HasValue || NeedsAttentionOnly;
+    public RestoreFilter RestoreFilter { get; init; }
+    public bool IsFlat => Flat || !string.IsNullOrWhiteSpace(Search) || Status.HasValue || NeedsAttentionOnly ||
+        RestoreFilter != RestoreFilter.All;
+
+    private bool MatchesRestore(ComparisonEntry entry) => RestoreFilter switch
+    {
+        RestoreFilter.Missing => entry.Result.Status is ComparisonStatus.New or ComparisonStatus.NewDirectory,
+        RestoreFilter.Existing => entry.Original.HasValue && entry.Backup.HasValue,
+        RestoreFilter.Different => entry.Result.Action == ProposedAction.Review,
+        RestoreFilter.DestinationOnly => entry.Result.Status == ComparisonStatus.BackupOnly,
+        RestoreFilter.Unchecked => entry.Scan == ScanState.Unscanned,
+        RestoreFilter.Blocked => entry.Result.Action is ProposedAction.Block or ProposedAction.Report,
+        _ => true
+    };
 
     public IEnumerable<int> MatchingIds(ComparisonSession session, CancellationToken cancellationToken = default)
     {
         var searching = !string.IsNullOrWhiteSpace(Search);
-        var includeRoot = (NeedsAttentionOnly || Status == ComparisonStatus.Error) && session.Get(0).Scan == ScanState.Failed;
+        var includeRoot = (NeedsAttentionOnly || Status == ComparisonStatus.Error || RestoreFilter == RestoreFilter.Blocked) &&
+            session.Get(0).Scan == ScanState.Failed;
         foreach (var id in session.Traverse(includeRoot: includeRoot))
         {
             cancellationToken.ThrowIfCancellationRequested();
             var entry = session.Get(id);
+            if (RestoreFilter != RestoreFilter.All && !MatchesRestore(entry))
+                continue;
             if (NeedsAttentionOnly && (!NeedsAttention(entry.Result.Status) || entry.Approved))
                 continue;
             if (Status is { } status && status != entry.Result.Status &&

@@ -8,7 +8,7 @@ public enum VerificationMode { Basic, Size, Sha256 }
 public enum ComparisonStatus : byte
 {
     MatchedDirectory, New, NewDirectory, Modified, Different, ProbablyIdentical,
-    ContentIdentical, MatchingLink, Conflict, BackupOnly, Unscanned, Error, Excluded
+    ContentIdentical, MatchingLink, Conflict, BackupOnly, Unscanned, Error, Excluded, AlreadyExists
 }
 
 public enum ScanState : byte { Complete, Partial, Unscanned, Excluded, Failed }
