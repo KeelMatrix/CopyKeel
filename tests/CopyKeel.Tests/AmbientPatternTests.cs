@@ -47,6 +47,41 @@ public sealed class AmbientPatternTests
     }
 
     [Fact]
+    public void Cubics_preserve_the_dense_curve_at_interpolated_samples()
+    {
+        var dense = new Point[AmbientPattern.Samples + 1];
+        var packed = new Point[dense.Length];
+        foreach (var design in new[] { AmbientDesign.Weave, AmbientDesign.Tide })
+        for (var seed = 0; seed < 12; seed++)
+        foreach (var time in new[] { 0, 9, 26, 60, 314 })
+        {
+            var pattern = new AmbientPattern(design, seed);
+            var frame = pattern.At(time, 900, 500);
+            for (var strand = 0; strand < AmbientPattern.Strands; strand++)
+            {
+                pattern.Trace(frame, strand, dense);
+                pattern.Trace(frame, strand, packed, alternateSamples: true);
+                if (design == AmbientDesign.Weave)
+                {
+                    dense[^1] = dense[0];
+                    packed[^1] = packed[0];
+                }
+                AmbientSurface.FitCubics(packed);
+                for (var i = 0; i < AmbientPattern.Samples; i++)
+                {
+                    int j = i / 6 * 3;
+                    var t = i % 6 / 6d;
+                    var s = 1 - t;
+                    var p = s * s * s * (Vector)packed[j] + 3 * s * s * t * (Vector)packed[j + 1] +
+                        3 * s * t * t * (Vector)packed[j + 2] + t * t * t * (Vector)packed[j + 3];
+                    Assert.True((p - (Vector)dense[i]).Length < (i % 2 == 0 ? 1e-8 : 0.12));
+                }
+                Assert.Equal(dense[^1], packed[AmbientPattern.Samples / 2]);
+            }
+        }
+    }
+
+    [Fact]
     public void Colors_stay_translucent_and_crossfade_smoothly_across_palette_boundaries()
     {
         foreach (var dark in new[] { false, true })
@@ -87,6 +122,36 @@ public sealed class AmbientPatternTests
         for (var i = 0; i < 300; i++)
             cadence.Observe(cadence.Interval, 0.25);
         Assert.Equal(initial, cadence.Interval);
+    }
+
+    [Fact]
+    public void Operation_cadence_respects_existing_pressure_and_software_rendering()
+    {
+        var cadence = new AmbientCadence(2);
+        var idle = cadence.Interval;
+        cadence.DuringOperation = true;
+        var busy = cadence.Interval;
+        Assert.True(busy > idle);
+        for (var i = 0; i < 100; i++)
+            cadence.Observe(busy, 0.3);
+        Assert.Equal(busy, cadence.Interval);
+        cadence.DuringOperation = false;
+        Assert.Equal(idle, cadence.Interval);
+
+        cadence.DuringOperation = true;
+        for (var i = 0; i < 4; i++)
+            cadence.Observe(busy * 2, 0.3);
+        Assert.True(cadence.Interval > busy);
+        cadence.DuringOperation = false;
+        Assert.True(cadence.Interval > busy);
+        for (var i = 0; i < 200; i++)
+            cadence.Observe(cadence.Interval, 0.3);
+        Assert.Equal(idle, cadence.Interval);
+
+        var software = new AmbientCadence(0);
+        var slower = software.Interval;
+        software.DuringOperation = true;
+        Assert.Equal(slower, software.Interval);
     }
 
     [Fact]

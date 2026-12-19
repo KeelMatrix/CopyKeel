@@ -281,6 +281,10 @@ internal sealed partial class AmbientOverlay : Canvas
             timer.Stop();
         else if (!timer.IsEnabled)
         {
+            // The results grid is locked while the operation UI owns the
+            // workspace. Change only the tick budget, never the animation clock.
+            cadence.DuringOperation = !table.IsEnabled;
+            timer.Interval = cadence.Interval;
             lastTick = Stopwatch.GetTimestamp();
             timer.Start();
         }
@@ -308,7 +312,8 @@ internal sealed partial class AmbientOverlay : Canvas
         {
             var start = Stopwatch.GetTimestamp();
             var dark = GetValue(ThemeSurfaceProperty) is SolidColorBrush { Color.G: < 128 };
-            Surface.Draw(pattern, ElapsedSeconds, dark);
+            if (!Surface.Draw(pattern, ElapsedSeconds, dark))
+                return;
             LastFrameMilliseconds = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
             FrameCount++;
         }
@@ -340,7 +345,9 @@ internal sealed class AmbientCadence
         fastest = level = Math.Clamp(2 - renderTier, 0, 2);
     }
 
-    internal TimeSpan Interval => TimeSpan.FromMilliseconds(intervals[level]);
+    internal bool DuringOperation { get; set; }
+    private bool LimitedByOperation => DuringOperation && level == 0;
+    internal TimeSpan Interval => TimeSpan.FromMilliseconds(LimitedByOperation ? 60 : intervals[level]);
 
     internal void Observe(TimeSpan gap, double submissionMilliseconds)
     {
@@ -349,7 +356,7 @@ internal sealed class AmbientCadence
             steady = 0;
             if (++slow >= 4)
             {
-                level = Math.Min(level + 1, intervals.Length - 1);
+                level = LimitedByOperation ? 2 : Math.Min(level + 1, intervals.Length - 1);
                 slow = 0;
             }
         }
