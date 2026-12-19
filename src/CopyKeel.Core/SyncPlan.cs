@@ -22,6 +22,9 @@ public readonly record struct PlannedOperation(
     DirectoryIdentity? OriginalDirectory = null, KeptBackup? Keep = null)
 {
     internal ComparisonDigests? Evidence { get; init; }
+    internal RestoreEvidence? Restoration { get; init; }
+    internal PathObservation? RestoreSource => Restoration?.Source;
+    internal PathObservation? RestoreTarget => Restoration?.Target;
     public long Size => Type == OperationType.CreateDirectory ? 0 : Original.Size;
     public string InputPath => ArchiveSource ?? RelativePath;
 }
@@ -41,7 +44,8 @@ public sealed record PlanSummary(long Files, long Directories, long Reviewed, Sp
 public sealed class SyncPlan
 {
     internal SyncPlan(Guid sessionIdentity, long revision, Guid profileId, Endpoint original, Endpoint backup,
-        CopyOptions options, ImmutableArray<PlannedOperation> operations, PlanSummary summary, bool archiveTransfer = false)
+        CopyOptions options, ImmutableArray<PlannedOperation> operations, PlanSummary summary, bool archiveTransfer = false,
+        RestoreMode? restore = null)
     {
         SessionIdentity = sessionIdentity;
         Revision = revision;
@@ -52,6 +56,7 @@ public sealed class SyncPlan
         Operations = operations;
         Summary = summary;
         IsArchiveTransfer = archiveTransfer;
+        Restore = restore;
     }
 
     internal Guid SessionIdentity { get; }
@@ -63,11 +68,28 @@ public sealed class SyncPlan
     public ImmutableArray<PlannedOperation> Operations { get; }
     public PlanSummary Summary { get; }
     public bool IsArchiveTransfer { get; }
+    public RestoreMode? Restore { get; }
 
     public bool Matches(ComparisonSession session) =>
-        !IsArchiveTransfer && SessionIdentity == session.Identity && Revision == session.Revision;
+        !IsArchiveTransfer && Restore == session.Restore && SessionIdentity == session.Identity && Revision == session.Revision;
 
     public ApprovedPlan Approve(ComparisonSession session)
+    {
+        if (Restore.HasValue)
+            throw new InvalidOperationException("Use the restore approval for this plan.");
+        return ApproveCurrent(session);
+    }
+
+    public ApprovedPlan ApproveRestore(ComparisonSession session)
+    {
+        if (!Restore.HasValue)
+            throw new InvalidOperationException("Choose a restore plan.");
+        if (Summary.AvailableBytes < Summary.Space.Peak)
+            throw new SafetyException("The restore folder does not have enough free space.");
+        return ApproveCurrent(session);
+    }
+
+    private ApprovedPlan ApproveCurrent(ComparisonSession session)
     {
         if (!Matches(session) || Operations.IsDefaultOrEmpty)
             throw new StaleDataException("The comparison or selection changed after this plan was prepared.");
@@ -76,6 +98,8 @@ public sealed class SyncPlan
 
     public SyncPlan WithLinkConflictRemoval(bool remove)
     {
+        if (Restore.HasValue)
+            throw new InvalidOperationException("Restoring never removes existing folders or links.");
         var operations = Operations.Select(operation => operation.Keep is { } keep
             ? operation with { Keep = keep with { RemoveAfterInstall = remove } }
             : operation).ToImmutableArray();
@@ -108,28 +132,49 @@ public sealed class ApprovedPlan
 public static class PlanBuilder
 {
     public static SyncPlan Build(ComparisonSession session, Guid profileId, CopyOptions options, int allocationUnit,
-        CancellationToken cancellationToken = default, long? availableBytes = null)
+        CancellationToken cancellationToken = default, long? availableBytes = null,
+        OperationControl? control = null, ProgressTracker? progress = null)
     {
         options.Validate();
+        var revision = session.Revision;
+        var restoring = session.Restore.HasValue;
+        if (restoring)
+        {
+            profileId = Guid.Empty;
+            options = options with { Verification = VerificationMode.Sha256, PreserveVersions = false };
+            control ??= new OperationControl(cancellationToken);
+        }
+        using var worker = control?.EnterWorker();
+        progress?.Observe(OperationPhase.Planning, "");
         var operations = ImmutableArray.CreateBuilder<PlannedOperation>();
         var dependencies = new Dictionary<int, int>();
 
         foreach (var id in session.Traverse())
         {
             cancellationToken.ThrowIfCancellationRequested();
+            if ((id & 511) == 0)
+                control?.Checkpoint();
             var entry = session.Get(id);
-            if (entry.Original is not { } original || !entry.Eligible)
+            var implicitParent = restoring && entry.Result.Status == ComparisonStatus.NewDirectory &&
+                entry.Scan == ScanState.Partial && entry.SelectedCount > 0;
+            if (entry.Original is not { } original || !(entry.Eligible || implicitParent))
                 continue;
             if (!entry.Selected && (!entry.IsDirectory || entry.SelectedCount == 0 || entry.Backup.HasValue))
                 continue;
 
             var relative = session.GetPath(id);
+            progress?.Observe(OperationPhase.Planning, relative);
             RelativePath.Validate(relative);
             var dependency = dependencies.TryGetValue(entry.Parent, out var parent) ? parent : -1;
             var sourceParent = session.GetDirectoryIdentity(entry.Parent, backup: false);
             var backupParent = session.GetDirectoryIdentity(entry.Parent, backup: true);
+            if (restoring && (original.Reparse || !sourceParent.HasValue || dependency < 0 && !backupParent.HasValue))
+                throw new StaleDataException($"Check the containing folders again before restoring {relative}.");
             if (entry.IsDirectory)
             {
+                if (restoring && (entry.Backup.HasValue || entry.Scan != ScanState.Complete && !implicitParent ||
+                    !session.GetDirectoryIdentity(id, backup: false).HasValue))
+                    throw new StaleDataException($"Scan the contents of {relative} before restoring it.");
                 dependencies.Add(id, operations.Count);
                 operations.Add(new(OperationType.CreateDirectory, relative, original, null, false, dependency, !entry.Selected,
                     OriginalParent: sourceParent, BackupParent: backupParent,
@@ -143,6 +188,7 @@ public static class PlanBuilder
                 relative, original, entry.Backup, entry.Approved, dependency, false,
                 OriginalParent: sourceParent, BackupParent: backupParent, Keep: keep)
             {
+                Restoration = restoring ? BindRestoreFile(session, entry, relative, control!) : null,
                 Evidence = entry.Result.Verification == VerificationState.Sha256Different
                     ? session.GetEvidence(id) ?? throw new StaleDataException("Verify the changed file again before copying.")
                     : null
@@ -151,8 +197,31 @@ public static class PlanBuilder
 
         var partial = session.Get(0).Scan != ScanState.Complete;
         var approved = operations.ToImmutable();
-        return new(session.Identity, session.Revision, profileId, session.Original, session.Backup, options, approved,
-            Summarize(session.Backup, options, approved, partial, allocationUnit, availableBytes, cancellationToken));
+        if (session.Revision != revision)
+            throw new StaleDataException("The selection changed while preparing the plan. Review it again.");
+        return new(session.Identity, revision, profileId, session.Original, session.Backup, options, approved,
+            Summarize(session.Backup, options, approved, partial, allocationUnit, availableBytes, cancellationToken, restoring),
+            restore: session.Restore);
+    }
+
+    private static RestoreEvidence BindRestoreFile(ComparisonSession session, ComparisonEntry entry, string path,
+        OperationControl control)
+    {
+        if (entry.Backup.HasValue)
+        {
+            if (session.Restore != RestoreMode.ReviewAll || !entry.Approved || entry.Backup.Value.Reparse ||
+                entry.Result is not { Action: ProposedAction.Review, Verification: VerificationState.Sha256Different } ||
+                session.GetEvidence(entry.Id)?.Restoration is not { Target: not null } evidence)
+                throw new SafetyException($"Review the existing file before replacing {path}.");
+            return evidence;
+        }
+
+        // Probe only selected missing files, once, when freezing the plan. Existing
+        // files need neither a per-file open nor content reads in missing-only mode.
+        var source = session.RestoreScanner!.Probe(session.Original, path, control);
+        if (source is not { Identity: not null, Changed: not null } observed || observed.Stamp != entry.Original)
+            throw new StaleDataException($"The backup file changed or is unavailable. Compare again before restoring {path}.");
+        return new(observed, null);
     }
 
     internal static SyncPlan ArchiveTransfer(Endpoint source, Endpoint destination, Guid profileId, string sourceName,
@@ -213,12 +282,13 @@ public static class PlanBuilder
         }
         var list = operations.ToImmutable();
         return new(plan.SessionIdentity, plan.Revision, plan.ProfileId, plan.Original, plan.Backup, plan.Options, list,
-            Summarize(plan.Backup, plan.Options, list, plan.Summary.Partial, allocationUnit, availableBytes, cancellationToken),
-            plan.IsArchiveTransfer);
+            Summarize(plan.Backup, plan.Options, list, plan.Summary.Partial, allocationUnit, availableBytes, cancellationToken,
+                plan.Restore.HasValue), plan.IsArchiveTransfer, plan.Restore);
     }
 
     private static PlanSummary Summarize(Endpoint backup, CopyOptions options, ImmutableArray<PlannedOperation> operations,
-        bool partial, int allocationUnit, long? availableBytes, CancellationToken cancellationToken = default)
+        bool partial, int allocationUnit, long? availableBytes, CancellationToken cancellationToken = default,
+        bool restoring = false)
     {
         long files = 0, directories = 0, reviewed = 0, incoming = 0, growth = 0, peak = 0, reservedGrowth = 0;
         long replacements = 0, links = 0, versionSpace = 0;
@@ -246,7 +316,7 @@ public static class PlanBuilder
             else if (operation.Type == OperationType.UpdateFile)
                 replacements++;
             if (!ntfs && FileRestriction(backup.Volume.FileSystem, original, operation.ExpectedBackup) is { } problem)
-                throw new SafetyException($"{operation.RelativePath} — {problem} Choose an NTFS backup drive.");
+                throw new SafetyException($"{operation.RelativePath} — {problem} Choose an NTFS destination drive.");
             special |= (original.Attributes & (FileAttributes.SparseFile | FileAttributes.Compressed)) != 0;
             encrypted |= original.Attributes.HasFlag(FileAttributes.Encrypted) ||
                 (operation.Keep is null && operation.ExpectedBackup?.Attributes.HasFlag(FileAttributes.Encrypted) == true);
@@ -281,16 +351,18 @@ public static class PlanBuilder
         var warnings = ImmutableArray.CreateBuilder<string>();
         var notes = ImmutableArray.CreateBuilder<string>();
         if (partial)
-            warnings.Add("Only checked results are included. Unverified items may be missing and unscanned folders may be created empty.");
+            warnings.Add(restoring
+                ? "Only discovered, checked items will be restored. Some folders or files still need checking."
+                : "Only checked results are included. Unverified items may be missing and unscanned folders may be created empty.");
         if (links > 0)
             warnings.Add("Links keep their original targets. They may point outside the backup or require Windows Subsystem for Linux.");
         if (encrypted)
-            warnings.Add("Encrypted files need an encrypted backup folder. Its encryption settings control who can open these files.");
+            warnings.Add("Encrypted files need an encrypted destination folder. Its encryption settings control who can open these files.");
         if (special && !ntfs)
             warnings.Add("Compressed or sparse files use ordinary storage on this drive and may take more space.");
         if (files > links && ntfs)
         {
-            notes.Add("New files inherit backup folder permissions and ownership.");
+            notes.Add("New files inherit destination folder permissions and ownership.");
             notes.Add("NTFS copies preserve alternate streams, compression and sparse storage. Space estimates use main file sizes. Extra streams can need more space.");
         }
         else if (files > links)
@@ -316,7 +388,7 @@ public static class PlanBuilder
             return "FAT32 cannot store a file of 4 GiB or larger.";
         if (original.Attributes.HasFlag(FileAttributes.Encrypted))
             return $"{fileSystem} cannot preserve this file's encryption.";
-        return backup.HasValue ? $"{fileSystem} backups allow new files only. CopyKeel cannot safely recover a replacement on this drive." : null;
+        return backup.HasValue ? $"{fileSystem} destinations allow new files only. CopyKeel cannot safely recover a replacement on this drive." : null;
     }
 
     private static long Allocate(long bytes, int cluster) => checked((bytes + cluster - 1) / cluster * cluster);
