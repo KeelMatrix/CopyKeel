@@ -30,14 +30,15 @@ public static class ReportWriter
     {
         if (!report.Plan.IsArchiveTransfer)
             PlannedPaths.RequireExportOutside(folder, report.Plan.Original);
+        var run = report.DryRun ? "Dry run" : report.Plan.IsArchiveTransfer ? "Saved version transfer" : "Backup run";
         var issueMap = report.Issues.ToLookup(issue => issue.Path, StringComparer.Ordinal);
-        WriteNew(folder, name, output => WriteRows(output, format, ["Path", "Action", "Result", "Bytes", "Detail"],
+        WriteNew(folder, name, output => WriteRows(output, format, ["Path", "Action", "Result", "Bytes", "Detail", "Run"],
             report.Plan.Operations.Select((operation, index) => new string?[]
             {
                 operation.RelativePath, operation.Type.ToString(), report.Results[index].ToString(),
-                Number(operation.Size), string.Join(" | ", issueMap[operation.RelativePath].Select(issue => issue.Message))
-            }).Concat(issueMap[""].Select(issue => new string?[] { "", "", "Run issue", "", issue.Message })),
-            $"{(report.DryRun ? "Dry run" : "Backup run")} · {report.Outcome} · {report.ErrorCount:N0} errors" +
+                Number(operation.Size), string.Join(" | ", issueMap[operation.RelativePath].Select(issue => issue.Message)), run
+            }).Concat(issueMap[""].Select(issue => new string?[] { "", "", "Run issue", "", issue.Message, run })),
+            $"{run} · {report.Outcome} · {report.ErrorCount:N0} errors" +
             (report.OmittedIssues > 0 ? $" · {report.OmittedIssues:N0} additional messages omitted" : ""), token));
     }
 

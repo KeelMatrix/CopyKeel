@@ -20,7 +20,7 @@ public sealed record AppSettings
             throw new ArgumentException("Invalid display settings.");
         if (Window is { } window && (!double.IsFinite(window.Left) || !double.IsFinite(window.Top) ||
             !double.IsFinite(window.Width) || !double.IsFinite(window.Height) ||
-            window.Width is < 700 or > 32_000 || window.Height is < 500 or > 32_000))
+            window.Width is < 600 or > 32_000 || window.Height is < 320 or > 32_000))
             throw new ArgumentException("Invalid saved window bounds.");
     }
 }
