@@ -6,6 +6,7 @@
     <UseWPF>true</UseWPF>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="../../tools/CopyKeel.Benchmarks/EtaScenario.cs" Link="Benchmarks/EtaScenario.cs" />
     <ProjectReference Include="../../src/CopyKeel.Infrastructure/CopyKeel.Infrastructure.csproj" />
     <ProjectReference Include="../../src/CopyKeel.App/CopyKeel.App.csproj" />
     <Using Include="System.IO" />

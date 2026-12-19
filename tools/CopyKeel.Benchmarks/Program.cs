@@ -202,6 +202,6 @@ internal static class Program
         using var process = Process.GetCurrentProcess();
         Console.WriteLine($"progress: 1M counter updates in {progressMs:N1} ms; allocations {(GC.GetTotalAllocatedBytes() - allocated) / 1_048_576d:N1} MiB; " +
             $"process peak working set {process.PeakWorkingSet64 / 1_048_576d:N1} MiB");
-        EtaScenario.Run();
+        EtaScenario.Run(SyntheticData.Original, SyntheticData.Backup);
     }
 }

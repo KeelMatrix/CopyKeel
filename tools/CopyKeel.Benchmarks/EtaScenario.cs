@@ -11,7 +11,17 @@ internal static class EtaScenario
         public double Seconds { get; set; }
     }
 
-    public static void Run()
+    public static void Run(Endpoint original, Endpoint backup)
+    {
+        var result = MixedSlowdown(original, backup);
+        Console.WriteLine($"ETA simulated cache slowdown: first estimate {result.First:N1} s; stabilized {result.Stabilized:N1} s after slowdown; median absolute midpoint error " +
+            $"{result.MedianError:P1}; range coverage {result.Coverage:P1}; {result.Observations} observations");
+        RunInFlightSlowdown(original, backup);
+    }
+
+    internal readonly record struct MixedResult(double? First, double? Stabilized, double MedianError, double Coverage, int Observations);
+
+    internal static MixedResult MixedSlowdown(Endpoint original, Endpoint backup)
     {
         const int count = 12_000;
         const double setup = 0.0025;
@@ -19,7 +29,6 @@ internal static class EtaScenario
         const double commit = 0.002;
         var durations = new double[count];
         var operations = ImmutableArray.CreateBuilder<PlannedOperation>(count);
-        var backup = SyntheticData.Backup;
         var timestamp = DateTime.UtcNow.Ticks;
         long total = 0;
         for (var index = 0; index < count; index++)
@@ -30,7 +39,7 @@ internal static class EtaScenario
             durations[index] = setup + metadata + commit + Flush(index) + (size / Throughput(index));
         }
         var options = new CopyOptions();
-        var plan = new SyncPlan(Guid.Empty, 0, Guid.Empty, SyntheticData.Original, backup, options,
+        var plan = new SyncPlan(Guid.Empty, 0, Guid.Empty, original, backup, options,
             operations.MoveToImmutable(), new(count, 0, 0, new(total, total, total, 0), false, []));
         var clock = new ManualClock();
         var tracker = new ProgressTracker(plan, clock);
@@ -84,13 +93,11 @@ internal static class EtaScenario
             }
         }
         observations.Sort();
-        if (observations.Count > 0)
-            Console.WriteLine($"ETA simulated cache slowdown: first estimate {first:N1} s; stabilized {stabilized:N1} s after slowdown; median absolute midpoint error " +
-                $"{observations[observations.Count / 2]:P1}; range coverage {(double)hit / observations.Count:P1}; {observations.Count} observations");
-        RunInFlightSlowdown();
+        return observations.Count == 0 ? default :
+            new(first, stabilized, observations[observations.Count / 2], (double)hit / observations.Count, observations.Count);
     }
 
-    private static void RunInFlightSlowdown()
+    private static void RunInFlightSlowdown(Endpoint original, Endpoint backup)
     {
         const int history = 24;
         const long finalSize = 8_000_000_000;
@@ -103,7 +110,7 @@ internal static class EtaScenario
                 new(index == history ? finalSize : earlierSize, 0, FileAttributes.Normal), null, false, -1, false))
             .ToImmutableArray();
         var volume = new SpaceEstimate(finalSize + history * earlierSize, 0, 0, 0);
-        var plan = new SyncPlan(Guid.Empty, 0, Guid.Empty, SyntheticData.Original, SyntheticData.Backup,
+        var plan = new SyncPlan(Guid.Empty, 0, Guid.Empty, original, backup,
             new() { Verification = VerificationMode.Basic }, operations, new(history + 1, 0, 0, volume, false, []));
         var clock = new ManualClock();
         var tracker = new ProgressTracker(plan, clock);
