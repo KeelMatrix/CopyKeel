@@ -23,7 +23,7 @@ public sealed class ComparisonBannerTests
     [InlineData(ComparisonStatus.ContentIdentical, true, "No backup needed", "SHA-256")]
     [InlineData(ComparisonStatus.MatchingLink, true, "No backup needed", "same targets")]
     [InlineData(ComparisonStatus.BackupOnly, true, "No backup needed", "Extra items")]
-    [InlineData(ComparisonStatus.Excluded, true, "No backup needed", "Excluded items")]
+    [InlineData(ComparisonStatus.Excluded, true, "No changes in checked items", "Excluded items")]
     [InlineData(ComparisonStatus.Modified, true, "Backup needed", "modified")]
     [InlineData(ComparisonStatus.NewDirectory, true, "Backup needed", "new")]
     [InlineData(ComparisonStatus.New, false, "Comparison incomplete", "changes to back up")]
@@ -63,6 +63,23 @@ public sealed class ComparisonBannerTests
         Assert.Equal("Comparison has errors", errors.Title);
         Assert.Equal(ComparisonTone.Yellow, cancelled.Tone);
         Assert.Contains("cancelled", cancelled.Detail, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Mixed_link_and_file_results_confine_SHA256_evidence_to_files()
+    {
+        var banner = ComparisonBanner.FromSummary(Summarize(true, ComparisonStatus.MatchingLink, ComparisonStatus.ContentIdentical));
+        Assert.Contains("File contents matched by SHA-256", banner.Detail, StringComparison.Ordinal);
+        Assert.Contains("Target contents weren’t checked", banner.Detail, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Exclusions_do_not_hide_unchecked_reviewed_differences()
+    {
+        var summary = Summarize(true, ComparisonStatus.Excluded, ComparisonStatus.Different) with { ApprovedReviews = 1 };
+        var banner = ComparisonBanner.FromSummary(summary);
+        Assert.Equal(ComparisonTone.Yellow, banner.Tone);
+        Assert.Contains("unchecked", banner.Detail, StringComparison.Ordinal);
     }
 
     private static ComparisonSummary Summarize(bool complete, params ComparisonStatus[] statuses)

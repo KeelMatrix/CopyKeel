@@ -14,7 +14,7 @@ public readonly record struct ComparisonEntry(
 }
 
 public sealed record ComparisonSummary(long[] Counts, bool Complete, long ApprovedReviews = 0, long SelectedReviews = 0,
-    long KeepBothCount = 0)
+    long KeepBothCount = 0, long NewLinks = 0)
 {
     public long this[ComparisonStatus status] => Counts[(int)status];
     public long Unchanged => this[ComparisonStatus.ProbablyIdentical] + this[ComparisonStatus.ContentIdentical];
@@ -187,7 +187,7 @@ public sealed class ComparisonSession
         if (summary is { } cached)
             return cached with { Counts = [.. cached.Counts] };
         var counts = new long[Enum.GetValues<ComparisonStatus>().Length];
-        long approvedReviews = 0, selectedReviews = 0, keepBoth = 0;
+        long approvedReviews = 0, selectedReviews = 0, keepBoth = 0, newLinks = 0;
         foreach (var id in Traverse())
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -195,6 +195,8 @@ public sealed class ComparisonSession
             counts[(int)n.Result.Status]++;
             if (n.Result.Action == ProposedAction.Update && n.Original.Link is not null)
                 keepBoth++;
+            if (n.Result.Action == ProposedAction.Copy && n.Original.Link is not null)
+                newLinks++;
             if (n.Result.Action == ProposedAction.Review && (n.Flags & Approved) != 0)
             {
                 approvedReviews++;
@@ -206,7 +208,7 @@ public sealed class ComparisonSession
         }
         if (nodes[0].Scan == ScanState.Failed)
             counts[(int)ComparisonStatus.Error]++;
-        summary = new(counts, nodes[0].Scan == ScanState.Complete, approvedReviews, selectedReviews, keepBoth);
+        summary = new(counts, nodes[0].Scan == ScanState.Complete, approvedReviews, selectedReviews, keepBoth, newLinks);
         return summary with { Counts = [.. counts] };
     }
 

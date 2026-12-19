@@ -224,6 +224,12 @@ public sealed class ComparisonTests
         var operation = Assert.Single(PlanBuilder.Build(result, Guid.NewGuid(), new(), 512).Operations);
         Assert.True(operation.ConflictApproved);
         Assert.Equal("newer", operation.RelativePath);
+        result.Exclude(Entry(result, "newer").Id);
+        var summary = result.Summarize();
+        Assert.Equal(0, summary.ApprovedReviews);
+        Assert.Equal(0, summary.SelectedReviews);
+        Assert.Equal(1, summary[ComparisonStatus.Excluded]);
+        Assert.Equal("No changes in checked items", App.ComparisonBanner.FromSummary(summary).Title);
     }
 
     [Fact]

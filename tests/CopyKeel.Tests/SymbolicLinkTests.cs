@@ -24,6 +24,7 @@ public sealed class SymbolicLinkTests : IDisposable
 
         var session = Compare(original, backup);
         Assert.Equal(3, session.Summarize()[ComparisonStatus.New]);
+        Assert.Equal(2, session.Summarize().NewLinks);
         var advisories = new FileAdvisories(disk).Analyze(session, duplicates: true, confirmRenames: true, control, new());
         Assert.Empty(advisories.Errors);
         Assert.Empty(advisories.Groups);

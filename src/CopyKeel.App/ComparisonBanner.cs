@@ -36,17 +36,18 @@ internal sealed record ComparisonBanner(ComparisonTone Tone, string Title, strin
                 ? "Reviewed files are checked. Choose Review and copy to see the plan."
                 : "Check the new or modified items you want to copy.");
 
+        var links = summary[ComparisonStatus.MatchingLink] > 0;
         var evidence = summary[ComparisonStatus.ProbablyIdentical] > 0
             ? "Some files matched by size and modification time."
             : summary[ComparisonStatus.ContentIdentical] > 0
-                ? "Matching file contents were verified with SHA-256."
-                : summary[ComparisonStatus.MatchingLink] > 0
-                    ? "The links point to the same targets. Target contents weren’t checked."
-                    : "No new or modified items were found.";
+                ? "File contents matched by SHA-256."
+                : links ? "" : "No new or modified items were found.";
+        if (links)
+            evidence += (evidence.Length == 0 ? "" : " ") + "Links point to the same targets. Target contents weren’t checked.";
         if (summary[ComparisonStatus.BackupOnly] > 0)
             evidence += " Extra items in the backup can stay.";
         if (summary[ComparisonStatus.Excluded] > 0)
-            evidence += " Excluded items were skipped.";
+            return new(ComparisonTone.Green, "No changes in checked items", evidence + " Excluded items were skipped.");
         return new(ComparisonTone.Green, "No backup needed", evidence);
     }
 
