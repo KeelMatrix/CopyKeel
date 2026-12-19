@@ -318,6 +318,10 @@ internal enum PauseState { Running, Requested, Paused }
 
 public readonly record struct ComparisonResult(ComparisonStatus Status, ProposedAction Action, VerificationState Verification = VerificationState.None)
 {
+    // Only an otherwise ordinary pair on a volume that forbids replacement
+    // can be read for comparison while blocked.
+    public bool ReplacementRestricted { get; init; }
+
     public static ComparisonResult Classify(FileStamp? original, FileStamp? backup, long toleranceTicks, bool? verified = null)
     {
         if (original is null)

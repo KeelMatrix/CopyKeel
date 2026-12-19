@@ -67,7 +67,9 @@ internal sealed record ComparisonIssue(string Title, string NextStep, bool CanEx
                 CanExclude: false);
         if (item.Detail is { } restriction && (restriction.StartsWith("FAT32 ", StringComparison.Ordinal) ||
             restriction.StartsWith("exFAT ", StringComparison.Ordinal)))
-            return new(restriction, "Choose an NTFS backup drive and compare again. Or exclude this item to skip it.");
+            return new(restriction, item.Result.ReplacementRestricted && item.Result.Verification == VerificationState.Metadata
+                ? "Right-click the file and choose Verify highlighted contents. If the files match, no replacement is needed. To replace a different file, use an NTFS backup drive."
+                : "Choose an NTFS backup drive and compare again. Or exclude this item to skip it.");
         if (item.Detail == "Names collide under Windows case folding.")
             return NameCollision();
         if (!RelativePath.IsSafeName(item.Name))

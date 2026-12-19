@@ -105,7 +105,8 @@ internal sealed class ResultRow : Observable
     };
     public string Verified => Text.Label(Entry.Result.Verification);
     public string Scan => Text.Label(Entry.Scan);
-    public bool Unscanned => Entry.IsDirectory && Entry.Scan == ScanState.Unscanned;
+    public bool Unscanned => Entry.IsDirectory && Entry.Scan == ScanState.Unscanned &&
+        Entry.Result.Action is not (ProposedAction.Block or ProposedAction.Report);
     private bool EmptyOnly => Unscanned && Entry.Result.Action == ProposedAction.Prepare;
     public string Kind => Entry.Original?.Link is not null || Entry.Backup?.Link is not null ? "Link" :
         Entry.IsDirectory ? "Folder" : "File";

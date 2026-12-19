@@ -117,7 +117,7 @@ public sealed class ComparisonService(IScanFileSystem fileSystem)
             }
             else if (kind == RefreshKind.Rescan && !CanScan(entry) && entry.Parent >= 0)
                 targets.Add(session.Handle(entry.Parent));
-            else if (CanScan(entry) || kind == RefreshKind.Verify && CanVerify(entry))
+            else if (CanScan(entry) || kind == RefreshKind.Verify && entry.CanVerifyFile)
                 targets.Add(handle);
         }
         if (targets.Count == 0)
@@ -139,7 +139,7 @@ public sealed class ComparisonService(IScanFileSystem fileSystem)
                 var item = session.Get(handle.Id);
                 if (stale.Count > 0 && HasMissingAncestor(item.Parent))
                     continue;
-                if (kind == RefreshKind.Verify && CanVerify(item))
+                if (kind == RefreshKind.Verify && item.CanVerifyFile)
                 {
                     VerifyFile(session, item, session.GetPath(handle.Id), tolerance, control, progress);
                     progress.AddCompared(1);
@@ -479,7 +479,7 @@ public sealed class ComparisonService(IScanFileSystem fileSystem)
                 session.SetDirectoryIdentities(id, null, kept);
             children.Add(id);
             if (!directory && (folder.Verify || session.Options.Mode != ComparisonMode.Fast) &&
-                CanVerify(session.Get(id)) && (folder.Verify || source!.Value.Size == destination!.Value.Size &&
+                session.Get(id).CanVerifyFile && (folder.Verify || source!.Value.Size == destination!.Value.Size &&
                 (session.Options.Mode == ComparisonMode.Strict || source.Value.LastWriteTicks != destination.Value.LastWriteTicks)))
                 toHash.Add(id);
         }
@@ -538,7 +538,7 @@ public sealed class ComparisonService(IScanFileSystem fileSystem)
         if (session.Options.Mode == ComparisonMode.Fast || original?.Size != backup?.Size)
         {
             if (Restriction(session, original, backup, result) is { } reason)
-                return (Blocked(result), ScanState.Complete, reason);
+                return (Blocked(session, original, backup, result), ScanState.Complete, reason);
         }
         return (result, unscanned, result.Action == ProposedAction.Block ?
             "A file and a directory occupy the same relative path." : null);
@@ -549,8 +549,13 @@ public sealed class ComparisonService(IScanFileSystem fileSystem)
             ? PlanBuilder.FileRestriction(session.Backup.Volume.FileSystem, source, backup)
             : null;
 
-    private static ComparisonResult Blocked(ComparisonResult result) =>
-        new(ComparisonStatus.Conflict, ProposedAction.Block, result.Verification);
+    private static ComparisonResult Blocked(ComparisonSession session, FileStamp? original, FileStamp? backup,
+        ComparisonResult result) => new(ComparisonStatus.Conflict, ProposedAction.Block, result.Verification)
+    {
+        ReplacementRestricted = original is { IsDirectory: false, Reparse: false } source &&
+            backup is { IsDirectory: false, Reparse: false } && session.Backup.Volume.FileSystem is "FAT32" or "exFAT" &&
+            PlanBuilder.FileRestriction(session.Backup.Volume.FileSystem, source, null) is null
+    };
 
     private void VerifyFile(ComparisonSession session, ComparisonEntry item, string path, long tolerance,
         OperationControl control, ProgressTracker progress)
@@ -592,7 +597,7 @@ public sealed class ComparisonService(IScanFileSystem fileSystem)
                 throw new StaleDataException("A file changed during verification. Compare the directory again.");
             var result = ComparisonResult.Classify(entry.Original, entry.Backup, tolerance, equal);
             return Restriction(session, entry.Original, entry.Backup, result) is { } reason
-                ? new(Blocked(result), reason) : new(result, null, verified);
+                ? new(Blocked(session, entry.Original, entry.Backup, result), reason) : new(result, null, verified);
         }
         catch (Exception failure) when (IsFileError(failure))
         {
@@ -628,10 +633,6 @@ public sealed class ComparisonService(IScanFileSystem fileSystem)
 
     private static bool CanScan(ComparisonEntry item) => item.IsDirectory &&
         item.Result.Action != ProposedAction.Block && item.Scan != ScanState.Excluded;
-
-    private static bool CanVerify(ComparisonEntry entry) =>
-        entry is { Scan: not ScanState.Excluded, IsDirectory: false, Original: { Reparse: false }, Backup: { Reparse: false } } &&
-        entry.Result.Action is not (ProposedAction.Block or ProposedAction.Report);
 
     internal static bool IsFileError(Exception failure) => failure is IOException or UnauthorizedAccessException or ArgumentException;
 }

@@ -16,7 +16,7 @@ internal sealed partial class MainViewModel
     public bool ShowSelection => HasComparison && !sessionApplied && ResultTab == 0;
     public bool ShowReviewAndCopy { get; private set; }
     public bool ShowPrepare => ShowSelection && highlighted is [var handle] &&
-        Rows.Any(row => row.Handle == handle && row.Entry is { IsDirectory: true, Original.IsDirectory: true,
+        Rows.Any(row => row.Handle == handle && row.Entry is { IsDirectory: true, Original.IsDirectory: true, Result.Action: not ProposedAction.Block,
             Scan: ScanState.Unscanned or ScanState.Partial });
     public bool HasFilters => !string.IsNullOrWhiteSpace(Search) || Filter != Filters[0];
     public bool CanSwitchLayout => !HasFilters;

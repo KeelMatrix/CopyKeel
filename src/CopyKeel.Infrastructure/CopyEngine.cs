@@ -244,7 +244,9 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
     public void CheckBeforeApproval(SyncPlan plan)
     {
         recovery.CheckCapacity(plan.Backup);
-        CheckPlan(plan);
+        // The approval dialog shows the plan's space snapshot and disables
+        // approval when insufficient. Dry runs and execution check live space.
+        CheckPlan(plan, beforeApproval: true);
     }
 
     public bool CanRetry(RunReport report)
@@ -262,7 +264,7 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
         }
     }
 
-    private void CheckPlan(SyncPlan plan)
+    private void CheckPlan(SyncPlan plan, bool beforeApproval = false)
     {
         if (plan.Operations.IsDefaultOrEmpty)
             throw new ArgumentException("Select at least one operation.");
@@ -272,6 +274,8 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
         using var destination = WindowsFileSystem.Pin(plan.Backup);
         if (WindowsNative.IsReadOnlyVolume(destination.Handle))
             throw new SafetyException("The backup volume is read-only.");
+        if (beforeApproval)
+            return;
         var details = fileSystem.Details(plan.Backup);
         if (details.AvailableBytes < plan.Summary.Space.Peak)
             throw new IOException($"The backup needs {plan.Summary.Space.Peak:N0} bytes at peak. {details.AvailableBytes:N0} bytes are available.");

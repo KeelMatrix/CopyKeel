@@ -9,6 +9,9 @@ public readonly record struct ComparisonEntry(
     public bool IsDirectory => Original?.Reparse != true && Backup?.Reparse != true &&
         (Original?.IsDirectory == true || Backup?.IsDirectory == true);
     public bool KeepsBoth => Original?.Link is not null && Result.Action == ProposedAction.Update;
+    public bool CanVerifyFile => Scan != ScanState.Excluded && !IsDirectory &&
+        Original is { Reparse: false } && Backup is { Reparse: false } &&
+        (Result.Action is not (ProposedAction.Block or ProposedAction.Report) || Result.ReplacementRestricted);
     public bool Eligible => Result.Action is ProposedAction.Copy or ProposedAction.Update or ProposedAction.Prepare ||
         (Result.Action == ProposedAction.Review && Approved);
 }

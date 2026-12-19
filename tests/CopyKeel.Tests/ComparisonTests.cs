@@ -228,6 +228,27 @@ public sealed class ComparisonTests
         Assert.NotNull(plan.Operations.Single(op => op.RelativePath == "changed").Evidence);
     }
 
+    [Theory]
+    [InlineData("FAT32")]
+    [InlineData("exFAT")]
+    public void Read_only_verification_does_not_bypass_other_restrictions(string format)
+    {
+        var disk = new TestDisk();
+        var target = Target with { Volume = Target.Volume with { FileSystem = format } };
+        var changed = File with { LastWriteTicks = Now + TimeSpan.TicksPerMinute };
+        disk.Put(Source, "", new("allowed", changed), new("encrypted", changed with { Attributes = FileAttributes.Encrypted }),
+            new("CON", changed), new("link", changed with { Attributes = FileAttributes.ReparsePoint }), new("folder", Folder));
+        disk.Put(target, "", new("allowed", File), new("encrypted", File), new("CON", File), new("link", File), new("folder", File));
+        var service = new ComparisonService(disk);
+        var session = service.Compare(Source, target, new(), Control, new());
+        Assert.Equal("allowed", Assert.Single(session.Traverse().Select(session.Get), item => item.CanVerifyFile).Name);
+        service.Verify(session, session.Traverse(), Control, new());
+        Assert.Equal(2, disk.HashCount);
+        Assert.Equal(ComparisonStatus.ContentIdentical, Entry(session, "allowed").Result.Status);
+        Assert.Equal(4, session.Summarize()[ComparisonStatus.Conflict]);
+        Assert.Empty(PlanBuilder.Build(session, Guid.NewGuid(), new(), 4096).Operations);
+    }
+
     [Fact]
     public void Verifying_a_size_difference_rechecks_stamps_without_claiming_a_digest()
     {

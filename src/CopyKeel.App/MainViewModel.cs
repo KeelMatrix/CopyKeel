@@ -411,10 +411,8 @@ internal sealed partial class MainViewModel : Observable
         highlighted.Any(item => session!.Get(item.Id).CandidateCount > 0);
     private bool HasFolder() => HasHighlighted() && highlighted.Any(item =>
         session!.Get(item.Id) is { IsDirectory: true, Result.Action: not ProposedAction.Block, Scan: not ScanState.Excluded });
-    private bool CanVerifyHighlighted() => HasFolder() || HasHighlighted() && highlighted.Any(item =>
-        session!.Get(item.Id) is { Original.Reparse: false, Backup.Reparse: false, IsDirectory: false,
-            Scan: not ScanState.Excluded, Result.Action: not (ProposedAction.Block or ProposedAction.Report) });
-
+    private bool CanVerifyHighlighted() => HasFolder() || HasHighlighted() &&
+        highlighted.Any(item => session!.Get(item.Id).CanVerifyFile);
 
     public void Highlight(IEnumerable<ResultRow> items)
     {
