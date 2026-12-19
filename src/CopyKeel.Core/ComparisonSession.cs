@@ -287,23 +287,53 @@ public sealed class ComparisonSession
         }
     }
 
-    public void Exclude(int id)
+    public void Exclude(int id) => Exclude([Handle(id)]);
+
+    public void Exclude(IEnumerable<NodeHandle> targets)
     {
-        if (id == 0)
-            throw new ArgumentException("A comparison root cannot be excluded.");
-        var relative = GetPath(id);
-        if (Exclusions.IsReservedName(RelativePath.Name(relative)))
-            throw new SafetyException("Review the reserved storage name before excluding the entry.");
-        var rule = "/" + relative.Replace('\\', '/');
-        var rules = Options.Exclusions.Append(rule).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        var selected = new HashSet<int>();
+        foreach (var target in targets)
+        {
+            if (!Contains(target))
+                throw new StaleDataException("The comparison changed. Select the items again.");
+            if (target.Id == 0)
+                throw new ArgumentException("A comparison root cannot be excluded.");
+            var relative = GetPath(target.Id);
+            RelativePath.Validate(relative);
+            if (relative.Split('\\').Any(Exclusions.IsReservedName))
+                throw new SafetyException("Review the reserved storage name before excluding the entry.");
+            selected.Add(target.Id);
+        }
+        if (selected.Count == 0)
+            return;
+
+        // Validate the whole selection before an excluded folder can discard its children.
+        var roots = selected.Where(id =>
+        {
+            for (var parent = nodes[id].Parent; parent > 0; parent = nodes[parent].Parent)
+                if (selected.Contains(parent))
+                    return false;
+            return true;
+        }).ToArray();
+        var rules = Options.Exclusions.Concat(roots.Select(id => "/" + GetPath(id).Replace('\\', '/')))
+            .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
         _ = new Exclusions(rules);
         Options = Options with { Exclusions = rules };
-        var next = nodes[id].Next;
-        var item = Get(id);
-        Upsert(id, item.Parent, item.Name, item.Original, item.Backup,
-            new(ComparisonStatus.Excluded, ProposedAction.Skip), ScanState.Excluded);
-        At(id).Next = next;
-        Changed(id);
+        var parents = new HashSet<int>();
+        foreach (var id in roots)
+        {
+            var next = nodes[id].Next;
+            var item = Get(id);
+            Upsert(id, item.Parent, item.Name, item.Original, item.Backup,
+                new(ComparisonStatus.Excluded, ProposedAction.Skip), ScanState.Excluded);
+            At(id).Next = next;
+            Refresh(id);
+            for (var parent = item.Parent; parent >= 0 && parents.Add(parent); parent = nodes[parent].Parent) { }
+        }
+        foreach (var parent in parents.OrderByDescending(id => nodes[id].Depth))
+            Refresh(parent);
+        summary = null;
+        Revision++;
     }
 
     public void ApproveReview(int id)

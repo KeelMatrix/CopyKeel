@@ -1146,11 +1146,7 @@ internal sealed partial class MainViewModel : Observable
     {
         var current = session!;
         var targets = highlighted;
-        await Mutate(() =>
-        {
-            foreach (var handle in targets.Where(current.Contains))
-                current.Exclude(handle.Id);
-        });
+        await Mutate(() => current.Exclude(targets));
         comparison = current.Options;
         NotifyConfiguration();
         await RefreshRows(counts: true);
