@@ -52,7 +52,9 @@ internal sealed record Options(int Count, string Shape, int Changed, bool Real, 
         }
         if (shape is not ("mixed" or "deep" or "wide") || (!real && (copy || payload > 0 || large > 0)))
             throw new ArgumentException("Use shape mixed, deep, or wide. Physical payloads and copies require --real.");
-        if (copyKind is not ("mixed" or "new" or "replace") || (!copy && (versions || workers != 1 || copyKind != "mixed")))
+        if (copyKind == "verified" && (payload == 0 || large != 0))
+            throw new ArgumentException("Use --payload-kib above zero and omit --large-mib for verified replacements.");
+        if (copyKind is not ("mixed" or "new" or "replace" or "verified") || (!copy && (versions || workers != 1 || copyKind != "mixed")))
             throw new ArgumentException("Use mixed, new or replace for copy kind. Copy settings require --copy.");
         return new(count, shape, changed, real, payload, large, copy, copyKind, verification, versions, workers);
     }
@@ -76,7 +78,7 @@ internal static class Shape
     public static bool BackupMissing(int index, Options options) => options.CopyKind switch
     {
         "new" => BackupOlder(index, options.Changed),
-        "replace" => false,
+        "replace" or "verified" => false,
         _ => index % 100 < (options.Changed + 1) / 2
     };
     public static bool BackupOlder(int index, int changed) => index % 100 < changed;
@@ -189,13 +191,19 @@ internal sealed class PhysicalData : IDisposable
                 }
                 var left = System.IO.Path.Combine(originalFolder, Shape.Name(index));
                 var right = System.IO.Path.Combine(targetFolder, Shape.Name(index));
-                var length = data.Length * (index % 8) / 7;
+                var verified = options.CopyKind == "verified";
+                var length = verified ? data.Length : data.Length * (index % 8) / 7;
                 File.WriteAllBytes(left, data.AsSpan(0, length));
                 File.SetLastWriteTimeUtc(left, reference);
                 if (!Shape.BackupMissing(index, options))
                 {
-                    File.WriteAllBytes(right, Shape.BackupOlder(index, options.Changed) ? data.AsSpan(0, length / 2) : data.AsSpan(0, length));
-                    File.SetLastWriteTimeUtc(right, Shape.BackupOlder(index, options.Changed) ? reference.AddDays(-2) : reference);
+                    var changed = Shape.BackupOlder(index, options.Changed);
+                    if (verified && changed)
+                        data[0] ^= 1;
+                    File.WriteAllBytes(right, data.AsSpan(0, changed && !verified ? length / 2 : length));
+                    if (verified && changed)
+                        data[0] ^= 1;
+                    File.SetLastWriteTimeUtc(right, changed ? reference.AddDays(-2) : reference);
                 }
             }
             if (options.LargeMiB > 0)

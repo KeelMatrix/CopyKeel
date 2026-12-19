@@ -16,7 +16,7 @@ internal static class Program
         if (args.Contains("--help"))
         {
             Console.WriteLine("CopyKeel benchmark\n--count N --shape mixed|deep|wide --changed N --real --payload-kib N --large-mib N --copy");
-            Console.WriteLine("--copy-kind mixed|new|replace --verification basic|size|sha256 --versions --workers N");
+            Console.WriteLine("--copy-kind mixed|new|replace|verified --verification basic|size|sha256 --versions --workers N");
             return 0;
         }
 
@@ -74,7 +74,11 @@ internal static class Program
         Console.WriteLine($"{(state is null ? "simulated" : "physical")} {options.Shape}, {options.Count:N0} original entries, {options.Changed}% changed");
         var progress = new ProgressTracker();
         var scanner = new ComparisonService(disk);
-        var session = scanner.Compare(original, backup, new() { Depth = null }, control, progress, preview =>
+        var comparison = new ComparisonOptions
+        {
+            Depth = null, Mode = options.CopyKind == "verified" ? ComparisonMode.Strict : ComparisonMode.Fast
+        };
+        var session = scanner.Compare(original, backup, comparison, control, progress, preview =>
         {
             _ = preview.Children(0).Take(50).Select(id => (preview.Get(id), preview.GetPath(id))).ToArray();
             first = watch.Elapsed;
@@ -103,7 +107,7 @@ internal static class Program
             long cancelledAt = 0;
             try
             {
-                scanner.Compare(original, backup, new() { Depth = null }, new(cancellation.Token), new(), _ =>
+                scanner.Compare(original, backup, comparison, new(cancellation.Token), new(), _ =>
                 {
                     cancelledAt = Stopwatch.GetTimestamp();
                     cancellation.Cancel();
@@ -140,6 +144,10 @@ internal static class Program
                 {
                     Verification = options.Verification, PreserveVersions = options.Versions, Workers = options.Workers
                 }, windows.Details(backup).AllocationUnit);
+                if (options.CopyKind == "verified" && (plan.Summary.Replacements == 0 ||
+                    plan.Summary.Replacements != session.Traverse().Count(id =>
+                        session.Get(id).Result.Verification == VerificationState.Sha256Different)))
+                    throw new IOException("The fixture did not produce the requested verified replacements.");
                 var tracker = new ProgressTracker(plan, control: control);
                 var timings = new CopyTimings();
                 Console.WriteLine($"copy configuration: {options.CopyKind}, {options.Verification}, versions {options.Versions}, {options.Workers} workers");
