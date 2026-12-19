@@ -142,7 +142,7 @@ internal sealed partial class MainViewModel : Observable
         Add("NewProfile", _ => SaveProfile(true));
         Add("DeleteProfile", _ => DeleteProfile(), () => Idle && ActiveProfile is not null);
         Add("Rebind", _ => SaveProfile(false, rebind: true), () => Idle && ActiveProfile is not null);
-        Add("Import", _ => Import());
+        Add("Import", _ => dialogs.OpenProfile() is { } file ? ImportProfile(file) : Task.CompletedTask);
         Add("ExportProfile", _ => ExportProfile(), () => Idle && ActiveProfile is not null);
         Add("ToggleFolder", item => ToggleFolder(item as ResultRow), ResultsReady);
         Add("Previous", _ => ChangePage(-1), () => ResultsReady() && page > 0);
@@ -780,7 +780,6 @@ internal sealed partial class MainViewModel : Observable
         Profile? retainedProfile = null;
         var current = ActiveProfile;
         var interrupted = false;
-        Banner = null;
         try
         {
             await Track((operation, tracker) =>
@@ -818,6 +817,15 @@ internal sealed partial class MainViewModel : Observable
             foreach (var remaining in profiles.Skip(summaries.Count))
                 summaries.Add(new(remaining.Name, "Cancelled", "No complete results."));
         }
+        if (succeeded.Count != 0)
+        {
+            var now = DateTimeOffset.UtcNow;
+            var updated = profiles.Select(item => succeeded.Contains(item.Id) ? item with { LastCompared = now } : item).ToArray();
+            store.SaveProfiles(updated);
+            foreach (var item in updated.Where(item => succeeded.Contains(item.Id)))
+                PublishProfile(item);
+            retainedProfile = updated.Single(item => item.Id == retainedProfile!.Id);
+        }
         if (retained is not null)
         {
             ResultTab = 0;
@@ -836,9 +844,6 @@ internal sealed partial class MainViewModel : Observable
                 ? new(ComparisonTone.Yellow, "Comparison incomplete", "The comparison was cancelled before a profile finished.")
                 : ComparisonBanner.Failed("No saved profile could be compared. See the profile results for details.");
         }
-        foreach (var profile in profiles.Where(item => succeeded.Contains(item.Id)))
-            UpdateProfile(profile with { LastCompared = DateTimeOffset.UtcNow }, persist: false);
-        store.SaveProfiles(Profiles);
         Status = $"Compared {succeeded.Count:N0} of {profiles.Length:N0} profiles.";
         if (retainedProfile is not null)
             Status += $" Showing {retainedProfile.Name}.";
@@ -1351,7 +1356,19 @@ internal sealed partial class MainViewModel : Observable
         Status = $"Saved profile {name}.";
     }
 
-    private void UpdateProfile(Profile value, bool persist = true)
+    private void UpdateProfile(Profile value)
+    {
+        var candidates = Profiles.ToList();
+        var index = candidates.FindIndex(item => item.Id == value.Id);
+        if (index < 0)
+            candidates.Add(value);
+        else
+            candidates[index] = value;
+        store.SaveProfiles(candidates);
+        PublishProfile(value);
+    }
+
+    private void PublishProfile(Profile value)
     {
         var wasActive = ActiveProfile?.Id == value.Id;
         loadingProfile = true;
@@ -1367,8 +1384,6 @@ internal sealed partial class MainViewModel : Observable
                 activeProfile = value;
                 Notify(nameof(ActiveProfile));
             }
-            if (persist)
-                store.SaveProfiles(Profiles);
         }
         finally
         {
@@ -1381,18 +1396,16 @@ internal sealed partial class MainViewModel : Observable
         var profile = ActiveProfile!;
         if (dialogs.Confirm("Delete profile", $"Delete {profile.Name} from CopyKeel? Its backup files and versions stay on disk.", "Delete profile", defaultAction: false))
         {
+            store.SaveProfiles(Profiles.Where(item => item.Id != profile.Id));
             Profiles.Remove(profile);
             ActiveProfile = null;
-            store.SaveProfiles(Profiles);
             Status = $"Deleted profile {profile.Name}.";
         }
         return Task.CompletedTask;
     }
 
-    private async Task Import()
+    internal async Task ImportProfile(string file)
     {
-        if (dialogs.OpenProfile() is not { } file)
-            return;
         var imported = await Track((operation, tracker) => LocalState.Import(file), heading: "Importing profile");
         UpdateProfile(imported);
         ActiveProfile = imported;
