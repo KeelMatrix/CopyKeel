@@ -56,7 +56,7 @@ internal sealed record FilterChoice(string Label, ComparisonStatus? Status, bool
 internal sealed record DepthChoice(string Label, int? Depth, bool Custom = false);
 internal sealed record ComparisonModeChoice(ComparisonMode Value, string Label, string Description);
 
-internal sealed class ResultRow : Observable
+internal class ResultRow : Observable
 {
     private readonly bool flat;
     private readonly Action<ResultRow, bool> change;

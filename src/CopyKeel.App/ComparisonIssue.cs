@@ -4,9 +4,11 @@ namespace CopyKeel.App;
 
 internal sealed record ComparisonIssue(string Title, string NextStep, bool CanExclude = true)
 {
-    public static string Explain(string message)
+    public static string Explain(string message) => Explain(message, restoring: false);
+
+    public static string Explain(string message, bool restoring)
     {
-        if (WindowsFailure(message) is not { } issue)
+        if (WindowsFailure(message, restoring) is not { } issue)
             return message;
 
         // WindowsIOException appends the failed operation and the localized OS error.
@@ -17,7 +19,7 @@ internal sealed record ComparisonIssue(string Title, string NextStep, bool CanEx
         return $"{issue.Title} {issue.NextStep}\n{context}";
     }
 
-    private static ComparisonIssue? WindowsFailure(string? message)
+    private static ComparisonIssue? WindowsFailure(string? message, bool restoring = false)
     {
         const string marker = "(Windows error ";
         if (message is null || !message.EndsWith(").", StringComparison.Ordinal))
@@ -29,10 +31,13 @@ internal sealed record ComparisonIssue(string Title, string NextStep, bool CanEx
         {
             2 or 3 => new("Windows could not find this item.", "Check the folder locations and compare again."),
             5 => new("Windows denied access to this item.",
+                restoring ? "Check that you can read the backup and write to the restore folder. Then compare again." :
                 "Check that you can read the original and write to the backup. Ask the folder owner for access if needed, then compare again."),
             32 or 33 => new("Another app is using this item.", "Close the file or the app using it, then compare again."),
             15 or 21 or 55 or 433 or 1006 or 1110 or 1167 => new("The drive is unavailable.",
                 "Reconnect the drive, check that it opens in Explorer, then compare again."),
+            19 when restoring => new("The restore drive is write-protected.", "Unlock it or choose a different restore folder."),
+            39 or 112 when restoring => new("There is too little free space.", "Choose fewer files or another restore drive."),
             19 => new("The backup drive is write-protected.", "Unlock it or choose another backup drive."),
             39 or 112 => new("There is too little free space.", "Free up space on the drive or choose a larger backup drive."),
             206 => new("The full path is too long for this operation.", "Shorten a folder name or choose a location closer to the drive root."),
