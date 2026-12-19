@@ -147,28 +147,61 @@ public sealed class VersionVault
         WindowsNative.DeleteOwned(metadata);
     }
 
+    // Reopen the verified vault after approval and keep the selected files stable through execution.
+    public IDisposable PinForTransfer(Endpoint backup, SavedVersion version) => new TransferSource(backup, version);
+
+    private sealed class TransferSource : IDisposable
+    {
+        private readonly WindowsFileSystem.DirectoryLease folder;
+        private readonly SafeFileHandle? file;
+        private readonly SafeFileHandle? metadata;
+        public Endpoint Input { get; }
+        public FileStamp Stamp { get; }
+
+        public TransferSource(Endpoint backup, SavedVersion version)
+        {
+            Validate(version.Key, version.RelativePath);
+            folder = PinExisting(backup, version.Key);
+            try
+            {
+                PlannedPaths.Require(folder, version.Folder, version.RelativePath);
+                file = WindowsFileSystem.OpenFile(folder, DataName, WindowsNative.GenericRead, FileShare.Read);
+                metadata = WindowsFileSystem.OpenFile(folder, MetadataName, WindowsNative.GenericRead, FileShare.Read);
+                if (file is null || metadata is null || !version.Metadata.Matches(WindowsNative.Inspect(metadata)))
+                    throw new StaleDataException("The selected version or its metadata is missing or changed.");
+                var info = WindowsNative.Inspect(file);
+                if (!version.Data.Matches(info))
+                    throw new StaleDataException("The selected version changed. Refresh the version browser.");
+                Stamp = info.Stamp;
+                var canonical = folder.Canonical;
+                Input = new(canonical, canonical, backup.Volume, canonical[(backup.Volume.Id.Length + 1)..],
+                    WindowsNative.Inspect(folder.Handle).Identity.Id);
+            }
+            catch
+            {
+                Dispose();
+                throw;
+            }
+        }
+
+        public void Dispose()
+        {
+            metadata?.Dispose();
+            file?.Dispose();
+            folder.Dispose();
+        }
+    }
+
     public SyncPlan PrepareTransfer(Endpoint backup, SavedVersion version, Endpoint target, string relativeTarget,
         bool restore, CopyOptions options)
     {
-        Validate(version.Key, version.RelativePath);
         RelativePath.Validate(relativeTarget);
         if (restore && (target.Volume != backup.Volume || target.RootId != backup.RootId ||
             !string.Equals(relativeTarget, version.RelativePath, StringComparison.Ordinal)))
             throw new SafetyException("A version can only be restored to its relative path in the approved backup.");
         if (relativeTarget.Split('\\').Any(Exclusions.IsReservedName))
             throw new SafetyException("Version transfers cannot target CopyKeel-managed storage.");
-        using var folder = PinExisting(backup, version.Key);
-        PlannedPaths.Require(folder, version.Folder, version.RelativePath);
-        using var file = WindowsFileSystem.OpenFile(folder, DataName, WindowsNative.GenericRead, FileShare.Read);
-        using var metadata = WindowsFileSystem.OpenFile(folder, MetadataName, WindowsNative.GenericRead, FileShare.Read);
-        if (file is null || metadata is null || !version.Metadata.Matches(WindowsNative.Inspect(metadata)))
-            throw new StaleDataException("The selected version or its metadata is missing or changed.");
-        var stamp = WindowsNative.Inspect(file);
-        if (!version.Data.Matches(stamp))
-            throw new StaleDataException("The selected version changed. Refresh the version browser.");
-        var canonical = folder.Canonical;
-        var input = new Endpoint(canonical, canonical, backup.Volume, canonical[(backup.Volume.Id.Length + 1)..],
-            WindowsNative.Inspect(folder.Handle).Identity.Id);
+        using var source = new TransferSource(backup, version);
 
         var missing = new List<string>();
         var parent = RelativePath.Parent(relativeTarget);
@@ -199,8 +232,8 @@ public sealed class VersionVault
             throw new SafetyException("Choose a new filename for the exported version.");
         missing.Reverse();
         var details = new WindowsFileSystem().Details(target);
-        return PlanBuilder.ArchiveTransfer(input, target, version.Key.Profile, DataName, relativeTarget,
-            stamp.Stamp, expected, missing, options with { PreserveVersions = restore && expected.HasValue }, details.AllocationUnit,
+        return PlanBuilder.ArchiveTransfer(source.Input, target, version.Key.Profile, DataName, relativeTarget,
+            source.Stamp, expected, missing, options with { PreserveVersions = restore && expected.HasValue }, details.AllocationUnit,
             existingTargetParent, details.AvailableBytes);
     }
 

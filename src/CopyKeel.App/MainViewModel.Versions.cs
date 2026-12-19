@@ -73,11 +73,11 @@ internal sealed partial class MainViewModel
         if (profile != ActiveProfile)
             throw new StaleDataException("The selected profile changed during review. Open saved versions again.");
         sources = ProtectedOriginals(profile.OriginalPath);
-        await Track((operation, _) =>
+        using var selected = await Track((operation, _) =>
         {
             CheckDestination(approved.Backup, operation);
-            return true;
-        }, heading: "Rechecking the destination");
+            return versions.PinForTransfer(backup, version);
+        }, heading: "Rechecking version and destination");
         var approval = approved.ApproveArchiveTransfer();
         if (restore)
             ClearSession();

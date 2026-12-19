@@ -127,6 +127,43 @@ public sealed partial class DesktopTests
     });
 
     [Fact]
+    public Task Version_export_rechecks_ownership_after_approval() => Scenario(async test =>
+    {
+        var (profile, backup, version) = CreateVersion(test);
+        test.Model.Profiles.Add(profile);
+        test.Model.ActiveProfile = profile;
+        var destination = Path.Combine(test.Root, "export.txt");
+        var approve = InspectDialog(test.Window, "PlanReview", dialog =>
+        {
+            File.WriteAllText(Path.Combine(test.Root, ".CopyKeel", "owner.v1"), "{}");
+            Click(ById<Button>(dialog, "ApprovePlan"));
+        });
+        await Assert.ThrowsAsync<SafetyException>(() => test.Model.TransferVersion(backup, version, destination));
+        await approve;
+        Assert.False(File.Exists(destination));
+    });
+
+    [Fact]
+    public Task Version_restore_with_accessible_original_keeps_the_replaced_backup() => Scenario(async test =>
+    {
+        var (profile, backup, version) = CreateVersion(test);
+        test.Model.Profiles.Add(profile);
+        test.Model.ActiveProfile = profile;
+        await DriveDialogs(Application.Current, test.Model, "Versions",
+            ("Versions", dialog =>
+            {
+                var grid = ById<DataGrid>(dialog, "DialogList");
+                grid.SelectedItem = grid.Items[0];
+                Click(ById<Button>(dialog, "RestoreVersion"));
+            }),
+            ("PlanReview", dialog => Click(ById<Button>(dialog, "ApprovePlan"))),
+            ("Versions", dialog => Assert.Equal(2, ById<DataGrid>(dialog, "DialogList").Items.Count)));
+        Assert.Equal("previous", File.ReadAllText(Path.Combine(test.Target, version.RelativePath)));
+        Assert.Equal("replacement", File.ReadAllText(Path.Combine(test.Source, version.RelativePath)));
+        Assert.Equal(2, new VersionVault().List(backup, profile.Id).Versions.Count);
+    });
+
+    [Fact]
     public Task Version_browser_rejects_a_different_backup_volume() => Scenario(async test =>
     {
         var (profile, backup, _) = CreateVersion(test);
