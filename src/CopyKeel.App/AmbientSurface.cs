@@ -9,8 +9,7 @@ internal sealed class AmbientSurface : FrameworkElement
 {
     private readonly DrawingVisual drawing = new();
     private readonly Point[] points = new Point[AmbientPattern.Samples + 1];
-    private readonly IList<Point> closedTail;
-    private readonly IList<Point> openTail;
+    private readonly IList<Point> tail;
     private readonly Pen[] pens = new Pen[AmbientPattern.Strands];
     private (int Palette, double Step, bool Dark)? cached;
 
@@ -18,8 +17,7 @@ internal sealed class AmbientSurface : FrameworkElement
     {
         IsHitTestVisible = false;
         AddVisualChild(drawing);
-        closedTail = new ArraySegment<Point>(points, 1, AmbientPattern.Samples - 1);
-        openTail = new ArraySegment<Point>(points, 1, AmbientPattern.Samples);
+        tail = new ArraySegment<Point>(points, 1, AmbientPattern.Samples);
     }
 
     protected override int VisualChildrenCount => 1;
@@ -53,11 +51,19 @@ internal sealed class AmbientSurface : FrameworkElement
         for (var i = 0; i < pens.Length; i++)
         {
             pattern.Trace(frame, i, points);
+            if (closed)
+                points[^1] = points[0];
+            // Each pair of samples defines a quadratic arc. Fit the control
+            // point so that the arc passes exactly through the middle sample.
+            // Using 120 points avoids a second WPF geometry buffer per strand.
+            for (var j = 1; j < points.Length; j += 2)
+                points[j] = new Point(2 * points[j].X - (points[j - 1].X + points[j + 1].X) / 2,
+                    2 * points[j].Y - (points[j - 1].Y + points[j + 1].Y) / 2);
             var geometry = new StreamGeometry();
             using (var path = geometry.Open())
             {
                 path.BeginFigure(points[0], false, closed);
-                path.PolyLineTo(closed ? closedTail : openTail, true, true);
+                path.PolyQuadraticBezierTo(tail, true, true);
             }
             geometry.Freeze();
             context.DrawGeometry(null, pens[i], geometry);

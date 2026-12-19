@@ -8,8 +8,8 @@ internal enum AmbientDesign { Weave, Tide, Bloom }
 // harmonics keep the two sculptures closed at the seam for every frame.
 internal sealed class AmbientPattern
 {
-    internal const int Strands = 32;
-    internal const int Samples = 192;
+    internal const int Strands = 28;
+    internal const int Samples = 120;
     private static readonly Sample[] angles = MakeAngles();
 
     private readonly record struct Wave(double Sin, double Cos)

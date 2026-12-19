@@ -17,7 +17,7 @@ internal sealed partial class AmbientOverlay : Canvas
         new PropertyMetadata(null, (sender, _) => ((AmbientOverlay)sender).Redraw()));
 
     private readonly DispatcherTimer timer = new(DispatcherPriority.Background);
-    private readonly AmbientCadence cadence = new();
+    private readonly AmbientCadence cadence = new(RenderCapability.Tier >> 16);
     private AmbientPattern pattern = new(AmbientDesign.Weave, Random.Shared.Next(), 0);
     private AmbientPlayback preference = AmbientPlayback.Playing;
     private bool motionAllowed;
@@ -325,7 +325,15 @@ internal sealed partial class AmbientOverlay : Canvas
 internal sealed class AmbientCadence
 {
     private static readonly int[] intervals = [42, 63, 96, 150];
+    private readonly int fastest;
     private int level, slow, steady;
+
+    internal AmbientCadence(int renderTier)
+    {
+        // Software rasterization costs considerably more than submission.
+        fastest = level = Math.Clamp(2 - renderTier, 0, 2);
+    }
+
     internal TimeSpan Interval => TimeSpan.FromMilliseconds(intervals[level]);
 
     internal void Observe(TimeSpan gap, double submissionMilliseconds)
@@ -342,7 +350,7 @@ internal sealed class AmbientCadence
         else
         {
             slow = Math.Max(slow - 1, 0);
-            if (level > 0 && ++steady >= 80)
+            if (level > fastest && ++steady >= 80)
             {
                 level--;
                 steady = 0;

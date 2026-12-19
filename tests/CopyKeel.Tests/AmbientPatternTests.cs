@@ -46,14 +46,39 @@ public sealed class AmbientPatternTests
         }
     }
 
-    [Theory]
-    [InlineData(1.0, 3.0)]
-    [InlineData(2.2, 0.4)]
-    public void Cadence_backs_off_only_under_sustained_pressure_and_recovers(double delay, double cost)
+    [Fact]
+    public void Colors_stay_translucent_and_crossfade_smoothly_across_palette_boundaries()
     {
-        var cadence = new AmbientCadence();
+        foreach (var dark in new[] { false, true })
+        for (var palette = 0; palette < AmbientColors.Count; palette++)
+        for (var i = 0; i < AmbientPattern.Strands; i++)
+        {
+            var u = i / (AmbientPattern.Strands - 1d);
+            var previous = AmbientColors.At(palette, 0, u, dark);
+            Assert.InRange((int)previous.A, 1, 254);
+            Assert.NotEqual(previous, AmbientColors.At(palette, 0, u, !dark));
+            for (var t = 0.5; t <= 54; t += 0.5)
+            {
+                var next = AmbientColors.At(palette, t, u, dark);
+                Assert.True(Math.Abs(next.R - previous.R) <= 4 &&
+                            Math.Abs(next.G - previous.G) <= 4 &&
+                            Math.Abs(next.B - previous.B) <= 4);
+                previous = next;
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData(2, 1.0, 3.0)]
+    [InlineData(2, 2.2, 0.4)]
+    [InlineData(0, 1.0, 3.0)]
+    public void Cadence_backs_off_only_under_sustained_pressure_and_recovers(int tier, double delay, double cost)
+    {
+        var cadence = new AmbientCadence(tier);
         var initial = cadence.Interval;
         Assert.True(initial.TotalSeconds >= 1d / 24);
+        if (tier == 0)
+            Assert.True(initial > new AmbientCadence(2).Interval);
         cadence.Observe(initial * delay, cost);
         Assert.Equal(initial, cadence.Interval);
         for (var i = 0; i < 24; i++)
