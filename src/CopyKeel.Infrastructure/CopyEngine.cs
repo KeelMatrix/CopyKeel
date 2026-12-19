@@ -18,7 +18,26 @@ public sealed record RunReport(SyncPlan Plan, ImmutableArray<RunStatus> Results,
     public bool Successful => !Interrupted && Results.All(result => result == RunStatus.Completed) &&
         ErrorCount == 0;
 
-    public bool IsRetryable(int index) => Results[index] is RunStatus.Pending or RunStatus.Failed or RunStatus.Skipped;
+    public bool IsRetryable(int index) => !DryRun && !Plan.IsArchiveTransfer &&
+        Results[index] is RunStatus.Pending or RunStatus.Failed or RunStatus.Skipped;
+
+    // Evaluate once on the worker. Command requery must never walk a large result set.
+    public bool HasRetryCandidates()
+    {
+        var found = false;
+        for (var index = 0; index < Results.Length; index++)
+        {
+            if (Results[index] is RunStatus.RecoveryRequired or RunStatus.CompletedRecoveryPending)
+                return false;
+            if (!IsRetryable(index))
+                continue;
+            var parent = Plan.Operations[index].ParentOperation;
+            if (parent >= 0 && !IsRetryable(parent) && !CreatedDirectories.ContainsKey(parent))
+                return false;
+            found = true;
+        }
+        return found;
+    }
 
     public string Outcome => Results.Any(status => status is RunStatus.CompletedRecoveryPending or RunStatus.RecoveryRequired)
         ? "Recovery required" : Interrupted ? "Interrupted" : Successful ? "Completed" :
@@ -216,6 +235,27 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
         var result = run.Report(interrupted, created);
         run.Progress.Finish(result.Successful);
         return result;
+    }
+
+    public void CheckBeforeApproval(SyncPlan plan)
+    {
+        recovery.CheckCapacity(plan.Backup);
+        CheckPlan(plan);
+    }
+
+    public bool CanRetry(RunReport report)
+    {
+        if (!report.HasRetryCandidates())
+            return false;
+        try
+        {
+            recovery.CheckCapacity(report.Plan.Backup);
+            return true;
+        }
+        catch (Exception failure) when (Expected(failure))
+        {
+            return false;
+        }
     }
 
     private void CheckPlan(SyncPlan plan)

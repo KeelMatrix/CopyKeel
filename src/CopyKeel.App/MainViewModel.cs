@@ -34,6 +34,7 @@ internal sealed partial class MainViewModel : Observable
     private CopyProgressDisplay? copyProgress;
     private ComparisonSession? session;
     private RunReport? lastReport;
+    private bool retryAvailable;
     private Profile? activeProfile;
     private ComparisonOptions comparison = new();
     private CopyOptions copy = new();
@@ -47,6 +48,7 @@ internal sealed partial class MainViewModel : Observable
     private bool loadingProfile;
     private bool backupTouched;
     private string? displayedProfileBackup;
+    private long hiddenSelection;
     private long resultRevision = -1;
     private long summaryRevision = -1;
     private bool displayedFlat;
@@ -105,8 +107,10 @@ internal sealed partial class MainViewModel : Observable
             async (_, _) =>
             {
                 filterTimer!.Stop();
-                if (Idle)
+                if (Idle && projectionDirty)
                     await Safe(RefreshRows(resetPage: true));
+                else if (projectionDirty)
+                    filterTimer.Start();
             }, dispatcher);
         filterTimer.Stop();
         volumeTimer = new DispatcherTimer(TimeSpan.FromMilliseconds(450), DispatcherPriority.Background,
@@ -133,38 +137,36 @@ internal sealed partial class MainViewModel : Observable
         Add("Rebind", _ => SaveProfile(false, rebind: true), () => Idle && ActiveProfile is not null);
         Add("Import", _ => Import());
         Add("ExportProfile", _ => ExportProfile(), () => Idle && ActiveProfile is not null);
-        Add("ToggleFolder", item => ToggleFolder(item as ResultRow));
-        Add("Previous", _ => ChangePage(-1), () => Idle && page > 0);
-        Add("Next", _ => ChangePage(1), () => Idle && page + 1 < PageCount);
-        Add("SelectFiltered", _ => SelectFiltered(true), HasSession);
-        Add("ClearFiltered", _ => SelectFiltered(false), HasSession);
-        Add("Invert", _ => SelectFiltered(null), HasSession);
-        Add("SelectStatus", _ => SelectStatus(), HasSession);
-        Add("SelectRows", _ => SelectHighlighted(true), HasSession);
-        Add("ClearRows", _ => SelectHighlighted(false), HasSession);
-        Add("ToggleRows", _ => SelectHighlighted(null), HasSession);
-        Add("Immediate", _ => OnDemand("immediate"), HasSession);
-        Add("Extend", _ => OnDemand("extend"), HasSession);
-        Add("Recursive", _ => OnDemand("recursive"), HasSession);
-        Add("Rescan", _ => OnDemand("rescan"), HasSession);
-        Add("Verify", _ => OnDemand("verify"), HasSession);
+        Add("ToggleFolder", item => ToggleFolder(item as ResultRow), ResultsReady);
+        Add("Previous", _ => ChangePage(-1), () => ResultsReady() && page > 0);
+        Add("Next", _ => ChangePage(1), () => ResultsReady() && page + 1 < PageCount);
+        Add("SelectFiltered", _ => SelectFiltered(true), CanSelectMatching);
+        Add("ClearFiltered", _ => SelectFiltered(false), CanSelectMatching);
+        Add("Invert", _ => SelectFiltered(null), CanSelectMatching);
+        Add("SelectRows", _ => SelectHighlighted(true), CanPickHighlighted);
+        Add("ClearRows", _ => SelectHighlighted(false), CanPickHighlighted);
+        Add("ToggleRows", _ => SelectHighlighted(null), CanPickHighlighted);
+        Add("Immediate", _ => OnDemand("immediate"), HasFolder);
+        Add("Extend", _ => OnDemand("extend"), HasFolder);
+        Add("Recursive", _ => OnDemand("recursive"), HasFolder);
+        Add("Rescan", _ => OnDemand("rescan"), HasHighlighted);
+        Add("Verify", _ => OnDemand("verify"), CanVerifyHighlighted);
         Add("VerifyProfile", _ => Compare(integrity: true));
-        Add("Prepare", _ => OnDemand("prepare"), HasSession);
-        Add("Exclude", _ => ExcludeRows(), HasSession);
+        Add("Prepare", _ => OnDemand("prepare"), () => !sessionApplied && HasFolder());
+        Add("Exclude", _ => ExcludeRows(), () => !sessionApplied && HasHighlighted() && highlighted.All(item => item.Id != 0));
         Add("ShowIssues", _ => ShowIssues(), () => HasSession() && Banner?.HasReviewItems == true);
-        Add("ReviewIssue", _ => ReviewIssue(), () => HasSession() && HasHighlightedIssue);
-        Add("ReviewRow", item => ReviewIssue(item as ResultRow), HasSession);
-        Add("Review", _ => ApproveRows(), () => HasSession() && highlighted.Any(handle => session!.Contains(handle) &&
-            session.Get(handle.Id).Result.Action == ProposedAction.Review));
-        Add("OriginalExplorer", _ => Explorer(false), HasSession);
-        Add("BackupExplorer", _ => Explorer(true), HasSession);
+        Add("ReviewIssue", _ => ReviewIssue(), () => CanEditResults() && HasHighlightedIssue);
+        Add("ReviewRow", item => ReviewIssue(item as ResultRow), CanEditResults);
+        Add("Review", _ => ApproveRows(), () => CanEditResults() && highlighted.Any(handle => session!.Contains(handle) &&
+            session.Get(handle.Id) is { Approved: false, Result.Action: ProposedAction.Review }));
+        Add("OriginalExplorer", _ => Explorer(false), HasHighlighted);
+        Add("BackupExplorer", _ => Explorer(true), HasHighlighted);
         Add("DryRun", _ => Apply(dry: true), CanApply);
         Add("Apply", _ => Apply(dry: false), CanApply);
         Add("Pause", _ => Pause(), () => Busy && control is not null && cancel?.IsCancellationRequested == false);
         Add("Cancel", _ => Cancel(), () => Busy && cancel?.IsCancellationRequested == false);
-        Add("Retry", _ => Apply(dry: false, retry: true), () => HasSession() &&
-            lastReport is { DryRun: false, Successful: false } && lastReport.Plan.Matches(session!));
-        Add("Report", _ => ExportReport(), () => Idle && (session is not null || lastReport is not null));
+        Add("Retry", _ => Apply(dry: false, retry: true), () => CanRetry);
+        Add("Report", _ => ExportReport(), () => Idle && CanExport);
         Add("Versions", _ => ViewVersions(), () => Idle && ActiveProfile is not null);
         Add("Recovery", _ => ReviewRecovery());
         Add("Rename", _ => Advisory(duplicates: false), HasSession);
@@ -280,13 +282,14 @@ internal sealed partial class MainViewModel : Observable
     {
         Notify(nameof(OptionsText));
         Notify(nameof(IsModified));
+        Notify(nameof(CanRetry));
         Notify(nameof(ProfileState));
         Notify(nameof(DepthExplanation));
         NotifyLayout();
         CommandManager.InvalidateRequerySuggested();
     }
 
-    public ComparisonMode Mode    public ComparisonMode Mode { get => mode; set { if (Set(ref mode, value)) ConfigurationChanged(); } }
+    public ComparisonMode Mode { get => mode; set { if (Set(ref mode, value)) ConfigurationChanged(); } }
     public string OriginalPath { get => originalPath; set { if (Set(ref originalPath, value)) { ConfigurationChanged(); ScheduleVolume(); } } }
     public string BackupPath
     {
@@ -351,22 +354,62 @@ internal sealed partial class MainViewModel : Observable
     public string ProgressPath { get => progressPath; private set => Set(ref progressPath, value); }
     public string PauseLabel => control?.IsPaused == true ? "Resume" : "Pause";
     public string PageLabel => $"{(resultIds.Length == 0 ? 0 : page + 1):N0} / {PageCount:N0} · {resultIds.LongLength:N0} rows";
-    public IReadOnlyList<ResultRow> Rows { get => rows; private set => Set(ref rows, value); }
-    public IReadOnlyList<RunIssue> Issues { get; private set; } = [];
+    private readonly HashSet<ResultRow> visible = [];
+    public IReadOnlyList<ResultRow> Rows
+    {
+        get => rows;
+        private set
+        {
+            visible.Clear();
+            visible.UnionWith(value);
+            Set(ref rows, value);
+            NotifyLayout();
+        }
+    }
+    public IReadOnlyList<ReportIssue> Issues { get; private set; } = [];
     public string ReportSummary { get; private set; } = "Run a dry run or backup to see its results.";
-    public int ResultTab { get => resultTab; set => Set(ref resultTab, value); }
+    public bool CanRetry => HasSession() && sessionApplied && retryAvailable && lastReport is { } report &&
+        report.Plan.Matches(session!) && report.Plan.Options == copy && report.Plan.ProfileId == (ActiveProfile?.Id ?? adhoc);
+    public bool CanExport => ResultTab switch { 0 => session is not null, 1 => lastReport is not null, _ => false };
+    public int ResultTab
+    {
+        get => resultTab;
+        set
+        {
+            if (Set(ref resultTab, value))
+            {
+                NotifyLayout();
+                Notify(nameof(CanExport));
+                CommandManager.InvalidateRequerySuggested();
+            }
+        }
+    }
     public AppSettings Settings => settings;
-    public bool HasHighlightedIssue => session is { } current && highlighted.Length > 0 && current.Contains(highlighted[0]) &&
+    public bool HasHighlightedIssue => CanEditResults() && session is { } current && highlighted.Length > 0 && current.Contains(highlighted[0]) &&
         ResultQuery.NeedsAttention(current.Get(highlighted[0].Id).Result.Status);
 
     private int PageCount => (int)((resultIds.LongLength + settings.PageSize - 1) / settings.PageSize);
     private bool HasSession() => Idle && session is not null;
-    private bool CanApply() => HasSession() && !sessionApplied && session!.Get(0).SelectedCount > 0;
+    public bool IsApplied => sessionApplied;
+    private bool ResultsReady() => HasSession() && !projectionDirty && resultRevision == session!.Revision;
+    private bool CanEditResults() => ResultsReady() && !sessionApplied;
+    private bool CanSelectMatching() => CanEditResults() && resultIds.Length > 0;
+    private bool CanApply() => CanEditResults() && session!.Get(0).SelectedCount > 0;
+    private bool HasHighlighted() => ResultsReady() && highlighted.Length > 0 && highlighted.All(session!.Contains);
+    private bool CanPickHighlighted() => !sessionApplied && HasHighlighted() &&
+        highlighted.Any(item => session!.Get(item.Id).CandidateCount > 0);
+    private bool HasFolder() => HasHighlighted() && highlighted.Any(item =>
+        session!.Get(item.Id) is { IsDirectory: true, Result.Action: not ProposedAction.Block, Scan: not ScanState.Excluded });
+    private bool CanVerifyHighlighted() => HasFolder() || HasHighlighted() && highlighted.Any(item =>
+        session!.Get(item.Id) is { Original.Reparse: false, Backup.Reparse: false, IsDirectory: false });
+
+
     public void Highlight(IEnumerable<ResultRow> items)
     {
         if (Idle && session is { } current)
         {
-            highlighted = items.Where(item => Matches(current, item)).Select(item => item.Handle).ToArray();
+            highlighted = items.Where(item => Matches(current, item) && visible.Contains(item)).Select(item => item.Handle).ToArray();
+            NotifyLayout();
             Notify(nameof(HasHighlightedIssue));
             CommandManager.InvalidateRequerySuggested();
         }
@@ -405,16 +448,23 @@ internal sealed partial class MainViewModel : Observable
 
     private void ClearSession()
     {
+        filterTimer.Stop();
         projectionCancel?.Cancel();
+        projectionDirty = false;
+        page = 0;
+        hiddenSelection = 0;
         session = null;
+        Notify(nameof(CanExport));
         sessionApplied = false;
+        Notify(nameof(IsApplied));
+        Notify(nameof(CanRetry));
         expanded.Clear();
         resultIds = [];
         resultRevision = summaryRevision = -1;
         Rows = [];
         highlighted = [];
         Notify(nameof(HasHighlightedIssue));
-        Summary = "Compare the selected folders to review proposed changes.";
+        Summary = "";
         Banner = null;
         comparisonInterrupted = false;
         Selection = "No changes selected";
@@ -424,7 +474,9 @@ internal sealed partial class MainViewModel : Observable
 
     private void ScheduleFilter()
     {
-        projectionDirty = true;
+        projectionDirty = session is not null;
+        NotifyLayout();
+        CommandManager.InvalidateRequerySuggested();
         projectionCancel?.Cancel();
         filterTimer.Stop();
         filterTimer.Start();
@@ -590,10 +642,10 @@ internal sealed partial class MainViewModel : Observable
                 {
                     var preview = partial.Children(0).Take(100).Select(id =>
                         new ResultRow(partial.Get(id), partial.GetPath(id), partial.Identity, partial.Handle(id), partial.Revision,
-                            false, false, _ => { })).ToArray();
+                            false, false, (_, _) => { })).ToArray();
                     _ = dispatcher.BeginInvoke(DispatcherPriority.Background, () =>
                     {
-                        if (Busy && session is null)
+                        if (ReferenceEquals(operation, control) && session is null)
                             Rows = preview;
                     });
                 });
@@ -641,36 +693,52 @@ internal sealed partial class MainViewModel : Observable
 
     private async Task FreshBackup()
     {
-        if (dialogs.FreshBackup(OriginalPath, BackupPath) is not { } paths)
-            return;
-        var options = comparison with { Depth = null, Exclusions = [], ExcludeHidden = false, ExcludeSystem = false };
-        var copyOptions = copy with { PreserveVersions = false };
-        var prepared = await Track((operation, tracker) =>
+        var original = OriginalPath;
+        var parent = BackupPath;
+        string? feedback = null;
+        while (dialogs.FreshBackup(original, parent, feedback) is { } paths)
         {
-            tracker.Observe(OperationPhase.Discovering, paths.Original);
-            if (!Path.IsPathFullyQualified(paths.Original))
-                throw new ArgumentException("Choose an absolute original file or folder path.");
-            var item = Path.TrimEndingDirectorySeparator(Path.GetFullPath(paths.Original));
-            var sourceFolder = Path.GetDirectoryName(item)
-                ?? throw new ArgumentException("To back up a whole drive, use the regular Compare workflow.");
-            var source = disk.Identify(sourceFolder);
-            var backup = disk.Identify(paths.BackupParent);
-            WindowsFileSystem.ValidateRoots(source, backup);
-            var fresh = comparisonService.CompareNewItem(source, backup, Path.GetFileName(item), options, operation, tracker);
-            var summary = fresh.Summarize(operation.Token);
-            if (!summary.Complete || summary[ComparisonStatus.Conflict] > 0 || summary[ComparisonStatus.Error] > 0 ||
-                summary[ComparisonStatus.Excluded] > 0)
-                throw new SafetyException("Some items could not be included in a complete fresh backup. Use Compare to review the original and backup folders.");
-            var plan = PlanBuilder.Build(fresh, adhoc, copyOptions, disk.Details(backup).AllocationUnit, operation.Token);
-            return (Session: fresh, Plan: plan, Name: Path.GetFileName(item));
-        });
-        if (prepared.Plan.Operations.IsDefaultOrEmpty)
-            throw new ArgumentException("The selected item could not be included in a backup.");
-        if (!dialogs.ConfirmPlan(prepared.Plan, out var approved, freshItem: prepared.Name))
+            original = paths.Original;
+            parent = paths.BackupParent;
+            (ComparisonSession Session, SyncPlan Plan, string Name) prepared;
+            try
+            {
+                var options = comparison with { Depth = null, Mode = Mode, Exclusions = [], ExcludeHidden = false, ExcludeSystem = false };
+                var copyOptions = copy with { PreserveVersions = false };
+                prepared = await Track((operation, tracker) =>
+                {
+                    tracker.Observe(OperationPhase.Discovering, original);
+                    if (!Path.IsPathFullyQualified(original))
+                        throw new ArgumentException("Choose an absolute original file or folder path.");
+                    var item = Path.TrimEndingDirectorySeparator(Path.GetFullPath(original));
+                    var sourceFolder = Path.GetDirectoryName(item)
+                        ?? throw new ArgumentException("To back up a whole drive, use the regular Compare workflow.");
+                    var source = disk.Identify(sourceFolder);
+                    var backup = disk.Identify(parent);
+                    WindowsFileSystem.ValidateRoots(source, backup);
+                    var fresh = comparisonService.CompareNewItem(source, backup, Path.GetFileName(item), options, operation, tracker);
+                    var summary = fresh.Summarize(operation.Token);
+                    if (!summary.Complete || summary[ComparisonStatus.Conflict] > 0 || summary[ComparisonStatus.Error] > 0 ||
+                        summary[ComparisonStatus.Excluded] > 0)
+                        throw new SafetyException("Some items could not be included. Use Compare to review the original and backup folders.");
+                    var details = disk.Details(backup);
+                    var plan = PlanBuilder.Build(fresh, adhoc, copyOptions, details.AllocationUnit, operation.Token, details.AvailableBytes);
+                    engine.CheckBeforeApproval(plan);
+                    return (fresh, plan, Path.GetFileName(item));
+                });
+            }
+            catch (Exception failure) when (IsLocationError(failure))
+            {
+                feedback = ComparisonIssue.Explain(failure.Message);
+                continue;
+            }
+            if (await dialogs.ConfirmPlan(prepared.Plan, freshItem: prepared.Name) is not { } approved)
+                return;
+            var approval = approved.Approve(prepared.Session);
+            ClearSession();
+            await RunPlan(approved, approval, prepared.Name);
             return;
-        var approval = approved.Approve(prepared.Session);
-        ClearSession();
-        SetReport(await Track((operation, tracker) => engine.Execute(approval, operation, tracker), approved));
+        }
     }
 
     private async Task CompareAll()
@@ -780,7 +848,9 @@ internal sealed partial class MainViewModel : Observable
     {
         if (session is not { } current)
             return;
+        filterTimer.Stop();
         var query = new ResultQuery(Search.Trim(), Filter.Status, Flat, sort, descending, Filter.NeedsAttentionOnly);
+        var filtered = query.Status.HasValue || query.Search.Length != 0 || query.NeedsAttentionOnly;
         var folders = expanded.ToArray();
         var previousSummary = summaryRevision;
         projectionCancel?.Cancel();
@@ -797,17 +867,19 @@ internal sealed partial class MainViewModel : Observable
                     var revision = current.Revision;
                     var ids = query.Build(current, folders.Where(current.Contains).Select(folder => folder.Id).ToHashSet(), request.Token);
                     var totals = counts || previousSummary != revision ? current.Summarize(request.Token) : null;
-                    return (Revision: revision, Ids: ids, Totals: totals);
+                    var hidden = filtered ? CountHidden(current, ids, request.Token) : 0;
+                    return (Revision: revision, Ids: ids, Totals: totals, Hidden: hidden);
                 }
             });
             if (!ReferenceEquals(request, projectionCancel) || request.IsCancellationRequested ||
                 current != session || Busy || result.Revision != current.Revision)
                 return;
             expanded.RemoveWhere(handle => !current.Contains(handle));
+            hiddenSelection = result.Hidden;
             resultIds = result.Ids;
             resultRevision = result.Revision;
             projectionDirty = false;
-            displayedFlat = query.Flat || query.Status.HasValue || query.Search.Length != 0 || query.NeedsAttentionOnly;
+            displayedFlat = query.Flat || filtered;
             if (resetPage)
                 page = 0;
             page = Math.Clamp(page, 0, Math.Max(0, PageCount - 1));
@@ -834,6 +906,7 @@ internal sealed partial class MainViewModel : Observable
     {
         if (session is { } current && resultRevision == current.Revision)
         {
+            highlighted = [];
             page += step;
             ShowPage(current);
         }
@@ -844,34 +917,66 @@ internal sealed partial class MainViewModel : Observable
     {
         if (resultRevision != current.Revision)
             return;
-        Rows = resultIds.Skip(page * settings.PageSize).Take(settings.PageSize)
+        var previous = highlighted.ToHashSet();
+        var next = resultIds.Skip(page * settings.PageSize).Take(settings.PageSize)
             .Select(id =>
             {
                 var handle = current.Handle(id);
-                var revision = current.Revision;
-                return new ResultRow(current.Get(id), current.GetPath(id), current.Identity, handle, revision,
-                    expanded.Contains(handle), displayedFlat, pick =>
+                return new ResultRow(current.Get(id), current.GetPath(id), current.Identity, handle, current.Revision,
+                    expanded.Contains(handle), displayedFlat, (row, pick) =>
                     {
-                        if (Idle && ReferenceEquals(current, session) && revision == current.Revision)
+                        if (CanEditResults() && ReferenceEquals(current, session) && Matches(current, row) && visible.Contains(row))
                             _ = Safe(Select([handle], pick, subtree: true));
                     });
             }).ToArray();
+        Rows = next;
+        highlighted = next.Where(row => previous.Contains(row.Handle)).Select(row => row.Handle).ToArray();
+        Notify(nameof(HasHighlightedIssue));
+        UpdateSelection(current);
+        Notify(nameof(PageLabel));
+    }
+
+    private static long CountHidden(ComparisonSession current, int[] matches, CancellationToken token)
+    {
+        long hidden = current.Get(0).SelectedCount;
+        foreach (var id in matches)
+        {
+            token.ThrowIfCancellationRequested();
+            if (current.Get(id) is { Eligible: true, Selected: true })
+                hidden--;
+        }
+        return hidden;
+    }
+
+    private void UpdateSelection(ComparisonSession current)
+    {
         var (files, folders, bytes) = current.Selection;
         Selection = files + folders == 0 ? "No changes selected" :
-            $"{files:N0} files · {folders:N0} folders · {Text.Bytes(bytes)} incoming · " +
-            $"Space to budget approximately {Text.Bytes(checked(bytes + (folders * 4096) + (16L << 20)))}";
-        Notify(nameof(PageLabel));
+            $"All pages · {files:N0} {(files == 1 ? "file" : "files")} · {folders:N0} {(folders == 1 ? "folder" : "folders")} · {Text.Bytes(bytes)} incoming" +
+            (hiddenSelection > 0 ? $"\n{hiddenSelection:N0} checked items hidden by filters" : "");
+        Notify(nameof(CanRetry));
+        Notify(nameof(CanExport));
+        NotifyLayout();
         CommandManager.InvalidateRequerySuggested();
     }
 
     private async Task Select(NodeHandle[] handles, bool? value, bool subtree)
     {
-        if (Busy || session is not { } current || handles.Length == 0)
+        if (!CanEditResults() || session is not { } current || handles.Length == 0)
             return;
+        var filtered = FiltersApplied();
         var previous = current.Revision;
-        await Mutate(() => current.Select(handles.Where(current.Contains).Select(handle => handle.Id), value, subtree));
+        await Mutate(() =>
+        {
+            current.Select(handles.Where(current.Contains).Select(handle => handle.Id), value, subtree);
+            // File-only edits cannot change selected entries outside this projection.
+            if (filtered && subtree && handles.Any(handle => current.Get(handle.Id).IsDirectory))
+                hiddenSelection = CountHidden(current, resultIds, CancellationToken.None);
+        });
         await RefreshSelection(current, previous);
     }
+
+    private bool FiltersApplied() => Filter.Status.HasValue || Filter.NeedsAttentionOnly || !string.IsNullOrWhiteSpace(Search);
 
     private async Task Mutate(Action mutation)
     {
@@ -893,14 +998,18 @@ internal sealed partial class MainViewModel : Observable
 
     private async Task RefreshSelection(ComparisonSession current, long previous)
     {
-        if (resultRevision == previous)
+        if (!ReferenceEquals(session, current))
+            return;
+        if (resultRevision == previous && !projectionDirty)
         {
             resultRevision = current.Revision;
-            if (summaryRevision == previous)
-                summaryRevision = current.Revision;
-            ShowPage(current);
+            summaryRevision = current.Revision;
+            foreach (var row in Rows)
+                row.Refresh(current.Get(row.Id), resultRevision);
+            Banner = ComparisonBanner.FromSummary(current.Summarize(), comparisonInterrupted);
+            UpdateSelection(current);
         }
-        if (projectionDirty || resultRevision != current.Revision)
+        else
             await RefreshRows();
     }
 
@@ -908,22 +1017,13 @@ internal sealed partial class MainViewModel : Observable
     {
         var current = session!;
         var previous = current.Revision;
-        var candidates = new ResultQuery(Search.Trim(), Filter.Status, true, ResultField.Name, false, Filter.NeedsAttentionOnly);
-        await Track((operation, tracker) =>
+        var reuse = displayedFlat;
+        await Mutate(() =>
         {
-            tracker.Observe(OperationPhase.Planning, "Filtered results");
-            var ids = candidates.Build(current, new HashSet<int>(), operation.Token);
-            current.SelectAll(ids, value);
-            return true;
+            // Filtered projections already contain every match. A collapsed tree needs all discovered entries.
+            current.SelectAll(reuse ? resultIds : current.Traverse(), value);
         });
         await RefreshSelection(current, previous);
-    }
-
-    private async Task SelectStatus()
-    {
-        if (Filter.Status is null && !Filter.NeedsAttentionOnly)
-            throw new ArgumentException("Choose a status before selecting by status.");
-        await SelectFiltered(true);
     }
 
     private Task SelectHighlighted(bool? value) => Select([.. highlighted], value, subtree: true);
@@ -933,7 +1033,7 @@ internal sealed partial class MainViewModel : Observable
 
     private async Task ToggleFolder(ResultRow? item)
     {
-        if (item is null || !item.CanExpand || session is not { } current || !Matches(current, item))
+        if (item is null || !item.CanExpand || !visible.Contains(item) || session is not { } current || !Matches(current, item))
             return;
         if (!expanded.Add(item.Handle))
         {
@@ -951,39 +1051,16 @@ internal sealed partial class MainViewModel : Observable
     private async Task OnDemand(string action)
     {
         var current = session!;
-        var items = highlighted.Length == 0 ? new[] { current.Handle(0) } : highlighted;
+        if (!HasHighlighted())
+            return;
+        var items = highlighted;
+        var kind = Enum.Parse<RefreshKind>(action, ignoreCase: true);
         var interrupted = false;
-        Banner = null;
         try
         {
             await Track((operation, tracker) =>
             {
-                var verifyTargets = new HashSet<NodeHandle>();
-                foreach (var handle in items)
-                {
-                    operation.Checkpoint();
-                    if (!current.Contains(handle))
-                        continue;
-                    var id = handle.Id;
-                    var item = current.Get(id);
-                    if (action == "rescan")
-                        comparisonService.Rescan(current, id, operation, tracker);
-                    else if (item.IsDirectory && item.Result.Action is not ProposedAction.Block && item.Scan != ScanState.Excluded)
-                    {
-                        if (action == "extend")
-                            comparisonService.Extend(current, id, operation, tracker);
-                        else
-                            comparisonService.Scan(current, id, action == "immediate" ? 1 : int.MaxValue, operation, tracker);
-                        if (action == "prepare" && current.Contains(handle))
-                            current.Select([id], include: true, subtree: true);
-                        if (action == "verify" && current.Contains(handle))
-                            verifyTargets.UnionWith(current.Traverse(id).Select(current.Handle));
-                    }
-                    else if (action == "verify")
-                        verifyTargets.Add(handle);
-                }
-                if (verifyTargets.Count > 0)
-                    comparisonService.Verify(current, verifyTargets.Where(current.Contains).Select(handle => handle.Id), operation, tracker);
+                comparisonService.Refresh(current, items, kind, operation, tracker);
                 return true;
             });
         }
@@ -993,15 +1070,17 @@ internal sealed partial class MainViewModel : Observable
         }
         catch (Exception failure)
         {
-            Banner = ComparisonBanner.Failed(ComparisonIssue.Explain(failure.Message));
+            comparisonInterrupted = true;
+            await RefreshRows(counts: true);
+            Banner = sessionApplied ? ResultsOutOfDate() : ComparisonBanner.Failed(ComparisonIssue.Explain(failure.Message));
             throw;
         }
-        comparisonInterrupted = interrupted;
-        sessionApplied = false;
+        comparisonInterrupted |= interrupted;
         if (action is "immediate" or "extend" or "recursive" or "prepare")
             foreach (var handle in items.Where(current.Contains))
                 expanded.Add(handle);
-        Status = interrupted ? "Operation cancelled. Review partial results." : "Comparison results updated.";
+        Status = sessionApplied ? "Compare again before copying. These results include an earlier backup." :
+            interrupted ? "Operation cancelled. Review partial results." : "Comparison results updated.";
         await RefreshRows(counts: true);
     }
 
@@ -1031,7 +1110,7 @@ internal sealed partial class MainViewModel : Observable
 
     private async Task ReviewIssue(ResultRow? row = null)
     {
-        if (row is not null && !Matches(session!, row))
+        if (row is not null && (!visible.Contains(row) || !Matches(session!, row)))
             return;
         var current = session!;
         var handle = row?.Handle ?? highlighted[0];
@@ -1066,7 +1145,7 @@ internal sealed partial class MainViewModel : Observable
         }
         await RefreshRows(counts: true);
         Status = action == IssueAction.Exclude ? "Path excluded. You can back up the remaining selected items." :
-            "Original selected. Choose Apply selected changes to review the backup plan.";
+            "Original selected. Choose Review and copy to check the plan.";
     }
 
     private async Task ApproveRows()
@@ -1074,20 +1153,11 @@ internal sealed partial class MainViewModel : Observable
         var current = session!;
         var revision = current.Revision;
         var targets = highlighted.Where(handle => current.Contains(handle) &&
-            current.Get(handle.Id).Result.Action == ProposedAction.Review).ToArray();
+            current.Get(handle.Id) is { Approved: false, Result.Action: ProposedAction.Review }).ToArray();
         var ids = targets.Select(handle => handle.Id).ToArray();
         if (ids.Length == 0)
             throw new ArgumentException("Select a file marked Review.");
-        var preview = string.Join("\n", ids.Take(8).Select(id =>
-        {
-            var item = current.Get(id);
-            return $"{current.GetPath(id)} · Original {item.Original?.LastWriteUtc.ToLocalTime():g} · Backup {item.Backup?.LastWriteUtc.ToLocalTime():g}";
-        }));
-        if (ids.Length > 8)
-            preview += $"\n… and {ids.Length - 8:N0} more files";
-        if (!dialogs.Confirm("Review backup conflicts",
-            $"Allow replacing {ids.Length:N0} reviewed backup files? Review entries can include newer backup copies. " +
-            $"Application still requires a separate approval.\n\n{preview}", "Select reviewed files"))
+        if (!dialogs.ConfirmReviews(current, ids))
             return;
         await Mutate(() =>
         {
@@ -1110,30 +1180,44 @@ internal sealed partial class MainViewModel : Observable
         var plan = await Track((operation, tracker) =>
         {
             tracker.Observe(OperationPhase.Planning, current.Backup.DisplayPath);
-            var cluster = disk.Details(current.Backup).AllocationUnit;
+            var details = disk.Details(current.Backup);
+            SyncPlan prepared;
             if (retry && previous is not null)
             {
-                var indices = Enumerable.Range(0, previous.Results.Length)
-                    .Where(previous.IsRetryable).ToHashSet();
-                return PlanBuilder.Retry(previous.Plan, indices, cluster, previous.CreatedDirectories);
+                var indices = new HashSet<int>();
+                for (var index = 0; index < previous.Results.Length; index++)
+                {
+                    operation.Checkpoint();
+                    if (previous.IsRetryable(index))
+                        indices.Add(index);
+                }
+                prepared = PlanBuilder.Retry(previous.Plan, indices, details.AllocationUnit, previous.CreatedDirectories,
+                    details.AvailableBytes, operation.Token);
             }
-            return PlanBuilder.Build(current, profile?.Id ?? adhoc, options, cluster, operation.Token);
+            else
+                prepared = PlanBuilder.Build(current, profile?.Id ?? adhoc, options, details.AllocationUnit,
+                    operation.Token, details.AvailableBytes);
+            if (!dry)
+                engine.CheckBeforeApproval(prepared);
+            return prepared;
         });
         if (plan.Operations.IsDefaultOrEmpty)
             throw new ArgumentException("Choose approved changes first.");
         if (dry)
         {
-            SetReport(await Track((operation, tracker) => engine.DryRun(plan, operation, tracker)));
+            await RunPlan(plan, approval: null);
             return;
         }
-        if (!dialogs.ConfirmPlan(plan, out var approvedPlan, retry))
+        if (await dialogs.ConfirmPlan(plan, retry) is not { } approvedPlan)
             return;
         plan = approvedPlan;
         var approval = plan.Approve(current);
-        var report = await Track((operation, tracker) => engine.Execute(approval, operation, tracker), plan);
+        // A failure or cancellation may occur after the first installation. Only a fresh comparison clears this flag.
         sessionApplied = true;
+        retryAvailable = false;
+        Notify(nameof(IsApplied));
         Banner = ResultsOutOfDate();
-        SetReport(report);
+        var report = await RunPlan(plan, approval);
         if (report.Successful && !retry && !plan.Summary.Partial && profile is not null && await Task.Run(() =>
         {
             lock (modelGate)
@@ -1151,29 +1235,23 @@ internal sealed partial class MainViewModel : Observable
     private static ComparisonBanner ResultsOutOfDate() =>
         new(ComparisonTone.Yellow, "Compare again", "Run a fresh comparison to see which items still need a backup.");
 
-    private void SetReport(RunReport report)
+    private async Task<RunReport> RunPlan(SyncPlan plan, ApprovedPlan? approval, string? freshItem = null)
     {
-        lastReport = report;
-        Issues = report.Issues.Select(issue => issue.Warning || issue.Message.Contains("Recovery record", StringComparison.Ordinal)
-            ? issue : issue with { Message = ComparisonIssue.Explain(issue.Message) }).ToArray();
-        var counts = report.Results.GroupBy(result => result).ToDictionary(group => group.Key, group => group.LongCount());
-        ReportSummary = $"{(report.DryRun ? "Dry run" : "Backup")} · {report.Outcome} · " +
-            $"{counts.GetValueOrDefault(RunStatus.Completed):N0} {(report.DryRun ? "validated" : "completed")} · " +
-            $"{counts.GetValueOrDefault(RunStatus.Failed):N0} failed · {counts.GetValueOrDefault(RunStatus.Skipped):N0} skipped · " +
-            $"{counts.GetValueOrDefault(RunStatus.Pending):N0} pending · " +
-            $"{counts.GetValueOrDefault(RunStatus.CompletedRecoveryPending):N0} installed, recovery pending · " +
-            $"{counts.GetValueOrDefault(RunStatus.RecoveryRequired):N0} require recovery · " +
-            $"{counts.GetValueOrDefault(RunStatus.IncompleteMetadata):N0} incomplete metadata" +
-            (counts.TryGetValue(RunStatus.CompletedCleanupPending, out var cleanupPending) ? $" · {cleanupPending:N0} links installed, old items remain" : "") +
-            (report.Plan.Summary.Partial ? " · Partial comparison" : "") +
-            (report.OmittedIssues > 0 ? $" · {report.OmittedIssues:N0} additional messages omitted" : "");
-        Notify(nameof(ReportSummary));
-        Notify(nameof(Issues));
-        ResultTab = 1;
-        Status = counts.ContainsKey(RunStatus.CompletedRecoveryPending) || counts.ContainsKey(RunStatus.RecoveryRequired)
-            ? "Recovery is required. Open Tools → Review interrupted changes."
-            : ReportSummary;
+        var result = await Track((operation, tracker) =>
+        {
+            var report = approval is null ? engine.DryRun(plan, operation, tracker) : engine.Execute(approval, operation, tracker);
+            var counts = new Dictionary<RunStatus, long>();
+            foreach (var status in report.Results)
+                counts[status] = counts.GetValueOrDefault(status) + 1;
+            return (Report: report, Counts: counts, Retry: engine.CanRetry(report));
+        }, plan, dryRun: approval is null);
+        lastReport = result.Report;
+        retryAvailable = result.Retry;
+        PresentReport(lastReport, result.Counts, freshItem);
+        Notify(nameof(CanRetry));
+        Notify(nameof(CanExport));
         CommandManager.InvalidateRequerySuggested();
+        return lastReport;
     }
 
     private async Task SaveProfile(bool create, bool rebind = false)
@@ -1241,7 +1319,7 @@ internal sealed partial class MainViewModel : Observable
     private Task DeleteProfile()
     {
         var profile = ActiveProfile!;
-        if (dialogs.Confirm("Delete profile", $"Delete {profile.Name} from CopyKeel? Its backup files and versions stay on disk.", "Delete profile"))
+        if (dialogs.Confirm("Delete profile", $"Delete {profile.Name} from CopyKeel? Its backup files and versions stay on disk.", "Delete profile", defaultAction: false))
         {
             Profiles.Remove(profile);
             ActiveProfile = null;
@@ -1273,10 +1351,19 @@ internal sealed partial class MainViewModel : Observable
 
     private async Task ExportReport()
     {
-        if (dialogs.Save("Export current report", "CopyKeel-report.csv", "CSV (*.csv)|*.csv|JSON (*.json)|*.json|Text (*.txt)|*.txt") is not { } file)
+        if (!CanExport)
             return;
+        var label = ResultTab == 1 ? "session report" : "comparison";
+        if (dialogs.Save($"Export {label}", $"CopyKeel-{label}.csv", "CSV (*.csv)|*.csv|JSON (*.json)|*.json|Text (*.txt)|*.txt") is { } file)
+            await ExportActiveTab(file);
+    }
+
+    internal async Task ExportActiveTab(string file)
+    {
+        if (!CanExport)
+            throw new InvalidOperationException("There is nothing to export from this tab.");
         var report = ResultTab == 1 ? lastReport : null;
-        var current = session;
+        var current = ResultTab == 0 ? session : null;
         var target = await ExportTarget(file);
         var format = Path.GetExtension(file).ToLowerInvariant() switch
         {
@@ -1286,11 +1373,11 @@ internal sealed partial class MainViewModel : Observable
         {
             if (report is not null)
                 ReportWriter.Run(target.Folder, target.Name, format, report, operation.Token);
-            else if (current is not null)
-                ReportWriter.Comparison(target.Folder, target.Name, format, current, operation.Token);
+            else
+                ReportWriter.Comparison(target.Folder, target.Name, format, current!, operation.Token);
             return true;
         });
-        Status = $"Report exported to {file}.";
+        Status = $"{(report is null ? "Comparison" : "Session report")} exported to {file}.";
     }
 
     private async Task<(Endpoint Folder, string Name)> ExportTarget(string file, string? profileOriginal = null)
@@ -1363,7 +1450,7 @@ internal sealed partial class MainViewModel : Observable
             if (choice.Action == "Remove")
             {
                 if (dialogs.Confirm("Remove saved version", $"Permanently remove the saved version of {choice.Item.RelativePath} from {choice.Item.SavedUtc:g} UTC?",
-                    "Remove version"))
+                    "Delete version", defaultAction: false))
                 {
                     await Track((operation, tracker) =>
                     {
@@ -1388,14 +1475,16 @@ internal sealed partial class MainViewModel : Observable
                 var plan = await Track((operation, tracker) =>
                 {
                     RequireOutsideOriginals(target, RelativePath.Parent(relative), sources);
-                    return versions.PrepareTransfer(backup, choice.Item, target, relative, restore, copy);
+                    var transfer = versions.PrepareTransfer(backup, choice.Item, target, relative, restore, copy);
+                    engine.CheckBeforeApproval(transfer);
+                    return transfer;
                 });
-                if (dialogs.ConfirmPlan(plan, out var approved))
+                if (await dialogs.ConfirmPlan(plan, version: choice.Item, restore: restore) is { } approved)
                 {
                     var approval = approved.ApproveArchiveTransfer();
-                    SetReport(await Track((operation, tracker) => engine.Execute(approval, operation, tracker), approved));
                     if (restore)
                         ClearSession();
+                    await RunPlan(approved, approval);
                 }
             }
             inventory = await Track((operation, tracker) => versions.List(backup, profile.Id, operation.Token));
@@ -1405,23 +1494,12 @@ internal sealed partial class MainViewModel : Observable
     private async Task Advisory(bool duplicates)
     {
         var current = session!;
-        var hash = !duplicates && (current.Options.Mode != ComparisonMode.Fast ||
-            dialogs.Confirm("Detect renames and moves", "Hash equal-sized original-only and backup-only candidates to confirm content matches?",
-                "Confirm with SHA-256"));
+        var hash = duplicates ? false : dialogs.ChooseRenameVerification();
+        if (hash is null)
+            return;
         var result = await Track((operation, tracker) =>
-            new FileAdvisories(disk).Analyze(current, duplicates, hash, operation, tracker));
-        var body = new System.Text.StringBuilder($"{result.Groups.Count:N0} groups · {(current.Get(0).Scan == ScanState.Complete ? "Complete" : "Partial")} comparison\n\n");
-        foreach (var group in result.Groups.Take(500))
-        {
-            body.AppendLine($"{group.Kind} · {Text.Bytes(group.Size)} · {group.OriginalCount:N0} original · {group.BackupCount:N0} backup");
-            foreach (var path in group.Examples)
-                body.AppendLine("  " + path);
-        }
-        if (result.Groups.Count > 500 || result.Omitted > 0)
-            body.AppendLine($"\nShowing first {Math.Min(500, result.Groups.Count):N0} groups. {result.Omitted:N0} additional entries exceeded the analysis limit.");
-        if (result.Errors.Count > 0)
-            body.AppendLine(string.Join("\n", result.Errors));
-        dialogs.Read(duplicates ? "Duplicate files" : "Rename and move candidates", body.ToString());
+            new FileAdvisories(disk).Analyze(current, duplicates, hash.Value, operation, tracker));
+        dialogs.ShowAdvisories(result, duplicates, current.Get(0).Scan == ScanState.Complete);
     }
 
     private async Task RecoverOnStartup()
@@ -1606,7 +1684,9 @@ internal sealed partial class MainViewModel : Observable
     internal ExplorerTarget GetExplorerTarget(bool backup, NodeHandle? selected = null)
     {
         var current = session!;
-        var handle = selected ?? (highlighted.Length == 0 ? current.Handle(0) : highlighted[0]);
+        if (selected is null && highlighted.Length == 0)
+            throw new ArgumentException("Highlight the item you want to locate first.");
+        var handle = selected ?? highlighted[0];
         if (!current.Contains(handle))
             throw new StaleDataException("The selected path changed. Select it again.");
         var entry = current.Get(handle.Id);
@@ -1623,7 +1703,7 @@ internal sealed partial class MainViewModel : Observable
             candidate == relative && stamp?.Reparse == true ? ExplorerEntry.Linked : disk.InspectForExplorer(endpoint, candidate, operation));
     }
 
-    private async Task<T> Track<T>(Func<OperationControl, ProgressTracker, T> work, SyncPlan? plan = null)
+    private async Task<T> Track<T>(Func<OperationControl, ProgressTracker, T> work, SyncPlan? plan = null, bool dryRun = false)
     {
         if (Busy)
             throw new InvalidOperationException("CopyKeel is already working.");
