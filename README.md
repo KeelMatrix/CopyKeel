@@ -1,10 +1,10 @@
 # CopyKeel
 
-CopyKeel is a Windows x64 desktop application for manual Original → Backup synchronization. The backup contains ordinary files and folders. Open it in Explorer without CopyKeel.
+CopyKeel is a Windows x64 desktop application for manual backups and selective restores. The backup contains ordinary files and folders. Open it in Explorer without CopyKeel.
 
-## Use CopyKeel
+## Back up files
 
-1. Choose existing **From · Original folder** and **To · Backup folder** locations. Browse, type, or drop a folder. Hover over a path for the full location and over the drive details for the volume ID and serial number. CopyKeel checks for missing, inaccessible and overlapping folders. It never copies changes back to the original.
+1. Choose existing **From · Original folder** and **To · Backup folder** locations. Browse, type, or drop a folder. Hover over a path for the full location and over the drive details for the volume ID and serial number. CopyKeel checks for missing, inaccessible and overlapping folders. Backup commands never write to the original. To recover files, use [Restore from backup](#restore-from-backup).
 2. Choose a comparison mode, scan depth and exclusions. **Unlimited** checks all included folders. With a depth of two, CopyKeel lists a folder such as `Photos\Trips` but leaves its contents unchecked.
 3. Choose **Compare** (Ctrl+Enter). The banner describes the result. **Show issues** lists items needing a decision. Other eligible files can still be backed up. Green applies to the checked scope only. Yellow can mean changes, partial results or a required rescan. Red means an error or a decision needs attention.
 4. **Check** the changes you want. Highlighting a row alone does not include it. New and ordinary modified entries start checked. Use **Dry run** to validate the selection without writing to the backup.
@@ -31,7 +31,7 @@ CopyKeel identifies a backup drive by volume ID, serial number and filesystem. I
 
 In **Settings**, theme and page size are application preferences. Comparison and copy settings affect the current setup. **Apply** keeps the dialog open. Update the profile to reuse edited settings later. Saving unchanged settings or exclusions retains the results. Advanced options cover timestamp tolerance, workers and retries.
 
-**Tools** includes full-depth SHA-256 comparison, duplicate detection, saved versions and recovery. For rename and move candidates, **Size only** finds possible matches. **Check with SHA-256** reads equal-sized candidates. Cancel or Escape stops before analysis. Neither analysis moves files.
+**Tools** includes **Restore from backup…**, full-depth SHA-256 comparison, duplicate detection, saved versions and recovery. For rename and move candidates, **Size only** finds possible matches. **Check with SHA-256** reads equal-sized candidates. Cancel or Escape stops before analysis. Neither analysis moves files.
 
 ### Links and fresh backups
 
@@ -40,6 +40,36 @@ CopyKeel copies supported Windows and WSL symbolic links themselves to NTFS. Lin
 **Resolve link** means a backup file, folder or different supported link already uses the name. Review the listed paths. **Keep both and copy** saves each existing item beside the new link. **Delete old items…** requires a separate confirmation. It permanently removes the listed items and their contents only after the links are installed and verified, even with version preservation on. CopyKeel never follows links inside old folders during removal. Interrupted cleanup can leave data under the saved name. The installed link stays in place. Retrying a failed install requires a new decision about deleting the old item.
 
 For a new copy of one item, choose **Tools → Fresh backup of a file or folder**. Choose the original and an existing, separate backup parent. Check the exact resulting path. The name must be unused. CopyKeel includes the entire item, including hidden files, ignoring depth and exclusions. The configured copy verification still applies. If preparation fails, correct the paths in the same form.
+
+## Restore from backup
+
+Use **Tools → Restore from backup…** to recover files from an ordinary folder. You can use a new computer and a backup drive alone. You do not need a profile, catalog or earlier installation of CopyKeel.
+
+1. Set **From · Backup folder** to the folder holding your copies. Set **To · Restore folder** to the corresponding folder on this computer. Browse, type or drop either folder. Restore copies the contents, so choose matching levels such as `E:\Photos` and `D:\Photos`.
+2. Leave **Restore missing items** and **Unlimited** selected. Choose **Find missing items**. CopyKeel looks through the backup, automatically checks missing files and folders, and keeps existing files without reading their contents. It skips the contents of destination-only folders. Backup exclusions, including hidden and system filters, do not apply.
+3. Check the missing paths and the totals across all pages. **Dry run** checks the plan without writing files. Choose **Review and restore…** to see both locations, new files, folders, replacements, incoming bytes, peak space and available space. **Restore** starts the approved work.
+4. Pause, resume or cancel as needed. Completed files stay in place. The report shows transferred data, verified files and any failures. **Retry unfinished items…** prepares a new approval for eligible work. Check **View issues…** or scan again for changed items. Export the report before closing or starting another scan if you want to keep it.
+
+**Example — 37 missing photos in a large collection.** Scan the whole backup with the default mode. If 37 photos are missing and all their folders still exist, the plan should show 37 missing files, zero new folders and zero replacements. The transfer writes only those photos. An existing photo stays untouched even if it is smaller, older, newer or damaged. Missing-only discovery cannot detect corruption or distinguish an accidental deletion from an intentional one.
+
+**Recover everything or just one folder.** For a new computer, select an empty destination or choose **New folder…** and confirm its name under an existing parent. The app never silently recreates a missing original path. To recover just part of the collection, use **Clear checks**, choose **All items**, then check the folder or files you want. Required parents are created automatically. Checking a folder includes eligible discovered descendants. A dash indicates a partial selection. Highlighting alone never checks a file.
+
+**Using a profile.** Selecting a saved profile resolves the backup by volume, even after a drive-letter change. Its original path is a suggestion. Check the current restore drive and folder before confirming, because a drive letter can be reassigned. If the original drive is missing, pick another destination. Restore never updates the profile. Main-window edits stay in place. Starting a restore clears a main comparison that overlaps its destination.
+
+### Reviewing and replacing files
+
+- **Review all items** compares existing regular files by SHA-256. This can take much longer on a large drive. Missing items start checked. Existing files start unchecked. Matching contents refer to the main file data.
+- Filter by **Review differences** or select individual **Review…** buttons. Highlight multiple files with Ctrl or Shift to review them together. Check the paths, sizes, dates, newer side and verification evidence. **Keep existing file** is the default. **Replace with backup file** selects a replacement for the final review. Unchecking it withdraws approval. The final **Restore** button requires a separate confirmation for replacements. Replacement discards the current destination contents after a successful install. Restore never saves them to the backup's version vault.
+- Search with Ctrl+F. Search and filters show a flat list. **Clear** returns to the tree. Filters and pages can hide checked items. **Check all missing** applies across pages and filters. Space toggles highlighted eligible items. Alt+Page Up and Alt+Page Down move between pages.
+- A depth of 1 lists top-level items and leaves the contents of folders unchecked. Expand a folder in the tree to see one more level. **Scan folder** discovers its whole subtree. **Rescan** rechecks highlighted items. Unscanned missing folders cannot silently enter the plan as empty folders. A partially checked parent can be created for a specific discovered child. Look for unchecked or blocked items before assuming recovery is complete.
+
+### Restore safeguards and limits
+
+The backup source is read-only. Ordinary backup commands retain original-folder protection. Only an explicit restore authorizes copying into a chosen original folder. Restore refuses overlapping roots, unsafe redirections, known backup destinations and CopyKeel-managed storage. It never removes destination-only items. It restores ordinary files and directories. For links, placeholders and conflicting file/folder types, use ordinary files in the backup or choose a separate destination. Identified internal artifacts stay out of the plan. Uncertain reserved transaction names are blocked for review. Similar ordinary names such as `.copykeel-tmp-notes` remain eligible.
+
+The plan pins source and destination identities and checks available space. Planning may also hash a selected missing source file when change times are coarse, unavailable or very recent. Restore independently checks staged data against the backup transfer with SHA-256. A new file is installed only if its name is still free. Reviewed replacements recheck both digests and identities. Changes can require another scan. Restore applies metadata to new folders and leaves existing folder settings alone. Windows can update a folder's timestamps when items are added.
+
+The filesystem limits below still apply. FAT32 and exFAT destinations allow new items only. On NTFS, an existing file with multiple hard links or extra streams cannot be replaced by Restore. Use another folder to keep both copies. For interrupted work, reconnect the restore drive and use **Tools → Review interrupted changes**. Recovery checks the approved destination and its recorded files. It can work without the source drive and never resumes an old plan.
 
 ## Comparison and exclusions
 
@@ -73,9 +103,9 @@ Cancelling verification of an individual file clears its approval and removes it
 
 ### Review interrupted changes
 
-Open **Tools → Review interrupted changes** after reconnecting the expected volume. Select a record to see the affected path, expected volume, stage, reason, and recorded and observed file evidence. **Open directory in Explorer** opens the confirmed backup directory. Refresh the review after changing files.
+Open **Tools → Review interrupted changes** after reconnecting the expected destination volume. Select a record to see the affected path, expected volume, stage, reason, and recorded and observed file evidence. **Open directory in Explorer** opens the confirmed destination directory. Refresh the review after changing files.
 
-**Retry automatic recovery** repeats the checked recovery procedure. On NTFS, **Preserve conflicts** moves the displayed files to separate, unused names in the affected backup directory. **Restore previous backup** is available when the original destination name is vacant and the previous file matches the recorded evidence. If an unexpected file occupies that name, preserve it first. CopyKeel records the intended move before renaming and checks its outcome when review resumes.
+**Retry automatic recovery** repeats the checked recovery procedure. On NTFS, **Preserve conflicts** moves the displayed files to separate, unused names in the affected destination directory. **Restore previous…** is available when the original destination name is vacant and the previous file matches the recorded evidence. If an unexpected file occupies that name, preserve it first. CopyKeel records the intended move before renaming and checks its outcome when review resumes.
 
 Every repair requires confirmation. **Mark resolved** removes only the active record once the relevant files are accounted for. Preserved files stay on disk. Unreadable records, a replaced directory, an unavailable volume, or missing evidence can still require manual inspection. FAT32 and exFAT replacement restrictions remain in effect.
 
@@ -83,7 +113,7 @@ Every repair requires confirmation. **Mark resolved** removes only the active re
 
 Enable **Preserve previous backup versions** in **Settings** and save a profile. The default is off. CopyKeel prefers a sibling '.CopyKeel\Versions' directory on the backup volume, with an in-backup fallback when permissions prevent that location. Versions include a profile ID, path digest, UTC time, and restorable relative path. In **Browse saved versions**, select a version before choosing **Restore to backup**, **Export** or **Delete version**. Review the saved time, exact destination and any replacement before proceeding. Restoring over an existing backup preserves the current file as another version.
 
-The saved-version browser uses the bound backup drive and its verified vault even when the original is missing or disconnected. Export to an unused filename is available when CopyKeel can prove that the destination lies outside every protected original. A missing folder on a connected drive can still be checked through its existing parent folders. Reconnect a missing original drive if CopyKeel cannot establish separation. Restore and deletion require the original and backup to be identified.
+The saved-version browser uses the bound backup drive and its verified vault even when the original is missing or disconnected. Export to an unused filename is available when CopyKeel can prove that the destination lies outside every protected original. A missing folder on a connected drive can still be checked through its existing parent folders. Reconnect a missing original drive if CopyKeel cannot establish separation. Restoring a saved version to its backup and deleting a saved version require the original and backup to be identified.
 
 Versions consume storage for as long as they are kept. CopyKeel never automatically purges versions. A vault with an older or unrecognized ownership marker remains in place and requires inspection before reuse. Writable version storage is not ransomware-proof.
 
@@ -135,6 +165,8 @@ dotnet run -c Release --project tools/CopyKeel.Benchmarks -- --count 6000 --real
 dotnet run -c Release --project tools/CopyKeel.Benchmarks -- --count 200 --real --copy --copy-kind verified --shape wide --changed 100 --payload-kib 256 --verification sha256
 dotnet run -c Release --project tools/CopyKeel.Benchmarks -- --count 200 --real --copy --copy-kind replace --changed 100 --payload-kib 2 --verification size --versions --workers 2
 ~~~
+
+See [restore benchmark commands and measurements](tools/CopyKeel.Benchmarks/Restore.md) for million-entry discovery, selection, memory, dispatcher timing and verified physical restores.
 
 For the separate live-window benchmark, see [measuring ambient animation costs](tools/CopyKeel.Benchmarks/Ambient.md). It records paired playback-on and playback-off runs, actual WPF drawing submissions, CPU time, allocations, memory and input queue delays.
 
