@@ -258,6 +258,9 @@ public sealed partial class RestoreIoTests
         var record = LocalState.ReadJson<ActiveMutation>(statePath);
         Assert.Equal(source, record.RestoreSource);
         Assert.Equal(target, record.Backup);
+        var review = Assert.Single(startup.Recovery.Review());
+        Assert.True(review.IsRestore);
+        Assert.Equal(To("photo"), review.OriginalLocation);
         startup.Recovery.Save(record with { RestoreSource = target });
         Assert.NotEmpty(startup.Recovery.Reconcile().Warnings);
         startup.Recovery.Save(record);

@@ -15,6 +15,7 @@ public sealed record RecoveryReviewItem(
     string VerificationEvidence, string Reason, IReadOnlyList<string> PreservedFiles,
     IReadOnlyList<RecoveryReviewAction> AvailableActions, bool CanOpenDirectory)
 {
+    public bool IsRestore { get; init; }
     public string OriginalLocation { get; init; } = DestinationPath;
     internal string? RecordToken { get; init; }
     internal RecoveryObservation[] Observations { get; init; } = [];
@@ -138,7 +139,7 @@ public sealed partial class RecoveryStore
                     record = RecordMoves(record, current, [RecoveryPart.Restore]);
                     ApplyMoves(record, parent, version, RecoveryPart.Restore, cancellationToken);
                     ClearReviewEvidence(record.Id);
-                    return new(false, "The identified previous backup was restored. Review any remaining files before resolving the record.");
+                    return new(false, "The identified previous file was restored. Review any remaining files before resolving the record.");
                 case RecoveryReviewAction.PreserveConflicts:
                     record = RecordMoves(record, current, Conflicts(record, current));
                     ApplyMoves(record, parent, version, null, cancellationToken);
@@ -168,7 +169,7 @@ public sealed partial class RecoveryStore
         using var parent = PinReviewParent(record);
         var mounted = new WindowsFileSystem().Resolve(record.Backup.Binding);
         if (mounted.RootId != record.Backup.RootId)
-            throw new SafetyException("The mounted path is not the original backup root.");
+            throw new SafetyException("The mounted path is not the recorded destination folder.");
         return Path.Combine(mounted.DisplayPath, RelativePath.Parent(record.RelativePath));
     }
 
@@ -219,6 +220,7 @@ public sealed partial class RecoveryStore
             issue ?? GetReviewReason(record.Id) ?? Explain(record, observations), preserved,
             GetActions(record, observations), canOpen)
         {
+            IsRestore = record.RestoreSource is not null,
             OriginalLocation = Path.Combine(record.Backup.DisplayPath, record.RelativePath),
             RecordToken = ReviewToken(record),
             Observations = observations
@@ -371,13 +373,13 @@ public sealed partial class RecoveryStore
         if (observations[2].File is { } temp && temp != record.Temporary)
             return "The temporary file has changed or its identity was never recorded.";
         if (observations[1].File is not null && !IsPreviousArtifact(record, observations[1].File))
-            return "The previous file does not match the recorded backup.";
+            return "The previous file does not match the recorded previous copy.";
         if (observations[0].File is not null && !IsFinalPrevious(record, observations[0].File) &&
             !IsInstalled(record, observations[0].File))
             return "The destination file is changed or unidentified.";
         if (observations[0].File is not null && observations[1].File is not null &&
             record.Version is null && !record.KeepsBoth && (record.Sha256 is null || record.Displaced is null))
-            return "There is insufficient recorded evidence to remove the previous backup automatically.";
+            return "There is insufficient recorded evidence to remove the previous copy automatically.";
         return "Automatic reconciliation needs another attempt or the files need explicit review.";
     }
 

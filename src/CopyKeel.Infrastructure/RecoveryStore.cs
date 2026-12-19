@@ -66,7 +66,7 @@ public sealed partial class RecoveryStore
         }
         catch (IOException)
         {
-            throw new SafetyException("CopyKeel recovery or backup execution is already active in another window.");
+            throw new SafetyException("A copy, restore or recovery operation is already active in another window.");
         }
     }
 
@@ -89,7 +89,7 @@ public sealed partial class RecoveryStore
     {
         var records = Directory.EnumerateFiles(directory, "*.json").Take(RecordLimit - 8).ToArray();
         if (records.Length >= RecordLimit - 8)
-            throw new SafetyException("Resolve existing recovery records before starting another backup.");
+            throw new SafetyException("Resolve existing recovery records before starting another copy or restore.");
         foreach (var path in records)
         {
             ActiveMutation record;
@@ -110,7 +110,7 @@ public sealed partial class RecoveryStore
             if (record.Backup.Volume == destination.Volume &&
                 (record.Backup.RootId == destination.RootId || Covers(record.Backup.RelativeRoot, destination.RelativeRoot) ||
                  Covers(destination.RelativeRoot, record.Backup.RelativeRoot)))
-                throw new SafetyException("Resolve the interrupted changes for this backup location before writing to it again.");
+                throw new SafetyException("Resolve the interrupted changes for this destination before writing to it again.");
         }
 
         static bool Covers(string ancestor, string path) => ancestor.Length == 0 ||
@@ -207,7 +207,7 @@ public sealed partial class RecoveryStore
         var name = RelativePath.Name(record.RelativePath);
         using var parent = WindowsFileSystem.Pin(record.Backup, relativeParent);
         if (WindowsNative.Inspect(parent.Handle).Identity != record.Parent)
-            throw new SafetyException($"Recovery needs the original backup directory for {record.RelativePath}.");
+            throw new SafetyException($"Recovery needs the recorded destination folder for {record.RelativePath}.");
 
         using var final = OpenRecoveryItem(parent, name, WindowsNative.GenericRead, record.LinkSource.HasValue);
         using var versionParent = record.Version is null ? null : VersionVault.PinExisting(record.Backup, record.Version);
@@ -248,9 +248,9 @@ public sealed partial class RecoveryStore
                     // A valid-looking identity and file length cannot prove payload integrity after an interruption.
                     // Only strong evidence for both copies authorizes destructive rollback cleanup.
                     if (record.Sha256 is null || record.Displaced is null)
-                        throw new SafetyException($"Recovery retained the previous backup for {record.RelativePath}. The record cannot establish the safety of deleting it.");
+                        throw new SafetyException($"Recovery retained the previous copy for {record.RelativePath}. The record cannot establish the safety of deleting it.");
                     if (WindowsNative.HasNamedStreams(WindowsNative.CanonicalPath(previous)))
-                        throw new SafetyException($"Recovery retained previous backup streams for {record.RelativePath}.");
+                        throw new SafetyException($"Recovery retained previous file streams for {record.RelativePath}.");
                     cancellationToken.ThrowIfCancellationRequested();
                     WindowsNative.DeleteOwned(previous);
                     previous.Dispose();
@@ -261,13 +261,13 @@ public sealed partial class RecoveryStore
         else if (finalInfo is { } info && record.Prior?.Matches(info, allowRename: true) != true)
         {
             if (record.Prior.HasValue && (record.Stage != MutationStage.Installed || record.Version is not null || record.KeepsBoth))
-                throw new SafetyException($"Recovery could not identify the previous backup for {record.RelativePath}.");
+                throw new SafetyException($"Recovery could not identify the previous copy for {record.RelativePath}.");
             RequireInstalled(parent, name, final!, info, record, cancellationToken);
             disposition = RecoveryDisposition.Installed;
         }
         else if (record.Prior.HasValue && finalInfo is null)
         {
-            throw new SafetyException($"Recovery could not identify the previous backup for {record.RelativePath}.");
+            throw new SafetyException($"Recovery could not identify the previous copy for {record.RelativePath}.");
         }
         if (disposition == RecoveryDisposition.Installed && temp is not null)
             throw new SafetyException($"Recovery retained an unexpected staging file for {record.RelativePath}.");
@@ -287,7 +287,7 @@ public sealed partial class RecoveryStore
         if (record.Stage < MutationStage.Prepared ||
             !(record.Installed?.Matches(info) ??
               ((record.Sha256 is not null || record.LinkSource.HasValue) && record.MatchesPrepared(RecoveryFile.Capture(info), verifiedArchive))))
-            throw new SafetyException($"Recovery retained backup data for {record.RelativePath}. The installed file is changed, unidentified, or lacks verification evidence.");
+            throw new SafetyException($"Recovery retained destination data for {record.RelativePath}. The installed file is changed, unidentified, or lacks verification evidence.");
         if (record.LinkSource is { } source &&
             (source.Link != info.Stamp.Link || source.IsDirectoryObject != info.Stamp.IsDirectoryObject))
             throw new SafetyException("The installed link no longer matches the approved link. Review the interrupted backup.");
@@ -300,7 +300,7 @@ public sealed partial class RecoveryStore
                 !RecoveryFile.Capture(info).Matches(WindowsNative.Inspect(final)))
             {
                 RememberRejectedFinal(record.Id, RecoveryFile.Capture(info));
-                throw new SafetyException($"Recovery retained backup data for {record.RelativePath}. The installed file failed its recorded SHA-256 verification.");
+                throw new SafetyException($"Recovery retained destination data for {record.RelativePath}. The installed file failed its recorded SHA-256 verification.");
             }
         }
         if (record.StreamsSha256 is { } streamDigest &&
@@ -308,7 +308,7 @@ public sealed partial class RecoveryStore
              !RecoveryFile.Capture(info).Matches(WindowsNative.Inspect(final))))
         {
             RememberRejectedFinal(record.Id, RecoveryFile.Capture(info));
-            throw new SafetyException($"Recovery retained backup data for {record.RelativePath}. The installed alternate data streams failed verification.");
+            throw new SafetyException($"Recovery retained destination data for {record.RelativePath}. The installed alternate data streams failed verification.");
         }
     }
 

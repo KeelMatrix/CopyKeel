@@ -415,7 +415,7 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
                 var actual = WindowsNative.Inspect(directory);
                 WindowsNative.RequireOrdinary(actual, directory: true);
                 if (PlannedPaths.Capture(actual) != info.Identity)
-                    throw new SafetyException("The new backup directory changed before metadata application.");
+                    throw new SafetyException("The new destination folder changed before its details could be applied.");
                 try
                 {
                     WindowsNative.SetMetadata(directory, source, directory: true);
@@ -878,7 +878,7 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
             // Read the very handle retained through displacement. Its share mode
             // excludes writes and renames, including during the source transfer.
             if (prior is null)
-                throw new ComparisonChangedException("backup");
+                throw new ComparisonChangedException(plan.Restore.HasValue ? "destination" : "backup");
             // This read belongs to replacement setup, separate from verification
             // of the staged copy. Count activity without advancing staged bytes.
             native = StartTiming();
@@ -974,7 +974,7 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
 
             control.Checkpoint();
             if (!WindowsFileSystem.Stable(original, WindowsNative.Inspect(source)))
-                throw new StaleDataException("The original file changed during transfer.");
+                throw new StaleDataException("The source file changed during transfer.");
 
             started = SetPhase(OperationPhase.Metadata);
             native = StartTiming();
@@ -1041,14 +1041,14 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
                     if (streamDigest is not null)
                     {
                         if (!WindowsFileSystem.Stable(original, WindowsNative.Inspect(source)))
-                            throw new StaleDataException("The original file changed after alternate data stream verification.");
+                            throw new StaleDataException("The source file changed after alternate data stream verification.");
                         if (!WindowsFileSystem.Stable(prepared, WindowsNative.Inspect(staging)))
                             throw new SafetyException("The staged file changed after alternate data stream verification.");
                     }
                     if (prior is not null)
                     {
                         if (!WindowsFileSystem.Stable(previous!.Value, WindowsNative.Inspect(prior)))
-                            throw new StaleDataException("The backup file changed during transfer.");
+                            throw new StaleDataException("The destination file changed during transfer.");
                         native = StartTiming();
                         WindowsNative.Rename(prior, (versionFolder ?? parent).Handle,
                             versionFolder is null ? record.RollbackName : VersionVault.DataName);
@@ -1067,7 +1067,7 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
                     var installed = committed is null ? null : (HandleInfo?)WindowsNative.Inspect(committed);
                     if (installed is null || installed.Value.Identity != WindowsNative.Inspect(staging).Identity ||
                         installed.Value.Stamp != prepared.Stamp || installed.Value.Links != prepared.Links)
-                        throw new SafetyException("The final backup name could not be verified after installation.");
+                        throw new SafetyException("The destination name could not be verified after installation.");
                     record = record with { Stage = MutationStage.Installed, Installed = RecoveryFile.Capture(installed.Value) };
                     RecordTiming(CopyStage.Commit, native);
                 }
@@ -1085,7 +1085,7 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
                 native = StartTiming();
                 if (record.Displaced?.Matches(WindowsNative.Inspect(prior)) != true ||
                     WindowsNative.HasNamedStreams(WindowsNative.CanonicalPath(prior)))
-                    throw new SafetyException("The previous backup changed after it was displaced. Recovery retained it.");
+                    throw new SafetyException("The previous file changed after it was displaced. Recovery retained it.");
                 WindowsNative.DeleteOwned(prior);
                 Checkpoint?.Invoke(CopyCheckpoint.RollbackDeleted, operation.RelativePath);
                 RecordTiming(CopyStage.RecoveryCleanup, native);

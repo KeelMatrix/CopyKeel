@@ -20,7 +20,7 @@ internal sealed partial class Dialogs
             ItemsSource = items, DisplayMemberPath = nameof(RecoveryReviewItem.OriginalLocation),
             Margin = new Thickness(0, 0, 0, 10)
         }, "RecoveryPicker");
-        body.Children.Add(new Label { Content = "_Backup location when interrupted", Target = picker, Padding = new Thickness(0, 0, 0, 4) });
+        body.Children.Add(new Label { Content = "_Destination when interrupted", Target = picker, Padding = new Thickness(0, 0, 0, 4) });
         body.Children.Add(picker);
         var name = Identify(Paragraph("", emphasized: true), "RecoveryName");
         var reason = Identify(Paragraph(""), "RecoveryReason");
@@ -64,13 +64,15 @@ internal sealed partial class Dialogs
             if (item is null)
                 return;
 
-            name.Text = System.IO.Path.GetFileName(item.OriginalLocation);
-            reason.Text = ComparisonIssue.Explain(item.Reason);
-            remaining.Text = $"Backup location   {State(item.Installed)}\nPrevious copy   {State(item.Previous)}\n" +
+            name.Text = (item.IsRestore ? "Interrupted restore · " : "") + System.IO.Path.GetFileName(item.OriginalLocation);
+            reason.Text = ComparisonIssue.Explain(item.Reason, item.IsRestore);
+            remaining.Text = $"Destination   {State(item.Installed)}\nPrevious copy   {State(item.Previous)}\n" +
                 $"Temporary copy   {State(item.Temporary)}";
             if (item.PreservedFiles.Count != 0)
                 remaining.Text += $"\n{item.PreservedFiles.Count:N0} items saved separately. See locations below.";
             var options = new List<string>();
+            if (item.IsRestore)
+                options.Add("Recovery checks the restore folder only. The source backup stays unchanged.");
             if (restore.IsEnabled)
                 options.Add("Restore previous returns the identified old copy to the empty location.");
             if (preserve.IsEnabled)
@@ -82,7 +84,7 @@ internal sealed partial class Dialogs
             if (!explorer.IsEnabled)
                 options.Add(item.Id == Guid.Empty
                     ? "CopyKeel cannot verify this record. Keep the record and files for inspection."
-                    : "Reconnect the backup drive, check that you have access, then choose Refresh.");
+                    : "Reconnect the destination drive, check that you have access, then choose Refresh.");
             if (options.Count == 0)
                 options.Add("Inspect the files in Explorer and refresh this review. Keep every copy until you know which is correct.");
             guidance.Text = string.Join("\n", options);
@@ -90,7 +92,7 @@ internal sealed partial class Dialogs
             evidence.Text = $"Recorded location\n{item.OriginalLocation}\n\nAffected destination\n{item.DestinationPath}\n\n" +
                 $"Expected volume\n{item.ExpectedVolume}\n\nOperation stage\n{item.Stage}\n\n" +
                 $"Why automatic recovery stopped\n{item.Reason}\n\nVerification evidence\n{item.VerificationEvidence}\n\n" +
-                Section("Installed file", item.Installed) + Section("Previous backup", item.Previous) +
+                Section("Installed file", item.Installed) + Section("Previous copy", item.Previous) +
                 Section("Temporary file", item.Temporary);
             if (item.PreservedFiles.Count != 0)
                 evidence.AppendText("Preserved files\n" + string.Join("\n", item.PreservedFiles));
@@ -126,6 +128,8 @@ internal sealed partial class Dialogs
         {
             RecoveryReviewAction.RetryAutomatic => ("Retry automatic recovery",
                 "Recheck this record and apply the repair supported by its evidence. If the new copy is verified, CopyKeel may remove the previous file."),
+            RecoveryReviewAction.RestorePrevious when item.IsRestore => ("Return previous file",
+                "Return the file that was in the restore folder before this restore. Its name must be free. The source backup stays unchanged."),
             RecoveryReviewAction.RestorePrevious => ("Restore previous backup",
                 "Move the identified previous backup to the destination. The destination must be vacant."),
             RecoveryReviewAction.PreserveConflicts => ("Preserve conflicting files",

@@ -1634,7 +1634,7 @@ internal sealed partial class MainViewModel : Observable
                         start.ArgumentList.Add(path);
                         using var launched = Process.Start(start);
                         return true;
-                    }, heading: "Opening the backup folder");
+                    }, heading: "Opening the destination folder");
                     feedback = "Refresh after inspecting the folder in Explorer.";
                 }
             }
