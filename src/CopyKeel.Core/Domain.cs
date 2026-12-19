@@ -2,6 +2,7 @@ using System.Text.Json.Serialization;
 
 namespace CopyKeel.Core;
 
+public enum RestoreMode { MissingOnly, ReviewAll }
 public enum ComparisonMode { Fast, Smart, Strict }
 public enum VerificationMode { Basic, Size, Sha256 }
 public enum ComparisonStatus : byte
@@ -51,10 +52,25 @@ public sealed record CopyOptions
 }
 
 public sealed record VolumeKey(string Id, uint Serial, string FileSystem);
-public sealed record VolumeBinding(VolumeKey Volume, string RelativeRoot);
+public sealed record VolumeBinding(VolumeKey Volume, string RelativeRoot)
+{
+    public bool Overlaps(VolumeBinding other)
+    {
+        return Volume.Id.Equals(other.Volume.Id, StringComparison.OrdinalIgnoreCase) &&
+            (Contains(RelativeRoot, other.RelativeRoot) || Contains(other.RelativeRoot, RelativeRoot));
+
+        static bool Contains(string ancestor, string child) => ancestor.Length == 0 ||
+            ancestor.Equals(child, StringComparison.OrdinalIgnoreCase) ||
+            child.StartsWith(ancestor + "\\", StringComparison.OrdinalIgnoreCase);
+    }
+}
 public sealed record Endpoint(string DisplayPath, string CanonicalPath, VolumeKey Volume, string RelativeRoot, ulong RootId)
 {
     public VolumeBinding Binding => new(Volume, RelativeRoot);
+
+    public bool Overlaps(Endpoint other) =>
+        RootId == other.RootId && Volume.Id.Equals(other.Volume.Id, StringComparison.OrdinalIgnoreCase) ||
+        Binding.Overlaps(other.Binding);
 }
 public sealed record VolumeDetails(VolumeKey Key, string Label, long AvailableBytes, int AllocationUnit);
 
@@ -100,7 +116,11 @@ public readonly record struct FileStamp(long Size, long LastWriteTicks, FileAttr
 public readonly record struct DiskEntry(string Name, FileStamp Stamp);
 public readonly record struct DirectoryIdentity(ulong FileId, long CreationTime);
 public sealed record DirectoryListing(List<DiskEntry> Entries, bool CaseSensitive, DirectoryIdentity? Identity = null);
-public readonly record struct PathObservation(FileStamp Stamp, DirectoryIdentity? Identity = null);
+public readonly record struct PathObservation(FileStamp Stamp, DirectoryIdentity? Identity = null)
+{
+    // Windows reports this independently of the user-settable last-write time.
+    public long? Changed { get; init; }
+}
 
 public interface IScanFileSystem
 {

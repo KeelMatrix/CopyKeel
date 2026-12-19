@@ -28,6 +28,16 @@ public sealed class Exclusions
         name.StartsWith(".copykeel-tmp-", StringComparison.OrdinalIgnoreCase) ||
         name.StartsWith(".copykeel-rollback-", StringComparison.OrdinalIgnoreCase);
 
+    // Recovery files have an exact generated suffix. A user file such as
+    // ".copykeel-tmp-notes" cannot belong to a transaction.
+    public static bool IsPotentialArtifact(string name) =>
+        name.Equals(".CopyKeel", StringComparison.OrdinalIgnoreCase) ||
+        GeneratedName(name, ".copykeel-tmp-") || GeneratedName(name, ".copykeel-rollback-");
+
+    private static bool GeneratedName(string name, string prefix) =>
+        name.Length == prefix.Length + 32 && name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) &&
+        Guid.TryParseExact(name.AsSpan(prefix.Length), "N", out _);
+
     public bool Matches(string relative, FileAttributes attributes)
     {
         if (exact.Contains(relative.Replace('/', '\\')))
