@@ -10,7 +10,7 @@ internal enum IssueAction { Close, SelectOriginal, Exclude }
 internal sealed partial class Dialogs
 {
     public IssueAction ReviewIssue(string path, ComparisonEntry entry, ComparisonIssue issue, bool canExclude,
-        Func<bool, string> openExplorer)
+        Func<bool, Task<string>> openExplorer)
     {
         var (window, body, buttons) = Layout("Review comparison item", 655, 495, id: "ReviewItem");
         body.Children.Add(Identify(Copyable(path, "Relative path"), "ReviewPath"));
@@ -27,8 +27,8 @@ internal sealed partial class Dialogs
         var feedback = Identify(Paragraph(""), "ExplorerFeedback");
         AutomationProperties.SetLiveSetting(feedback, AutomationLiveSetting.Polite);
         var explorerButtons = new WrapPanel();
-        AddButton(explorerButtons, "Show original in Explorer", () => Show(false), id: "ShowOriginal");
-        AddButton(explorerButtons, "Show backup in Explorer", () => Show(true), id: "ShowBackup");
+        AddButton(explorerButtons, "Show original in Explorer", async () => await Show(false), id: "ShowOriginal");
+        AddButton(explorerButtons, "Show backup in Explorer", async () => await Show(true), id: "ShowBackup");
         body.Children.Add(explorerButtons);
         body.Children.Add(feedback);
         if (!string.IsNullOrWhiteSpace(entry.Detail))
@@ -43,10 +43,24 @@ internal sealed partial class Dialogs
         window.ShowDialog();
         return action;
 
-        void Show(bool backup)
+        async Task Show(bool backup)
         {
-            feedback.Text = openExplorer(backup);
-            feedback.BringIntoView();
+            explorerButtons.IsEnabled = false;
+            feedback.Text = "Checking the folder…";
+            try
+            {
+                feedback.Text = await openExplorer(backup);
+            }
+            catch (Exception failure) when (failure is System.IO.IOException or UnauthorizedAccessException or ArgumentException)
+            {
+                feedback.Text = ComparisonIssue.Explain(failure.Message);
+            }
+            finally
+            {
+                explorerButtons.IsEnabled = true;
+                if (window.IsVisible)
+                    feedback.BringIntoView();
+            }
         }
 
         void Finish(IssueAction selection)

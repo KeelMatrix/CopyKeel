@@ -11,7 +11,7 @@ internal sealed partial class Dialogs
 {
     public RecoveryDialogSelection? ReviewRecovery(IReadOnlyList<RecoveryReviewItem> items, string? feedback, Guid? selectedId)
     {
-        var (window, body, buttons) = Layout("Review interrupted changes", 740, 575, id: "Recovery");
+        var (window, body, buttons) = Layout("Review interrupted changes", 740, 515, id: "Recovery");
         if (!string.IsNullOrWhiteSpace(feedback))
             body.Children.Add(Paragraph(ComparisonIssue.Explain(feedback), emphasized: true));
 

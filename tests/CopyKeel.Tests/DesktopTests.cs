@@ -152,7 +152,14 @@ public sealed partial class DesktopTests(DesktopApplication desktop) : IClassFix
         button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
     }
 
-    private static async Task InspectDialog(Window owner, string id, Action<Window> inspect)
+    private static Task InspectDialog(Window owner, string id, Action<Window> inspect) =>
+        InspectDialogAsync(owner, id, dialog =>
+        {
+            inspect(dialog);
+            return Task.CompletedTask;
+        });
+
+    private static async Task InspectDialogAsync(Window owner, string id, Func<Window, Task> inspect)
     {
         Window? observed = null;
         await WaitFor(() => (observed = Application.Current.Windows.OfType<Window>().FirstOrDefault(window =>
@@ -161,7 +168,7 @@ public sealed partial class DesktopTests(DesktopApplication desktop) : IClassFix
         try
         {
             dialog.UpdateLayout();
-            inspect(dialog);
+            await inspect(dialog);
         }
         finally
         {
@@ -393,18 +400,22 @@ public sealed partial class DesktopTests(DesktopApplication desktop) : IClassFix
             Assert.True(model.Commands["Apply"].CanExecute(null));
 
             model.RunCommand("OriginalExplorer");
+            await WaitFor(() => launches.Count > 0);
             Assert.Equal((explorerSource, false), Assert.Single(launches));
             Assert.False(string.IsNullOrWhiteSpace(model.Status));
             launches.Clear();
             model.RunCommand("BackupExplorer");
+            await WaitFor(() => launches.Count > 0);
             Assert.Equal((explorerTarget, false), Assert.Single(launches));
             Assert.False(string.IsNullOrWhiteSpace(model.Status));
 
-            var inspectReview = InspectDialog(window, "ReviewItem", review =>
+            var inspectReview = InspectDialogAsync(window, "ReviewItem", async review =>
             {
                 Assert.False(string.IsNullOrWhiteSpace(ById<TextBlock>(review, "ReviewAdvice").Text));
                 launches.Clear();
-                Click(ById<Button>(review, "ShowBackup"));
+                var backup = ById<Button>(review, "ShowBackup");
+                Click(backup);
+                await WaitFor(() => launches.Count > 0 && backup.IsEnabled);
                 Assert.Equal((explorerTarget, false), Assert.Single(launches));
                 Assert.False(string.IsNullOrWhiteSpace(ById<TextBlock>(review, "ExplorerFeedback").Text));
                 Assert.True(ById<Button>(review, "ExcludePath").IsEnabled);
@@ -432,7 +443,8 @@ public sealed partial class DesktopTests(DesktopApplication desktop) : IClassFix
         Assert.False(keep.NeedsReview);
         var linkSession = new ComparisonService(disk).Compare(disk.Identify(explorerSource), disk.Identify(explorerTarget),
             new(), new(CancellationToken.None), new());
-        var linkPlan = PlanBuilder.Build(linkSession, Guid.NewGuid(), new(), 4096);
+        var linkPlan = PlanBuilder.Build(linkSession, Guid.NewGuid(), new(), 4096,
+            availableBytes: disk.Details(linkSession.Backup).AvailableBytes);
         await LinkChoices(window, linkPlan);
         Assert.Null(new DirectoryInfo(backupBlocked.FullName).LinkTarget);
     }

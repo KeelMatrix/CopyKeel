@@ -151,12 +151,13 @@ internal sealed partial class Dialogs
         frame.Children.Insert(frame.Children.IndexOf(grid), details);
         grid.SelectionChanged += (_, _) =>
         {
+            details.Visibility = grid.SelectedItem is T ? Visibility.Visible : Visibility.Collapsed;
             details.Text = grid.SelectedItem is T item ? describe(item) : "";
             details.ScrollToHome();
         };
         if (grid.Items.Count > 0 && selectFirst)
             grid.SelectedIndex = 0;
-        else if (grid.Items.Count == 0)
+        else
             details.Visibility = Visibility.Collapsed;
     }
 }

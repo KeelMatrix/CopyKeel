@@ -14,18 +14,21 @@ internal sealed partial class Dialogs(Window owner)
     public string? Folder(string title, string current)
     {
         var dialog = new OpenFolderDialog { Title = title };
-        if (Directory.Exists(current))
+        if (Path.IsPathFullyQualified(current))
             dialog.InitialDirectory = current;
         return dialog.ShowDialog(owner) == true ? dialog.FolderName : null;
     }
 
     public (string Original, string BackupParent)? FreshBackup(string original, string backup, string? error = null)
     {
-        var (window, body, buttons) = Layout("Fresh backup", 655, 545, id: "FreshBackup");
+        var (window, body, buttons) = Layout("Fresh backup", 655, error is null ? 510 : 570, id: "FreshBackup");
         var feedback = Identify(Paragraph(error is null ? "" : ComparisonIssue.Explain(error), emphasized: true), "FreshError");
         feedback.Visibility = error is null ? Visibility.Collapsed : Visibility.Visible;
         AutomationProperties.SetLiveSetting(feedback, AutomationLiveSetting.Polite);
         body.Children.Add(feedback);
+        if (error is not null)
+            body.Children.Add(Paragraph("Choose a separate backup folder outside the folder containing the original. " +
+                "It must not already contain an item with the same name."));
         body.Children.Add(Paragraph("Copy one file or folder under its own name. The new location must be unused. " +
             "CopyKeel includes subfolders and hidden files, ignoring scan depth and exclusion rules."));
         var source = Identify(Field(body, "Original file or folder", original), "FreshOriginal");
@@ -58,13 +61,15 @@ internal sealed partial class Dialogs(Window owner)
         AddButton(buttons, "Cancel", window.Close, cancel: true);
         var prepare = AddButton(buttons, "Prepare backup", () => window.DialogResult = true,
             primary: true, id: "PrepareFresh", defaultAction: true);
-        source.TextChanged += (_, _) => ShowTarget();
-        destination.TextChanged += (_, _) => ShowTarget();
+        source.TextChanged += (_, _) => ShowTarget(edited: true);
+        destination.TextChanged += (_, _) => ShowTarget(edited: true);
         ShowTarget();
         return window.ShowDialog() == true ? (source.Text.Trim(), destination.Text.Trim()) : null;
 
-        void ShowTarget()
+        void ShowTarget(bool edited = false)
         {
+            if (edited)
+                feedback.Visibility = Visibility.Collapsed;
             prepare.IsEnabled = false;
             target.Text = "Choose an original file or folder and an existing backup folder.";
             try
@@ -275,7 +280,7 @@ internal sealed partial class Dialogs(Window owner)
     {
         var feedback = Identify(new TextBlock { TextWrapping = TextWrapping.Wrap }, "SettingsFeedback");
         AutomationProperties.SetLiveSetting(feedback, AutomationLiveSetting.Polite);
-        var (window, body, buttons) = Layout("Settings", 590, 710, feedback, "Settings");
+        var (window, body, buttons) = Layout("Settings", 590, 775, feedback, "Settings");
         window.Title = "Settings";
         var advanced = new StackPanel { Margin = new Thickness(6, 10, 0, 0) };
         var tuning = Identify(new Expander { Header = "Advanced comparison and copy settings", Content = advanced }, "Advanced");
@@ -449,7 +454,7 @@ internal sealed partial class Dialogs(Window owner)
             Owner = owner, Title = title + " · CopyKeel", Width = Math.Min(width, area.Width),
             Height = Math.Min(height, area.Height), MinWidth = Math.Min(360, area.Width),
             MinHeight = Math.Min(285, area.Height), ResizeMode = ResizeMode.CanResize,
-            WindowStartupLocation = WindowStartupLocation.CenterOwner, ShowInTaskbar = false,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner, ShowInTaskbar = false, UseLayoutRounding = true,
             FontFamily = owner.FontFamily, FontSize = owner.FontSize
         };
         if (id is not null)
@@ -470,14 +475,22 @@ internal sealed partial class Dialogs(Window owner)
         return (window, layout, buttons);
     }
 
-    private Button AddButton(Panel buttons, string label, Action action, bool primary = false, bool cancel = false,
+    private static Button AddButton(Panel buttons, string label, Action action, bool primary = false, bool cancel = false,
         string? id = null, bool defaultAction = false)
     {
         var button = new Button
         {
-            Content = label, IsDefault = defaultAction, IsCancel = cancel, Margin = new Thickness(0, 4, 6, 0),
-            Style = (Style)owner.FindResource(primary ? "PrimaryButton" : "ToolbarButton")
+            Content = label, IsDefault = defaultAction, IsCancel = cancel,
+            Margin = new Thickness(0, 4, 6, 0), Padding = new Thickness(primary ? 16 : 11, 5, primary ? 16 : 11, 5),
+            HorizontalAlignment = HorizontalAlignment.Left, MinHeight = 30
         };
+        if (primary)
+        {
+            button.FontWeight = FontWeights.SemiBold;
+            button.SetResourceReference(Control.BackgroundProperty, "KeelAccent");
+            button.SetResourceReference(Control.ForegroundProperty, "KeelAccentForeground");
+            button.SetResourceReference(Control.BorderBrushProperty, "KeelAccent");
+        }
         if (id is not null || cancel)
             Identify(button, id ?? "Cancel");
         button.Click += (_, _) => action();

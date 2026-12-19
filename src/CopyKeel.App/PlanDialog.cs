@@ -17,7 +17,8 @@ internal sealed partial class Dialogs
         var summary = plan.Summary;
         var title = version is not null ? (restore ? "Restore saved version" : "Export saved version") :
             freshItem is not null ? "Review fresh backup" : retry ? "Review remaining changes" : "Review and copy";
-        var (window, body, buttons) = Layout(title, 695, summary.LinkConflicts > 0 ? 695 : 505, id: "PlanReview");
+        var height = summary.LinkConflicts switch { 0 => 455, 1 => 555, _ => 690 };
+        var (window, body, buttons) = Layout(title, 695, height, id: "PlanReview");
         var destination = plan.Backup.DisplayPath;
         if (version is not null)
         {
@@ -34,19 +35,27 @@ internal sealed partial class Dialogs
                 source = Path.Combine(source, freshItem);
                 destination = Path.Combine(destination, freshItem);
             }
-            body.Children.Add(Identify(Copyable("From   " + source, "Original"), "PlanSource"));
+            AddPath("From", source, "PlanSource");
         }
-        body.Children.Add(Identify(Copyable("To   " + destination, "Destination"), "PlanDestination"));
+        AddPath("To", destination, "PlanDestination");
 
         if (version is null)
         {
-            var counts = $"{summary.Files - summary.Replacements - summary.Links:N0} new files   ·   " +
-                $"{summary.Replacements:N0} file replacements   ·   {summary.Directories:N0} new folders";
-            if (summary.Links > 0)
-                counts += $"   ·   {summary.Links:N0} links";
+            var changes = new List<string>();
+            Count(summary.Files - summary.Replacements - summary.Links, "new file");
+            Count(summary.Replacements, "file replacement");
+            Count(summary.Directories, "new folder");
+            Count(summary.Links, "link");
+            var counts = string.Join("   ·   ", changes);
             if (summary.Reviewed > 0)
-                counts += $"\n{summary.Reviewed:N0} of the replacements were selected after conflict review.";
+                counts += $"\nSelected after conflict review   {summary.Reviewed:N0} of {summary.Replacements:N0} replacements";
             body.Children.Add(Identify(Paragraph(counts, emphasized: true), "PlanCounts"));
+
+            void Count(long count, string label)
+            {
+                if (count > 0)
+                    changes.Add($"{count:N0} {label}{(count == 1 ? "" : "s")}");
+            }
         }
         if (summary.Replacements > 0)
             body.Children.Add(Identify(Paragraph(plan.Options.PreserveVersions
@@ -74,19 +83,23 @@ internal sealed partial class Dialogs
         AddButton(buttons, "Cancel", window.Close, cancel: true);
         if (summary.LinkConflicts > 0)
         {
-            body.Children.Add(Paragraph($"At {summary.LinkConflicts:N0} locations the backup already uses a link’s name.",
+            body.Children.Add(Paragraph(summary.LinkConflicts == 1
+                ? "One link has the same name as an existing backup item."
+                : $"{summary.LinkConflicts:N0} links have the same names as existing backup items.",
                 emphasized: true));
-            body.Children.Add(Paragraph("Keep both saves the current items beside the new links under the names below. " +
-                "Deleting removes the entire old items after the links are installed and checked, even if versions are on. " +
-                "Cancel and uncheck any locations you want to skip."));
+            body.Children.Add(Paragraph("Choose “Keep both” to save existing items under the names below. " +
+                "“Delete old items” permanently removes them after checking the new links, even if versions are on. " +
+                "To skip a location, cancel and uncheck its row."));
             AddLinkNames(body, plan);
             AddButton(buttons, "Delete old items…", () =>
             {
+                var affected = summary.LinkConflicts == 1
+                    ? Path.Combine(destination, plan.Operations[summary.LinkIndexes[0]].RelativePath)
+                    : $"All {summary.LinkConflicts:N0} listed locations in {destination}";
                 if (!new Dialogs(window).Confirm("Delete old backup items?",
-                    $"This also applies the other changes in this plan. After installing the links, permanently delete " +
-                    $"the existing items at all {summary.LinkConflicts:N0} listed locations in {destination}?\n\n" +
-                    "This includes all files and subfolders inside them, even items only in the backup. " +
-                    "These deletions bypass the Recycle Bin and saved versions.",
+                    $"After the links are installed, CopyKeel will permanently delete the existing items here.\n{affected}\n\n" +
+                    "This includes all their files and subfolders, even those only in the backup. " +
+                    "Deletion bypasses the Recycle Bin and saved versions. This also applies the rest of the plan.",
                     "Delete old items and copy"))
                     return;
                 delete = true;
@@ -104,15 +117,25 @@ internal sealed partial class Dialogs
         if (window.ShowDialog() != true)
             return null;
         return delete ? await Task.Run(() => plan.WithLinkConflictRemoval(true)) : plan;
+
+        void AddPath(string label, string path, string id)
+        {
+            var row = new DockPanel();
+            var field = Identify(Copyable(path, label), id);
+            row.Children.Add(new Label { Content = label, Width = 52, Target = field });
+            row.Children.Add(field);
+            body.Children.Add(row);
+        }
     }
 
-    private void AddLinkNames(Panel body, SyncPlan plan)
+    private static void AddLinkNames(Panel body, SyncPlan plan)
     {
         // Use the immutable plan's offsets. Avoid building strings for every conflict up front.
         const int pageSize = 50;
         var offsets = plan.Summary.LinkIndexes;
         var first = 0;
         var paths = Identify(new ListBox { MaxHeight = 145, Margin = new Thickness(0, 0, 0, 8) }, "LinkNames");
+        ScrollViewer.SetHorizontalScrollBarVisibility(paths, ScrollBarVisibility.Auto);
         AutomationProperties.SetName(paths, "Existing backup items and their saved names");
         body.Children.Add(paths);
         var pages = new WrapPanel { Visibility = offsets.Length > pageSize ? Visibility.Visible : Visibility.Collapsed };

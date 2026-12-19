@@ -21,13 +21,16 @@ public sealed partial class DesktopTests
             Assert.InRange(start.X, 0, dialog.ActualWidth - action.ActualWidth + 1);
             Assert.InRange(start.Y, 0, dialog.ActualHeight - action.ActualHeight + 1);
         }
+        DesktopLayoutTests.Capture(dialog, 192, "compact-" + AutomationProperties.GetAutomationId(dialog));
     }
 
     private static async Task Settings(DesktopCase test)
     {
+        ((CopyKeel.App.App)Application.Current).ApplyTheme(AppTheme.Light);
         var inspection = InspectDialog(test.Window, "Settings", dialog =>
         {
             Assert.Equal("Settings", dialog.Title);
+            DesktopLayoutTests.Capture(dialog, 96, "settings");
             CheckFooter(dialog);
             var scroll = ById<ScrollViewer>(dialog, "DialogScroll");
             var advanced = ById<Expander>(dialog, "Advanced");
@@ -68,9 +71,11 @@ public sealed partial class DesktopTests
 
     private static async Task LinkChoices(MainWindow window, SyncPlan linkPlan)
     {
+        ((CopyKeel.App.App)Application.Current).ApplyTheme(AppTheme.Dark);
         var dialogs = new Dialogs(window);
         var view = InspectDialog(window, "PlanReview", dialog =>
         {
+            DesktopLayoutTests.Capture(dialog, 96, "link-approval");
             CheckFooter(dialog);
             var names = ById<ListBox>(dialog, "LinkNames");
             Assert.Contains("blocked  →  blocked (saved ", Assert.IsType<string>(Assert.Single(names.Items.Cast<object>())));
@@ -105,6 +110,37 @@ public sealed partial class DesktopTests
         Assert.False(Assert.Single(linkPlan.Operations, operation => operation.Keep is not null).Keep!.RemoveAfterInstall);
     }
 
+    [Fact]
+    public Task Every_displaced_name_can_be_reviewed_before_deletion() => Scenario(async test =>
+    {
+        var disk = new WindowsFileSystem();
+        var original = disk.Identify(test.Source);
+        var backup = disk.Identify(test.Target);
+        for (var index = 0; index < 51; index++)
+        {
+            var name = $"link-{index:D2}";
+            SymbolicLinkTests.GiveLink(original, name, SymbolicLinkStamp.WindowsTag, "target", directory: true);
+            File.WriteAllText(Path.Combine(test.Target, name), "existing");
+        }
+        var session = new ComparisonService(disk).Compare(original, backup, new(), new(CancellationToken.None), new());
+        var plan = PlanBuilder.Build(session, Guid.NewGuid(), new(), 4096, availableBytes: disk.Details(backup).AvailableBytes);
+        var inspection = InspectDialog(test.Window, "PlanReview", dialog =>
+        {
+            var list = ById<ListBox>(dialog, "LinkNames");
+            var values = list.Items.Cast<string>().ToList();
+            var next = ById<Button>(dialog, "NextLinks");
+            Click(next);
+            Assert.False(next.IsEnabled);
+            values.AddRange(list.Items.Cast<string>());
+            Assert.Equal(plan.Operations.Select(item => $"{item.RelativePath}  →  {KeptBackup.Name(item.RelativePath, item.Keep!.Id)}"), values);
+            Click(ById<Button>(dialog, "PreviousLinks"));
+            Assert.Equal(values[0], list.Items[0]);
+        });
+        Assert.Null(await new Dialogs(test.Window).ConfirmPlan(plan));
+        await inspection;
+        Assert.Equal(51, Directory.EnumerateFiles(test.Target).Count());
+    });
+
     private static async Task FreshBackup(DesktopCase test)
     {
         var (window, model, _, _, _) = test;
@@ -125,6 +161,7 @@ public sealed partial class DesktopTests
         await choose;
         await InspectDialog(window, "FreshBackup", dialog =>
         {
+            DesktopLayoutTests.Capture(dialog, 96, "fresh-correction");
             Assert.Equal(file, ById<TextBox>(dialog, "FreshOriginal").Text);
             Assert.Equal(test.Source, ById<TextBox>(dialog, "FreshParent").Text);
             Assert.False(string.IsNullOrWhiteSpace(ById<TextBlock>(dialog, "FreshError").Text));
@@ -162,7 +199,7 @@ public sealed partial class DesktopTests
             Assert.DoesNotContain("SHA-256", ById<TextBlock>(dialog, "ReviewEvidence").Text);
             Assert.False(ById<Button>(dialog, "SelectOriginal").IsDefault);
         });
-        Assert.Equal(IssueAction.Close, dialogs.ReviewIssue(item.Name, item, ComparisonIssue.For(item)!, true, _ => ""));
+        Assert.Equal(IssueAction.Close, dialogs.ReviewIssue(item.Name, item, ComparisonIssue.For(item)!, true, _ => Task.FromResult("")));
         await preview;
 
         var bulk = InspectDialog(test.Window, "BulkReview", dialog =>
@@ -187,6 +224,7 @@ public sealed partial class DesktopTests
         var version = new SavedVersion("review.txt", DateTimeOffset.UtcNow.AddDays(-2), 4);
         var select = InspectDialog(test.Window, "Versions", dialog =>
         {
+            DesktopLayoutTests.Capture(dialog, 96, "versions");
             var delete = ById<Button>(dialog, "DeleteVersion");
             Assert.False(delete.IsEnabled);
             Assert.False(ById<Button>(dialog, "ExportVersion").IsEnabled);
@@ -249,6 +287,7 @@ public sealed partial class DesktopTests
             "test digest", "Review the previous copy.", [], [RecoveryReviewAction.RestorePrevious], true);
         var review = InspectDialog(test.Window, "Recovery", dialog =>
         {
+            DesktopLayoutTests.Capture(dialog, 144, "recovery");
             Assert.Equal("sample.txt", ById<TextBlock>(dialog, "RecoveryName").Text);
             Assert.False(ById<Expander>(dialog, "EvidenceDetails").IsExpanded);
             Assert.Contains("test digest", ById<TextBox>(dialog, "RecoveryEvidence").Text);
