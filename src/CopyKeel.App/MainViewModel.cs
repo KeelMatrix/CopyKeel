@@ -1814,7 +1814,7 @@ internal sealed partial class MainViewModel : Observable
         {
             tracker?.Observe(OperationPhase.Cancelling, "");
             tracker?.Finish(false);
-            Status = "Operation cancelled.";
+            if (!restoreOpen) Status = "Operation cancelled.";
             throw;
         }
         catch
@@ -1861,7 +1861,7 @@ internal sealed partial class MainViewModel : Observable
         cancel?.Cancel();
         control?.Resume();
         progress?.Observe(OperationPhase.Cancelling, "");
-        Status = "Cancelling at the next safe boundary.";
+        if (!restoreOpen) Status = "Cancelling at the next safe boundary.";
         RefreshProgress();
         CommandManager.InvalidateRequerySuggested();
         return Task.CompletedTask;

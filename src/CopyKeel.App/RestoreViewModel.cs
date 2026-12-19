@@ -46,7 +46,7 @@ internal sealed partial class RestoreViewModel : Observable
         Add("To", _ => Browse(false));
         Add("Create", _ => Create(), () => HasSource);
         Add("Find", _ => Find(), () => HasSource && !string.IsNullOrWhiteSpace(Target));
-        Add("Check", _ => CheckAll(true), () => Ready && scope is { } s && s.MissingFiles + s.MissingDirectories > 0);
+        Add("Check", _ => CheckAll(true), () => Ready && current!.Get(0).CandidateCount > current.SelectedCount);
         Add("Clear", _ => CheckAll(false), CanRestore);
         Add("Review", row => Review(row as RestoreRow), () => Ready && highlighted.Any(r => r.ShowReview));
         Add("ReviewRow", row => Review(row as RestoreRow), () => Ready);
@@ -71,13 +71,14 @@ internal sealed partial class RestoreViewModel : Observable
     public RestoreProfile[] Profiles { get; }
     public bool HasProfiles => Profiles.Length > 1;
     public bool Idle => !running;
-    public bool HasResults => current is not null && !applied;
+    public bool HasResults => current is not null && !applied && !Finished;
     public bool Ready => HasResults && projection is null && revision == current!.Revision;
-    private bool HasSource => binding is not null || !string.IsNullOrWhiteSpace(Source);
+    private bool HasSource => !string.IsNullOrWhiteSpace(Source);
     private bool CanRestore() => Ready && current!.SelectedCount > 0;
     public bool CanScan => Ready && highlighted.Any(row => row.NeedsScan);
     public string Message { get => message; private set => Set(ref message, value); }
     public string FindLabel => Mode == 0 ? "Find missing items" : "Compare";
+    public bool ShowHints => current is null;
     public string Guidance => Mode == 0
         ? "Existing files stay untouched. CopyKeel checks missing items automatically."
         : "SHA-256 compares existing files. Only missing items start checked. Review differences to replace files.";
@@ -188,19 +189,27 @@ internal sealed partial class RestoreViewModel : Observable
     private async Task UseProfile(RestoreProfile choice)
     {
         profile = choice;
-        binding = choice.Saved?.Destination;
         if (choice.Saved is not { } saved)
         {
             Reset();
             return;
         }
+        binding = saved.Destination;
         source = "";
         target = saved.OriginalPath;
         created = null;
         suggested = true;
         Reset();
-        var resolved = await Host.Track((_, _) => ResolveSource(), heading: "Finding the backup drive");
-        source = resolved.DisplayPath;
+        try
+        {
+            var resolved = await Host.Track((_, _) => ResolveSource(), heading: "Finding the backup drive");
+            source = resolved.DisplayPath;
+        }
+        catch (Exception failure) when (failure is IOException or UnauthorizedAccessException)
+        {
+            binding = null;
+            throw new SafetyException("Reconnect the backup and reselect the profile, or choose a backup folder manually. " + failure.Message);
+        }
         Message = "Check the suggested restore folder. You can change either location without editing the profile.";
     }
 
@@ -227,20 +236,7 @@ internal sealed partial class RestoreViewModel : Observable
         }
     }
 
-    private RestoreLocations Guard()
-    {
-        if (manualBackup.Length == 0)
-            return new(store, protectedBackups);
-        try
-        {
-            return new(store, protectedBackups.Append(disk.Identify(manualBackup).Binding));
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
-        {
-            // An incomplete manual input isn't a binding. Saved and previously scanned locations remain protected.
-            return new(store, protectedBackups);
-        }
-    }
+    private RestoreLocations Guard() => new(store, protectedBackups, manualBackup);
 
     private async Task Create()
     {
@@ -285,7 +281,9 @@ internal sealed partial class RestoreViewModel : Observable
         scope = result.counts;
         source = current.Original.DisplayPath;
         target = current.Backup.DisplayPath;
-        if (Mode == 0 && scope.MissingFiles + scope.MissingDirectories > 0)
+        if (current.Get(0).Scan == ScanState.Failed)
+            filter = Filters.Single(f => f.Filter == RestoreFilter.Blocked);
+        else if (Mode == 0 && scope.MissingFiles + scope.MissingDirectories > 0 && scope.Existing > 0 && scope.Unchecked == 0)
             filter = Filters.Single(f => f.Filter == RestoreFilter.Missing);
         await Project();
     }

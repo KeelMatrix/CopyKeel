@@ -18,6 +18,11 @@ internal partial class RestoreWindow : Window
         Owner = owner;
         model = new(this, host, state);
         DataContext = model;
+        model.PropertyChanged += (_, args) =>
+        {
+            if (string.IsNullOrEmpty(args.PropertyName)) UpdateFind();
+        };
+        UpdateFind();
         Ambient.Attach(Results, EmptyGuide);
         var area = SystemParameters.WorkArea;
         MinWidth = Math.Min(MinWidth, area.Width);
@@ -26,6 +31,22 @@ internal partial class RestoreWindow : Window
         Height = Math.Min(Height, area.Height);
         Loaded += (_, _) => FromPath.Focus();
         Closed += (_, _) => model.CancelFilter();
+    }
+
+    private void UpdateFind()
+    {
+        if (!model.HasResults && !model.Finished)
+        {
+            Find.SetResourceReference(BackgroundProperty, "KeelAccent");
+            Find.SetResourceReference(ForegroundProperty, "KeelAccentForeground");
+            Find.FontWeight = FontWeights.SemiBold;
+        }
+        else
+        {
+            Find.ClearValue(BackgroundProperty);
+            Find.ClearValue(ForegroundProperty);
+            Find.ClearValue(FontWeightProperty);
+        }
     }
 
     private void WindowClosing(object? sender, CancelEventArgs e)
@@ -97,8 +118,8 @@ internal partial class RestoreWindow : Window
             SearchBox.Focus();
             SearchBox.SelectAll();
         }
-        else if (Results.IsKeyboardFocusWithin && Keyboard.Modifiers == ModifierKeys.None &&
-                 Keyboard.FocusedElement is not ButtonBase)
+        else if (e.OriginalSource is DependencyObject child && (child == Results || Results.IsAncestorOf(child)) &&
+                 Keyboard.Modifiers == ModifierKeys.None && child is not ButtonBase)
         {
             if (e.Key == Key.Space) model.ToggleChecks();
             else if (e.Key == Key.Enter && Results.CurrentItem is RestoreRow row) Activate(row);

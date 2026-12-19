@@ -21,7 +21,7 @@ internal sealed partial class RestoreViewModel
         new("Cannot restore", RestoreFilter.Blocked)];
     public RestoreRow[] Rows { get; private set; } = [];
     public bool Empty => Rows.Length == 0;
-    public string EmptyTitle => applied ? "Scan again to refresh results" :
+    public string EmptyTitle => applied ? (Idle ? "Scan again to refresh results" : "Restoring checked items") :
         !HasResults ? "Restore from backup" : projection is not null ? "Finding matches…" :
         HasFilter ? "No matches · Clear the filter to see all items" : "No items found";
     public string Summary

@@ -33,6 +33,17 @@ internal sealed class RestoreRow(ComparisonSession session, int id, bool expande
         _ => "Already exists"
     };
 
+    public string RestoreAction => Entry switch
+    {
+        _ when Blocked => "Cannot restore",
+        { Approved: true, Selected: true } => "Replace",
+        { Selected: true, IsDirectory: true } => "Create folder",
+        { Selected: true } => "Restore",
+        _ when NeedsScan => "Scan folder",
+        { Backup: not null } => "Keep",
+        _ => "Skip"
+    };
+
     public string RestoreHelp => Entry switch
     {
         _ when TypeConflict => "A file and a folder share this path. Restore elsewhere, or move the destination item and scan again.",

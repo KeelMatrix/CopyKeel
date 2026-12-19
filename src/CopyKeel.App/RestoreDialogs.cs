@@ -33,8 +33,9 @@ internal sealed partial class Dialogs
         if (rows.Length == 0 || rows.Any(row => !row.Reviewable || row.Entry.Approved))
             throw new ArgumentException("Highlight different files to review.");
         var (window, frame, buttons) = Frame("Which files should you keep?", 985, 470, "RestoreReview");
-        ExplainList(frame, $"These {rows.Length:N0} destination file(s) differ from the backup. Replacing them discards " +
-            "their current contents, including newer edits. You can still uncheck them before the final restore.");
+        var affected = rows.Length == 1 ? "This file differs" : $"These {rows.Length:N0} files differ";
+        ExplainList(frame, $"{affected} from the backup. Replacing a file discards its current contents, " +
+            "including newer edits. You can still uncheck files before the final restore.");
         var grid = ListGrid(frame, "Files proposed for replacement", rows.Select(row => new RestorePair(row)).ToArray());
         Column(grid, "Relative path", nameof(RestorePair.Path));
         Column(grid, "Backup", nameof(RestorePair.Backup), 225);
@@ -90,7 +91,8 @@ internal sealed partial class Dialogs
         {
             var check = Identify(new CheckBox
             {
-                Content = "I checked this drive and folder. A drive letter alone can refer to a different device.",
+                Content = Paragraph("I checked this drive and folder. A drive letter alone can refer to a different device."),
+                HorizontalContentAlignment = HorizontalAlignment.Stretch,
                 Margin = new Thickness(0, 8, 0, 0)
             }, "ConfirmDrive");
             check.Checked += (_, _) => { verifiedDrive = true; Enable(); };
@@ -101,7 +103,7 @@ internal sealed partial class Dialogs
         {
             var confirm = Identify(new CheckBox
             {
-                Content = Paragraph($"Replace {totals.Replacements:N0} reviewed destination file(s). Their current contents will be lost. No previous version will be saved.", true),
+                Content = Paragraph($"Replace the reviewed files ({totals.Replacements:N0}). Their current contents will be lost. No previous version will be saved.", true),
                 Margin = new Thickness(0, 10, 0, 0), HorizontalContentAlignment = HorizontalAlignment.Stretch
             }, "ConfirmReplacements");
             confirm.Checked += (_, _) => { verifiedFiles = true; Enable(); };
