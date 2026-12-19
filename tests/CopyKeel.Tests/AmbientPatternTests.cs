@@ -1,0 +1,69 @@
+using System.Windows;
+using CopyKeel.App;
+
+namespace CopyKeel.Tests;
+
+public sealed class AmbientPatternTests
+{
+    [Theory]
+    [InlineData(nameof(AmbientDesign.Weave))]
+    [InlineData(nameof(AmbientDesign.Tide))]
+    [InlineData(nameof(AmbientDesign.Bloom))]
+    public void Geometry_is_deterministic_and_bounded(string name)
+    {
+        var design = Enum.Parse<AmbientDesign>(name);
+        var first = new Point[AmbientPattern.Samples + 1];
+        var second = new Point[first.Length];
+        foreach (var (width, height) in new[] { (900, 480), (260, 810), (1730, 160) })
+        for (var seed = 0; seed < 48; seed++)
+        {
+            var pattern = new AmbientPattern(design, seed);
+            var repeat = new AmbientPattern(design, seed);
+            foreach (var t in new[] { 0d, 9, 26, 60, 543.5, 86400, 1_000_000 })
+            {
+                var frame = pattern.At(t, width, height);
+                var again = repeat.At(t, width, height);
+                if (design == AmbientDesign.Bloom)
+                    Assert.Equal(frame.Width, frame.Height);
+                for (var strand = 0; strand < AmbientPattern.Strands; strand++)
+                {
+                    pattern.Trace(frame, strand, first);
+                    repeat.Trace(again, strand, second);
+                    var count = design == AmbientDesign.Tide ? first.Length : AmbientPattern.Samples;
+                    Assert.True(first.AsSpan(0, count).SequenceEqual(second.AsSpan(0, count)));
+                    for (var i = 0; i < count; i++)
+                    {
+                        var pt = first[i];
+                        if (!(pt.X >= 0 && pt.X <= width && pt.Y >= 0 && pt.Y <= height))
+                            Assert.Fail($"Seed {seed} at {t}s put point {pt} outside {width} x {height}.");
+                    }
+                    if (design == AmbientDesign.Tide)
+                        Assert.True(first[^1].X - first[0].X > width * 0.9);
+                    else
+                        Assert.True((first[0] - first[count - 1]).Length < Math.Max(width, height) * 0.06);
+                }
+            }
+        }
+    }
+
+    [Fact]
+    public void Designs_vary_with_seed_and_time_without_jumping_between_frames()
+    {
+        foreach (var design in Enum.GetValues<AmbientDesign>())
+        {
+            var points = new Point[AmbientPattern.Samples + 1];
+            var nearby = new Point[points.Length];
+            var pattern = new AmbientPattern(design, 42);
+            pattern.Trace(pattern.At(9, 880, 510), 0, points);
+            pattern.Trace(pattern.At(9 + 1d / 24, 880, 510), 0, nearby);
+            Assert.NotEqual(points, nearby);
+            for (var i = 0; i < points.Length; i++)
+                Assert.InRange((nearby[i] - points[i]).Length, 0, 3.5);
+            var variation = new AmbientPattern(design, 12);
+            variation.Trace(variation.At(9, 880, 510), 0, nearby);
+            Assert.NotEqual(points, nearby);
+            pattern.Trace(pattern.At(369, 880, 510), 0, nearby);
+            Assert.NotEqual(points, nearby);
+        }
+    }
+}
