@@ -71,6 +71,7 @@ public sealed class ComparisonSession
     private readonly Stack<int> free = new();
     private readonly Dictionary<int, (DirectoryIdentity? Original, DirectoryIdentity? Backup)> directories = [];
     private int nextGeneration;
+    private ComparisonSummary? summary;
 
     public ComparisonSession(Endpoint original, Endpoint backup, ComparisonOptions options)
     {
@@ -87,6 +88,7 @@ public sealed class ComparisonSession
     public ComparisonOptions Options { get; private set; }
     public Guid Identity { get; } = Guid.NewGuid();
     public long Revision { get; private set; }
+    public int SelectedCount => nodes[0].SelectedCount;
     public SelectionTotals Selection
     {
         get
@@ -181,6 +183,9 @@ public sealed class ComparisonSession
 
     public ComparisonSummary Summarize(CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (summary is { } cached)
+            return cached with { Counts = [.. cached.Counts] };
         var counts = new long[Enum.GetValues<ComparisonStatus>().Length];
         long approvedReviews = 0, selectedReviews = 0, keepBoth = 0;
         foreach (var id in Traverse())
@@ -201,7 +206,8 @@ public sealed class ComparisonSession
         }
         if (nodes[0].Scan == ScanState.Failed)
             counts[(int)ComparisonStatus.Error]++;
-        return new(counts, nodes[0].Scan == ScanState.Complete, approvedReviews, selectedReviews, keepBoth);
+        summary = new(counts, nodes[0].Scan == ScanState.Complete, approvedReviews, selectedReviews, keepBoth);
+        return summary with { Counts = [.. counts] };
     }
 
     public void Select(IEnumerable<int> ids, bool? include, bool subtree = false)
@@ -218,22 +224,38 @@ public sealed class ComparisonSession
                 return true;
             }).ToArray();
         }
+        var reviewed = 0;
         foreach (var id in work)
         {
-            SetSelection(id, include);
-            if (subtree)
+            var before = nodes[id];
+            reviewed += SetSelection(id, include);
+            if (subtree && before.First >= 0)
+            {
                 foreach (var child in Traverse(id))
-                    SetSelection(child, include);
+                    reviewed += SetSelection(child, include);
+                RefreshSubtree(id);
+            }
+            else
+                Refresh(id);
+            PropagateSelection(id, before);
         }
         if (work.Length > 0)
-            Changed(work.Length == 1 ? work[0] : 0);
+            SelectionChanged(reviewed);
     }
 
     public void SelectAll(IEnumerable<int> ids, bool? include)
     {
-        foreach (var id in ids)
-            SetSelection(id, include);
-        Changed(0);
+        var reviewed = 0;
+        try
+        {
+            foreach (var id in ids)
+                reviewed += SetSelection(id, include);
+        }
+        finally
+        {
+            RefreshSubtree(0);
+            SelectionChanged(reviewed);
+        }
     }
 
     public void Exclude(int id)
@@ -260,20 +282,65 @@ public sealed class ComparisonSession
         ref var n = ref At(id);
         if (n.Result.Action != ProposedAction.Review || n.Scan != ScanState.Complete)
             throw new InvalidOperationException("This entry cannot be approved.");
-        n.Flags |= Approved | Selected | HasSelection;
-        Changed(id);
+        var before = n;
+        n.Flags |= Approved;
+        var reviewed = SetSelection(id, true);
+        Refresh(id);
+        PropagateSelection(id, before);
+        SelectionChanged(reviewed, (before.Flags & Approved) == 0 ? 1 : 0);
     }
 
-    private void SetSelection(int id, bool? include)
+    private int SetSelection(int id, bool? include)
     {
         ref var n = ref At(id);
         if (!Eligible(n))
-            return;
+            return 0;
+        var wasSelected = (n.Flags & Selected) != 0;
+        var selected = include ?? !wasSelected;
         n.Flags |= HasSelection;
-        if (include ?? (n.Flags & Selected) == 0)
+        if (selected)
             n.Flags |= Selected;
         else
             n.Flags &= unchecked((byte)~Selected);
+        return n.Result.Action != ProposedAction.Review || selected == wasSelected ? 0 : selected ? 1 : -1;
+    }
+
+    private void SelectionChanged(int reviewed, int approvals = 0)
+    {
+        if (summary is not null && (reviewed != 0 || approvals != 0))
+            summary = summary with
+            {
+                SelectedReviews = summary.SelectedReviews + reviewed,
+                ApprovedReviews = summary.ApprovedReviews + approvals
+            };
+        Revision++;
+    }
+
+    // Changing a checkbox must not visit every sibling in a wide directory.
+    private void PropagateSelection(int id, in Node before)
+    {
+        ref var after = ref At(id);
+        var selected = after.SelectedCount - before.SelectedCount;
+        var candidates = after.CandidateCount - before.CandidateCount;
+        var bytes = after.SelectedBytes - before.SelectedBytes;
+        var folders = after.SelectedDirectories - before.SelectedDirectories;
+        var implicitFolders = after.ImplicitDirectories - before.ImplicitDirectories;
+        for (var parent = after.Parent; parent >= 0; parent = nodes[parent].Parent)
+        {
+            ref var n = ref At(parent);
+            if (Eligible(n) && (n.Flags & Selected) == 0)
+            {
+                // The first/last checked descendant adds/removes this implicit parent.
+                var delta = (n.SelectedCount + selected > 0 ? 1 : 0) - (n.SelectedCount > 0 ? 1 : 0);
+                folders += delta;
+                implicitFolders += delta;
+            }
+            n.SelectedCount += selected;
+            n.CandidateCount += candidates;
+            n.SelectedBytes += bytes;
+            n.SelectedDirectories += folders;
+            n.ImplicitDirectories += implicitFolders;
+        }
     }
 
     private static bool Eligible(Node n) => n.Result.Action is ProposedAction.Copy or ProposedAction.Update or ProposedAction.Prepare ||
@@ -378,6 +445,33 @@ public sealed class ComparisonSession
         Drop(id);
     }
 
+    internal void RemoveMissing(HashSet<int> missing)
+    {
+        if (missing.Count == 0)
+            return;
+        foreach (var parent in missing.Select(id => nodes[id].Parent).Distinct().ToArray())
+        {
+            if (!Contains(parent) || missing.Contains(parent))
+                continue;
+            var previous = -1;
+            for (var child = nodes[parent].First; child >= 0;)
+            {
+                var next = nodes[child].Next;
+                if (missing.Contains(child))
+                {
+                    if (previous < 0)
+                        At(parent).First = next;
+                    else
+                        At(previous).Next = next;
+                    Drop(child);
+                }
+                else
+                    previous = child;
+                child = next;
+            }
+        }
+    }
+
     internal void MarkDirectoryUnscanned(int id)
     {
         ClearChildren(id);
@@ -453,6 +547,15 @@ public sealed class ComparisonSession
 
     internal void Changed(int root)
     {
+        summary = null;
+        RefreshSubtree(root);
+        for (var parent = nodes[root].Parent; parent >= 0; parent = nodes[parent].Parent)
+            Refresh(parent);
+        Revision++;
+    }
+
+    private void RefreshSubtree(int root)
+    {
         var id = root;
         while (true)
         {
@@ -462,12 +565,7 @@ public sealed class ComparisonSession
             {
                 Refresh(id);
                 if (id == root)
-                {
-                    for (var parent = nodes[root].Parent; parent >= 0; parent = nodes[parent].Parent)
-                        Refresh(parent);
-                    Revision++;
                     return;
-                }
                 if (nodes[id].Next < 0)
                     id = nodes[id].Parent;
                 else

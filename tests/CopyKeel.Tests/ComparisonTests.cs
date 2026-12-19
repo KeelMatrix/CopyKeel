@@ -227,6 +227,68 @@ public sealed class ComparisonTests
     }
 
     [Fact]
+    public void Selection_keeps_implicit_parents_review_counts_and_cached_summaries_in_sync()
+    {
+        var disk = new TestDisk();
+        disk.Put(Source, "", new("new", Folder), new("review", File));
+        disk.Put(Source, "new", new DiskEntry("nested", Folder));
+        disk.Put(Source, @"new\nested", new("one", File), new("two", File));
+        disk.Put(Target, "", new DiskEntry("review", File with { Size = 2 }));
+        var service = new ComparisonService(disk);
+        var session = service.Compare(Source, Target, new(), Control, new());
+        var initial = session.Summarize();
+        var review = Entry(session, "review").Id;
+        session.SelectAll(session.Traverse(), false);
+        session.Select([Entry(session, "one").Id], true);
+        Assert.Equal(1, session.SelectedCount);
+        Assert.Equal(new SelectionTotals(1, 2, File.Size), session.Selection);
+        Assert.Equal(2, PlanBuilder.Build(session, Guid.NewGuid(), new(), 4096).Operations.Count(item => item.Implicit));
+        session.ApproveReview(review);
+        session.ApproveReview(review);
+        var approved = session.Summarize();
+        Assert.Equal(0, initial.ApprovedReviews);
+        Assert.Equal(1, approved.ApprovedReviews);
+        Assert.Equal(1, approved.SelectedReviews);
+        Assert.Equal(new SelectionTotals(2, 2, 2 * File.Size), session.Selection);
+        session.Select([review], false);
+        Assert.Equal(0, session.Summarize().SelectedReviews);
+        Assert.Equal(1, approved.SelectedReviews);
+        session.Select([Entry(session, "new").Id, Entry(session, "nested").Id], false, subtree: true);
+        Assert.Equal(default, session.Selection);
+        Assert.Equal(0, session.SelectedCount);
+        session.SelectAll(session.Traverse(), true);
+        Assert.Equal(new SelectionTotals(3, 2, 3 * File.Size), session.Selection);
+        Assert.Equal(1, session.Summarize().SelectedReviews);
+        disk.Put(Target, "", new DiskEntry("review", File));
+        service.Rescan(session, review, Control, new());
+        Assert.Equal(0, session.Summarize().ApprovedReviews);
+        Assert.Equal(0, session.Summarize().SelectedReviews);
+        Assert.Equal(1, session.Summarize().Unchanged);
+    }
+
+    [Fact]
+    public void Matching_entries_use_the_same_predicate_without_sorting_or_changing_hidden_children()
+    {
+        var disk = new TestDisk();
+        disk.Put(Source, "", new("docs", Folder), new("note2", File), new("note3", File));
+        disk.Put(Source, "docs", new("note1", File), new("hidden", File));
+        var session = new ComparisonService(disk).Compare(Source, Target, new(), Control, new());
+        var query = new ResultQuery("note", ComparisonStatus.New, false, ResultField.Path, true);
+        Assert.True(query.IsFlat);
+        var result = query.Build(session, new HashSet<int>());
+        Assert.Equal(result.Reverse(), query.MatchingIds(session));
+        session.SelectAll(query.MatchingIds(session), false);
+        Assert.Equal(2, session.SelectedCount);
+        Assert.True(Entry(session, "hidden").Selected);
+        Assert.True(Entry(session, "docs").Selected);
+        Assert.All(result, id => Assert.False(session.Get(id).Selected));
+        using var cancellation = new CancellationTokenSource();
+        cancellation.Cancel();
+        Assert.ThrowsAny<OperationCanceledException>(() => session.SelectAll(query.MatchingIds(session, cancellation.Token), true));
+        Assert.Equal(2, session.SelectedCount);
+    }
+
+    [Fact]
     public void A_changed_file_is_reported_and_never_claimed_as_verified()
     {
         var disk = new TestDisk();

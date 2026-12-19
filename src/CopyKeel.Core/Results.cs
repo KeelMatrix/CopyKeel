@@ -8,28 +8,33 @@ public sealed record ResultQuery(string Search, ComparisonStatus? Status, bool F
     public static bool NeedsAttention(ComparisonStatus status) =>
         status is ComparisonStatus.Conflict or ComparisonStatus.Different or ComparisonStatus.Error;
 
-    public int[] Build(ComparisonSession session, IReadOnlySet<int> expanded, CancellationToken cancellationToken = default)
+    public bool IsFlat => Flat || !string.IsNullOrWhiteSpace(Search) || Status.HasValue || NeedsAttentionOnly;
+
+    public IEnumerable<int> MatchingIds(ComparisonSession session, CancellationToken cancellationToken = default)
     {
         var searching = !string.IsNullOrWhiteSpace(Search);
-        var all = Flat || searching || Status.HasValue || NeedsAttentionOnly;
-        if (all)
+        var includeRoot = (NeedsAttentionOnly || Status == ComparisonStatus.Error) && session.Get(0).Scan == ScanState.Failed;
+        foreach (var id in session.Traverse(includeRoot: includeRoot))
         {
-            var results = new List<int>();
-            var includeRoot = (NeedsAttentionOnly || Status == ComparisonStatus.Error) && session.Get(0).Scan == ScanState.Failed;
-            foreach (var id in session.Traverse(includeRoot: includeRoot))
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                var entry = session.Get(id);
-                if (NeedsAttentionOnly && (!NeedsAttention(entry.Result.Status) || entry.Approved))
-                    continue;
-                if (Status is { } status && status != entry.Result.Status &&
-                    (status != ComparisonStatus.Unscanned || entry.Scan != ScanState.Unscanned))
-                    continue;
-                if (searching && !entry.Name.Contains(Search, StringComparison.OrdinalIgnoreCase) &&
-                    !session.GetPath(id).Contains(Search, StringComparison.OrdinalIgnoreCase))
-                    continue;
-                results.Add(id);
-            }
+            cancellationToken.ThrowIfCancellationRequested();
+            var entry = session.Get(id);
+            if (NeedsAttentionOnly && (!NeedsAttention(entry.Result.Status) || entry.Approved))
+                continue;
+            if (Status is { } status && status != entry.Result.Status &&
+                (status != ComparisonStatus.Unscanned || entry.Scan != ScanState.Unscanned))
+                continue;
+            if (searching && !entry.Name.Contains(Search, StringComparison.OrdinalIgnoreCase) &&
+                !session.GetPath(id).Contains(Search, StringComparison.OrdinalIgnoreCase))
+                continue;
+            yield return id;
+        }
+    }
+
+    public int[] Build(ComparisonSession session, IReadOnlySet<int> expanded, CancellationToken cancellationToken = default)
+    {
+        if (IsFlat)
+        {
+            var results = MatchingIds(session, cancellationToken).ToList();
             if (Sort == ResultField.Path)
             {
                 var keyed = new List<(int Id, string Path)>(results.Count);
