@@ -197,7 +197,13 @@ public static class PlanBuilder
                 backupParent = created;
             }
             indices[index] = operations.Count;
-            operations.Add(operation with { ParentOperation = parent, BackupParent = backupParent });
+            // A retry is a new approval. Permanent removal was authorized only for the prior run.
+            operations.Add(operation with
+            {
+                ParentOperation = parent,
+                BackupParent = backupParent,
+                Keep = operation.Keep is { } keep ? keep with { RemoveAfterInstall = false } : null
+            });
         }
         var list = operations.ToImmutable();
         return new(plan.SessionIdentity, plan.Revision, plan.ProfileId, plan.Original, plan.Backup, plan.Options, list,

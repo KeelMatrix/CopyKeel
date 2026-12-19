@@ -286,7 +286,12 @@ public sealed class SymbolicLinkTests : IDisposable
         Assert.Equal(27, plan.Summary.Links);
         Assert.Equal(27, plan.Summary.LinkConflicts);
         Assert.Equal(0, plan.Summary.Replacements);
-        Assert.Equal(Enumerable.Range(0, 27), plan.WithLinkConflictRemoval(true).Summary.LinkIndexes);
+        var destructive = plan.WithLinkConflictRemoval(true);
+        Assert.Equal(Enumerable.Range(0, 27), destructive.Summary.LinkIndexes);
+        var retry = PlanBuilder.Retry(destructive, new HashSet<int> { 12 }, 4096);
+        Assert.False(Assert.Single(retry.Operations).Keep!.RemoveAfterInstall);
+        Assert.Equal(0, Assert.Single(retry.Summary.LinkIndexes));
+        Assert.True(destructive.Operations[12].Keep!.RemoveAfterInstall);
         var report = new CopyEngine(disk, state.Recovery).Execute(plan.Approve(session), control, new(plan));
         Assert.True(report.Successful, string.Join(Environment.NewLine, report.Issues.Where(issue => !issue.Warning)));
         foreach (var operation in plan.Operations)
