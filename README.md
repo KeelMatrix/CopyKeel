@@ -1,5 +1,11 @@
 # CopyKeel
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/branding/header-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/branding/header-light.png">
+  <img alt="CopyKeel by KeelMatrix — Safe passage for your files. Manual backup and restore for Windows." src="docs/branding/header-light.png">
+</picture>
+
 CopyKeel is a Windows x64 desktop application for manual backups and selective restores. The backup contains ordinary files and folders. Open it in Explorer without CopyKeel.
 
 ## Back up files
