@@ -6,6 +6,8 @@ namespace CopyKeel.App;
 
 public partial class App : Application
 {
+    static App() => DropDowns.RegisterComboBoxes();
+
     private AppTheme theme;
 
     protected override void OnStartup(StartupEventArgs e)

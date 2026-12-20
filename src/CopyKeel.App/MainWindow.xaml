@@ -340,7 +340,7 @@
                                 </Button.ContextMenu>
                             </Button>
                             <Button HorizontalAlignment="Stretch" Padding="3,3" Content="Settings…" Command="{Binding Commands[Settings]}"/>
-                            <Button HorizontalAlignment="Stretch" Padding="3,3" Click="Menu_Click" Content="Tools ▾"
+                            <Button HorizontalAlignment="Stretch" Padding="3,3" x:Name="ToolsMenuButton" Click="Menu_Click" Content="Tools ▾"
                                     ToolTip="Restore files, verify backups, find duplicates or review interrupted changes.">
                                 <Button.ContextMenu>
                                     <ContextMenu>
@@ -508,7 +508,7 @@
                     <StackPanel>
                         <StackPanel Visibility="{Binding ShowComparisonTools, Converter={StaticResource VisibleWhenTrue}}">
                             <UniformGrid Columns="3" Margin="0,0,0,6">
-                                <Button Content="Checks ▾" Margin="0,0,4,0" Padding="4,3" HorizontalAlignment="Stretch" Click="Menu_Click"
+                                <Button x:Name="ChecksMenuButton" Content="Checks ▾" Margin="0,0,4,0" Padding="4,3" HorizontalAlignment="Stretch" Click="Menu_Click"
                                         ToolTip="Change which items are checked, including other pages. A highlighted row is not necessarily checked.">
                                     <Button.ContextMenu>
                                         <ContextMenu>
@@ -521,8 +521,12 @@
                                         </ContextMenu>
                                     </Button.ContextMenu>
                                 </Button>
-                                <Button Content="Columns ▾" Padding="3,3" HorizontalAlignment="Stretch" Click="Columns_Click"
-                                        ToolTip="Choose which details to show in the comparison."/>
+                                <Button x:Name="ColumnsMenuButton" Content="Columns ▾" Padding="3,3" HorizontalAlignment="Stretch" Click="Menu_Click"
+                                        ToolTip="Choose which details to show in the comparison.">
+                                    <Button.ContextMenu>
+                                        <ContextMenu Opened="Columns_Opened"/>
+                                    </Button.ContextMenu>
+                                </Button>
                                 <Button Content="Export…" Margin="4,0,0,0" Padding="4,3" HorizontalAlignment="Stretch"
                                         Command="{Binding Commands[Report]}" ToolTip="Export comparison results."/>
                             </UniformGrid>

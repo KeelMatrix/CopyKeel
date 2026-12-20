@@ -24,6 +24,8 @@ public partial class MainWindow : Window
     {
         InitializeComponent();
         Ambient.Attach(ResultGrid, ComparisonEmpty);
+        foreach (var button in new[] { ProfileMenuButton, ToolsMenuButton, ChecksMenuButton, ColumnsMenuButton })
+            DropDowns.Attach(button);
         model = new(this, store, launchExplorer);
         model.PropertyChanged += ModelChanged;
         DataContext = model;
@@ -151,13 +153,13 @@ public partial class MainWindow : Window
 
     private void Menu_Click(object sender, RoutedEventArgs e)
     {
-        if (sender is Button { ContextMenu: { } menu } button)
-            OpenMenu(button, menu);
-    }
-
-    private void OpenMenu(FrameworkElement control, ContextMenu menu)
-    {
-        menu.PlacementTarget = control;
+        if (sender is not Button { ContextMenu: { } menu } button) return;
+        if (menu.IsOpen)
+        {
+            menu.IsOpen = false;
+            return;
+        }
+        menu.PlacementTarget = button;
         menu.Placement = PlacementMode.Bottom;
         UpdateMenuCommands(menu);
         menu.IsOpen = true;
@@ -178,9 +180,10 @@ public partial class MainWindow : Window
             model.RunCommand(action);
     }
 
-    private void Columns_Click(object sender, RoutedEventArgs e)
+    private void Columns_Opened(object sender, RoutedEventArgs e)
     {
-        var menu = new ContextMenu();
+        var menu = (ContextMenu)sender;
+        menu.Items.Clear();
         foreach (var column in ResultGrid.Columns.Where(column => column.SortMemberPath is not ("" or "Name")))
         {
             var toggle = new MenuItem { Header = column.Header, IsCheckable = true, IsChecked = column.Visibility == Visibility.Visible,
@@ -188,7 +191,6 @@ public partial class MainWindow : Window
             toggle.Click += (_, _) => column.Visibility = toggle.IsChecked ? Visibility.Visible : Visibility.Collapsed;
             menu.Items.Add(toggle);
         }
-        OpenMenu((Button)sender, menu);
     }
 
     private void Results_SelectionChanged(object sender, SelectionChangedEventArgs e)
