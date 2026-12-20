@@ -64,10 +64,12 @@ internal sealed partial class Dialogs
             if (item is null)
                 return;
 
-            name.Text = (item.IsRestore ? "Interrupted restore · " : "") + System.IO.Path.GetFileName(item.OriginalLocation);
+            name.Text = (item.IsMove ? "Interrupted move · " : item.IsRestore ? "Interrupted restore · " : "") +
+                System.IO.Path.GetFileName(item.OriginalLocation);
             reason.Text = ComparisonIssue.Explain(item.Reason, item.IsRestore);
-            remaining.Text = $"Destination   {State(item.Installed)}\nPrevious copy   {State(item.Previous)}\n" +
-                $"Temporary copy   {State(item.Temporary)}";
+            remaining.Text = item.IsMove
+                ? $"New backup name · {State(item.Installed)}\n{item.OriginalLocation}\nPrevious backup name · {State(item.Previous)}\n{item.MoveSourceLocation}"
+                : $"Destination   {State(item.Installed)}\nPrevious copy   {State(item.Previous)}\nTemporary copy   {State(item.Temporary)}";
             if (item.PreservedFiles.Count != 0)
                 remaining.Text += $"\n{item.PreservedFiles.Count:N0} items saved separately. See locations below.";
             var options = new List<string>();
@@ -78,9 +80,12 @@ internal sealed partial class Dialogs
             if (preserve.IsEnabled)
                 options.Add("Preserve conflicts moves the uncertain items to unused names so you can keep and inspect them.");
             if (complete.IsEnabled)
-                options.Add("Mark resolved keeps the files where they are and clears this record after a final check.");
+                options.Add(item.IsMove
+                    ? "Mark resolved only after checking both names and ensuring the file is accounted for. No files are changed."
+                    : "Mark resolved keeps the files where they are and clears this record after a final check.");
             if (retry.IsEnabled)
-                options.Add("Retry checks again and completes any repair the evidence allows.");
+                options.Add(item.IsMove ? "Retry identifies the verified file at its old or new name and leaves it there."
+                    : "Retry checks again and completes any repair the evidence allows.");
             if (!explorer.IsEnabled)
                 options.Add(item.Id == Guid.Empty
                     ? "CopyKeel cannot verify this record. Keep the record and files for inspection."
@@ -126,6 +131,8 @@ internal sealed partial class Dialogs
     {
         var (title, message) = action switch
         {
+            RecoveryReviewAction.RetryAutomatic when item.IsMove => ("Check interrupted move",
+                "Check both recorded backup names and verify the identified file. No file will be moved or removed."),
             RecoveryReviewAction.RetryAutomatic => ("Retry automatic recovery",
                 "Recheck this record and apply the repair supported by its evidence. If the new copy is verified, CopyKeel may remove the previous file."),
             RecoveryReviewAction.RestorePrevious when item.IsRestore => ("Return previous file",
@@ -134,6 +141,9 @@ internal sealed partial class Dialogs
                 "Move the identified previous backup to the destination. The destination must be vacant."),
             RecoveryReviewAction.PreserveConflicts => ("Preserve conflicting files",
                 "Move the conflicting files to separate, unused names in the affected folder so they remain available for inspection."),
+            RecoveryReviewAction.Complete when item.IsMove => ("Mark move resolved",
+                $"Confirm that you checked both backup locations and accounted for the moved file, including any copy you saved elsewhere. " +
+                $"CopyKeel will clear this record without changing files.\n\nPrevious name\n{item.MoveSourceLocation}"),
             RecoveryReviewAction.Complete => ("Mark recovery resolved",
                 "Confirm that you reviewed the files for this record. CopyKeel will keep the files and remove the active record once every file is accounted for."),
             _ => throw new ArgumentOutOfRangeException(nameof(action))

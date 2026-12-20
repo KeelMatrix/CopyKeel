@@ -66,7 +66,8 @@ internal sealed partial class MainViewModel
     public string ReportLocations { get; private set; } = "";
     public string ReportHelp { get; private set; } = "";
 
-    private void PresentReport(RunReport report, IReadOnlyDictionary<RunStatus, long> counts, string? freshItem = null)
+    private void PresentReport(RunReport report, IReadOnlyDictionary<RunStatus, long> counts, string? freshItem = null,
+        long moved = 0, long reused = 0)
     {
         var plan = report.Plan;
         ReportLocations = plan.IsArchiveTransfer
@@ -75,7 +76,8 @@ internal sealed partial class MainViewModel
                 ? $"{Path.Combine(plan.Original.DisplayPath, freshItem)} → {Path.Combine(plan.Backup.DisplayPath, freshItem)}"
                 : $"{plan.Original.DisplayPath} → {plan.Backup.DisplayPath}";
         ReportNeedsRecovery = counts.ContainsKey(RunStatus.CompletedRecoveryPending) || counts.ContainsKey(RunStatus.RecoveryRequired);
-        var title = report.DryRun ? "Dry run" : plan.IsArchiveTransfer ? "Version transfer" : "Backup";
+        var title = report.DryRun ? "Dry run" : plan.IsArchiveTransfer ? "Version transfer" :
+            plan.Summary.Moves > 0 ? "Backup moves" : "Backup";
         var incomplete = report.Interrupted || report.ErrorCount > 0 ||
             counts.Any(pair => pair.Key != RunStatus.Completed && pair.Value > 0);
         var outcome = ReportNeedsRecovery ? "needs recovery" : report.Interrupted ? "interrupted" :
@@ -90,7 +92,16 @@ internal sealed partial class MainViewModel
         Add(RunStatus.CompletedRecoveryPending, "installed, recovery pending");
         Add(RunStatus.CompletedCleanupPending, "links installed, old items remain");
         Add(RunStatus.IncompleteMetadata, "with incomplete folder details");
-        Add(RunStatus.Completed, report.DryRun ? "validated" : "completed");
+        if (plan.Summary.Moves > 0)
+        {
+            parts.Add(report.DryRun ? $"{moved:N0} moves validated" :
+                $"{moved:N0} of {plan.Summary.Moves:N0} files moved · {Text.Bytes(reused)} reused");
+            var folders = counts.GetValueOrDefault(RunStatus.Completed) - moved;
+            if (folders > 0)
+                parts.Add($"{folders:N0} folders {(report.DryRun ? "validated" : "created")}");
+        }
+        else
+            Add(RunStatus.Completed, report.DryRun ? "validated" : "completed");
         if (plan.Summary.Partial)
             parts.Add("Partial comparison");
         if (report.OmittedIssues > 0)
@@ -100,6 +111,7 @@ internal sealed partial class MainViewModel
             counts.ContainsKey(RunStatus.CompletedCleanupPending) ? "Check the saved items listed below before removing anything." :
             incomplete ? "Check the messages below. Compare again after resolving the problem." :
             report.DryRun ? "No files were copied. Return to Comparison to review and copy your selection." :
+            plan.Summary.Moves > 0 ? "The selected backup files were moved. Compare again to find any remaining changes." :
             "All approved changes were applied. Compare again to refresh the results.";
         if (report.RetrySucceeded && incomplete)
             ReportHelp = "Retry succeeded. Other items still need attention. " + ReportHelp;

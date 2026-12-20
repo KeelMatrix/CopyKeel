@@ -16,7 +16,7 @@ internal sealed partial class Dialogs
         var (window, body, buttons) = Layout("Find renamed or moved files", 590, 310, id: "RenameMethod");
         body.Children.Add(Paragraph("Compare files found on only one side. This analysis does not move or change files."));
         body.Children.Add(Paragraph("Size only finds possible matches quickly. Different files can have the same size."));
-        body.Children.Add(Paragraph("SHA-256 reads equal-sized files to confirm that their contents match. This can take longer."));
+        body.Children.Add(Paragraph("SHA-256 reads equal-sized files to confirm their contents. You can then review and move suitable existing backup files to their new names."));
         bool? verify = null;
         AddButton(buttons, "Cancel", window.Close, cancel: true);
         AddButton(buttons, "Size only", () => Choose(false), id: "SizeOnly");
@@ -44,12 +44,14 @@ internal sealed partial class Dialogs
         window.ShowDialog();
     }
 
-    public void ShowAdvisories(AdvisoryResult result, bool duplicates, bool complete)
+    public void ShowAdvisories(AdvisoryResult result, bool duplicates, bool complete, bool verifiedMoves = false)
     {
         var (window, frame, buttons) = Frame(duplicates ? "Duplicate originals" : "Possible renames and moves",
             815, 565, "Advisories");
         var groups = result.Groups.Take(500).ToArray();
         var summary = groups.Length == 0 ? "No matching groups found." : $"Showing {groups.Length:N0} of {result.Groups.Count:N0} groups.";
+        if (verifiedMoves)
+            summary += " No verified moves from this list are available. You can still use ordinary backup copying.";
         if (!complete)
             summary += " Only scanned items were checked.";
         if (result.Omitted > 0)
@@ -69,7 +71,10 @@ internal sealed partial class Dialogs
         Column(grid, "Originals", nameof(AdvisoryGroup.OriginalCount), 100, "N0");
         if (!duplicates)
             Column(grid, "Backups", nameof(AdvisoryGroup.BackupCount), 100, "N0");
-        SelectionDetails<AdvisoryGroup>(frame, grid, item => string.Join("\n", item.Examples), rows: 6);
+        if (verifiedMoves)
+            Column(grid, "Move status", nameof(AdvisoryGroup.MoveNote), 210);
+        SelectionDetails<AdvisoryGroup>(frame, grid, item => string.Join("\n", item.Examples) +
+            (item.MoveNote is { } reason ? "\n\n" + ComparisonIssue.Explain(reason) : ""), rows: 6);
         AddButton(buttons, "Close", window.Close, cancel: true);
         window.ShowDialog();
     }

@@ -15,9 +15,11 @@ internal sealed partial class Dialogs
         if (plan.Restore.HasValue || plan.IsArchiveTransfer != (version is not null) || plan.Operations.IsDefaultOrEmpty)
             throw new ArgumentException("Choose the changes to review first.");
         var summary = plan.Summary;
-        var title = version is not null ? (restore ? "Restore saved version" : "Export saved version") :
+        var moving = summary.Moves > 0;
+        var title = moving ? (retry ? "Review remaining moves" : "Review backup moves") :
+            version is not null ? (restore ? "Restore saved version" : "Export saved version") :
             freshItem is not null ? "Review fresh backup" : retry ? "Review remaining changes" : "Review and copy";
-        var height = summary.LinkConflicts switch { 0 => 455, 1 => 555, _ => 690 };
+        var height = moving ? 660 : summary.LinkConflicts switch { 0 => 455, 1 => 555, _ => 690 };
         var (window, body, buttons) = Layout(title, 695, height, id: "PlanReview");
         var destination = plan.Backup.DisplayPath;
         if (version is not null)
@@ -35,14 +37,15 @@ internal sealed partial class Dialogs
                 source = Path.Combine(source, freshItem);
                 destination = Path.Combine(destination, freshItem);
             }
-            AddPlanPath(body, "From", source, "PlanSource");
+            AddPlanPath(body, moving ? "Original" : "From", source, "PlanSource");
         }
-        AddPlanPath(body, "To", destination, "PlanDestination");
+        AddPlanPath(body, moving ? "Backup" : "To", destination, "PlanDestination");
 
         if (version is null)
         {
             var changes = new List<string>();
-            Count(summary.Files - summary.Replacements - summary.Links, "new file");
+            Count(summary.Files - summary.Replacements - summary.Links - summary.Moves, "new file");
+            Count(summary.Moves, "verified move");
             Count(summary.Replacements, "file replacement");
             Count(summary.Directories, "new folder");
             Count(summary.Links, "link");
@@ -56,6 +59,16 @@ internal sealed partial class Dialogs
                 if (count > 0)
                     changes.Add($"{count:N0} {label}{(count == 1 ? "" : "s")}");
             }
+        }
+        if (moving)
+        {
+            body.Children.Add(Identify(Paragraph($"Reuse {Text.Bytes(summary.ReusedBytes)} of existing backup data.",
+                emphasized: true), "MoveBytes"));
+            body.Children.Add(Paragraph("Each listed backup file will move to its new name, so the previous name will disappear. " +
+                "CopyKeel checks both files again with SHA-256 before moving. Existing destinations and original files are kept untouched. " +
+                "Old folders and other backup-only files stay in place. Moves keep the backup file's permissions and details. " +
+                "A move does not create a separate saved version."));
+            AddMoveNames(body, plan);
         }
         if (summary.Replacements > 0)
             body.Children.Add(Identify(Paragraph(plan.Options.PreserveVersions
@@ -71,8 +84,10 @@ internal sealed partial class Dialogs
         var available = summary.AvailableBytes is long free ? Text.Bytes(free) : "Unknown";
         var enough = summary.AvailableBytes is not long capacity || capacity >= space.Peak;
         var versions = plan.Options.PreserveVersions ? "On" : "Off";
+        var check = moving ? "Move check  SHA-256 on both files · No new file data to copy" :
+            $"Copy check  {Text.Label(plan.Options.Verification)}   ·   Previous versions  {versions}";
         body.Children.Add(Identify(Paragraph($"Space needed  {Text.Bytes(space.Peak)}   ·   Available  {available}\n" +
-            $"Copy check  {Text.Label(plan.Options.Verification)}   ·   Previous versions  {versions}"), "PlanSpace"));
+            check), "PlanSpace"));
         if (!enough)
             body.Children.Add(Identify(Paragraph("There is not enough free space. Free space or choose fewer items and try again.",
                 emphasized: true), "InsufficientSpace"));
@@ -111,7 +126,7 @@ internal sealed partial class Dialogs
         if (!summary.Notes.IsDefaultOrEmpty)
             technical += "\n" + string.Join("\n", summary.Notes);
         body.Children.Add(new Expander { Header = "Space and file details", Content = Paragraph(technical) });
-        var action = version is not null ? (restore ? "Restore version" : "Export version") :
+        var action = moving ? "Move selected files" : version is not null ? (restore ? "Restore version" : "Export version") :
             summary.LinkConflicts > 0 ? "Keep both and copy" : freshItem is not null ? "Create backup" : "Copy now";
         AddButton(buttons, action, () => window.DialogResult = true, primary: true, id: "ApprovePlan").IsEnabled = enough;
         if (window.ShowDialog() != true)
@@ -126,6 +141,40 @@ internal sealed partial class Dialogs
         row.Children.Add(new Label { Content = label, MinWidth = 52, Target = field });
         row.Children.Add(field);
         body.Children.Add(row);
+    }
+
+    private static void AddMoveNames(Panel body, SyncPlan plan)
+    {
+        const int pageSize = 40;
+        var moves = plan.Operations.Where(operation => operation.Type == OperationType.MoveFile).ToArray();
+        var paths = Identify(new ListBox { MaxHeight = 145, Margin = new Thickness(0, 0, 0, 8) }, "MoveNames");
+        AutomationProperties.SetName(paths, "Previous and new backup paths");
+        ScrollViewer.SetHorizontalScrollBarVisibility(paths, ScrollBarVisibility.Auto);
+        body.Children.Add(Paragraph("Previous backup name → New backup name", emphasized: true));
+        body.Children.Add(paths);
+        var pages = new WrapPanel { Visibility = moves.Length > pageSize ? Visibility.Visible : Visibility.Collapsed };
+        body.Children.Add(pages);
+        var range = new TextBlock { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 10, 0) };
+        pages.Children.Add(range);
+        var first = 0;
+        Button previous = null!, next = null!;
+        previous = AddButton(pages, "Previous", () => Show(first - pageSize), id: "PreviousMoves");
+        next = AddButton(pages, "Next", () => Show(first + pageSize), id: "NextMoves");
+        Show(0);
+
+        void Show(int start)
+        {
+            first = start;
+            var count = Math.Min(pageSize, moves.Length - first);
+            var names = new string[count];
+            for (var i = 0; i < count; i++)
+                names[i] = $"{moves[first + i].PreviousPath}  →  {moves[first + i].RelativePath}";
+            paths.ItemsSource = names;
+            paths.ScrollIntoView(names[0]);
+            range.Text = $"{first + 1:N0}–{first + count:N0} of {moves.Length:N0}";
+            previous.IsEnabled = first > 0;
+            next.IsEnabled = first + count < moves.Length;
+        }
     }
 
     private static void AddLinkNames(Panel body, SyncPlan plan)

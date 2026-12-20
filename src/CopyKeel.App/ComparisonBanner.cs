@@ -6,6 +6,8 @@ internal enum ComparisonTone { Green, Yellow, Red }
 
 internal sealed record ComparisonBanner(ComparisonTone Tone, string Title, string Detail, bool HasReviewItems = false)
 {
+    public bool MayHaveMoves { get; init; }
+
     public static ComparisonBanner FromSummary(ComparisonSummary summary, bool cancelled = false)
     {
         var needsBackup = summary[ComparisonStatus.New] + summary[ComparisonStatus.NewDirectory] +

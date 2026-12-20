@@ -181,7 +181,7 @@ internal sealed partial class MainViewModel : Observable
         Add("Report", _ => ExportReport(), () => Idle && CanExport);
         Add("Versions", _ => ViewVersions(), () => Idle && ActiveProfile is not null);
         Add("Recovery", _ => ReviewRecovery());
-        Add("Rename", _ => Advisory(duplicates: false), HasSession);
+        Add("Rename", _ => Advisory(duplicates: false), CanEditResults);
         Add("Duplicates", _ => Advisory(duplicates: true), HasSession);
         AddLayoutCommands(commands);
         Commands = commands;
@@ -922,7 +922,7 @@ internal sealed partial class MainViewModel : Observable
             if (result.Totals is { } totals)
             {
                 summaryRevision = result.Revision;
-                Banner = sessionApplied ? ResultsOutOfDate() : ComparisonBanner.FromSummary(totals, comparisonInterrupted);
+                Banner = sessionApplied ? ResultsOutOfDate() : CurrentBanner(current, totals);
                 Summary = FormatTotals(totals);
             }
         }
@@ -1044,7 +1044,7 @@ internal sealed partial class MainViewModel : Observable
             summaryRevision = current.Revision;
             foreach (var row in Rows)
                 row.Refresh(current.Get(row.Id), resultRevision);
-            Banner = ComparisonBanner.FromSummary(current.Summarize(), comparisonInterrupted);
+            Banner = CurrentBanner(current, current.Summarize());
             UpdateSelection(current);
         }
         else
@@ -1239,7 +1239,7 @@ internal sealed partial class MainViewModel : Observable
     private async Task Apply(bool dry, bool retry = false)
     {
         var current = session!;
-        if (copy.PreserveVersions && ActiveProfile is null)
+        if (copy.PreserveVersions && ActiveProfile is null && !(retry && lastReport?.Plan.Summary.Moves > 0))
             throw new ArgumentException("Save a named profile before using version preservation.");
         var options = copy;
         var profile = ActiveProfile;
@@ -1302,6 +1302,15 @@ internal sealed partial class MainViewModel : Observable
             UpdateProfile(profile with { LastSynchronized = DateTimeOffset.UtcNow });
     }
 
+    private ComparisonBanner CurrentBanner(ComparisonSession current, ComparisonSummary totals) =>
+        ComparisonBanner.FromSummary(totals, comparisonInterrupted) with
+        {
+            // The prompt only offers an explicit analysis. It does not imply
+            // any of the new/backup-only names contain matching data.
+            MayHaveMoves = current.Backup.Volume.FileSystem == "NTFS" &&
+                totals[ComparisonStatus.New] > totals.NewLinks && totals[ComparisonStatus.BackupOnly] > 0
+        };
+
     private static ComparisonBanner ResultsOutOfDate() =>
         new(ComparisonTone.Yellow, "Compare again", "Run a fresh comparison to see which items still need a backup.");
 
@@ -1313,13 +1322,23 @@ internal sealed partial class MainViewModel : Observable
             var report = approval is null ? engine.DryRun(plan, operation, tracker) : engine.Execute(approval, operation, tracker);
             if (previous is not null) report = previous.WithRetry(report);
             var counts = new Dictionary<RunStatus, long>();
-            foreach (var status in report.Results)
+            long moved = 0, reused = 0;
+            for (var i = 0; i < report.Results.Length; i++)
+            {
+                var status = report.Results[i];
                 counts[status] = counts.GetValueOrDefault(status) + 1;
-            return (Report: report, Counts: counts, Retry: engine.CanRetry(report));
+                if (report.Plan.Summary.Moves > 0 && status == RunStatus.Completed &&
+                    report.Plan.Operations[i].Type == OperationType.MoveFile)
+                {
+                    moved++;
+                    reused += report.Plan.Operations[i].Size;
+                }
+            }
+            return (Report: report, Counts: counts, Retry: engine.CanRetry(report), Moved: moved, Reused: reused);
         }, plan, dryRun: approval is null);
         lastReport = result.Report;
         retryAvailable = result.Retry;
-        PresentReport(lastReport, result.Counts, freshItem);
+        PresentReport(lastReport, result.Counts, freshItem, result.Moved, result.Reused);
         Notify(nameof(CanRetry));
         Notify(nameof(CanExport));
         CommandManager.InvalidateRequerySuggested();
@@ -1560,10 +1579,47 @@ internal sealed partial class MainViewModel : Observable
         var hash = duplicates ? false : dialogs.ChooseRenameVerification();
         if (hash is null)
             return;
-        var result = await Track((operation, tracker) =>
-            new FileAdvisories(disk).Analyze(current, duplicates, hash.Value, operation, tracker),
+        var verifiedMoves = !duplicates && hash.Value;
+        var result = await Track((operation, tracker) => verifiedMoves
+            ? new RenameBackups(disk).Analyze(current, operation, tracker)
+            : new FileAdvisories(disk).Analyze(current, duplicates, hash.Value, operation, tracker),
             heading: duplicates ? "Finding duplicate files" : "Checking for renamed files");
-        dialogs.ShowAdvisories(result, duplicates, current.Get(0).Scan == ScanState.Complete);
+        var complete = current.Get(0).Scan == ScanState.Complete;
+        if (!verifiedMoves)
+        {
+            dialogs.ShowAdvisories(result, duplicates, complete);
+            return;
+        }
+        if (!ReferenceEquals(session, current) || sessionApplied)
+            throw new StaleDataException("Compare again before reviewing moves.");
+        if (dialogs.ReviewBackupMoves(result, complete) is { Length: > 0 } moves)
+            await ApplyBackupMoves(current, moves);
+    }
+
+    private async Task ApplyBackupMoves(ComparisonSession current, BackupMoveCandidate[] moves)
+    {
+        var options = copy;
+        var profile = ActiveProfile;
+        var plan = await Track((operation, tracker) =>
+        {
+            tracker.Observe(OperationPhase.Planning, current.Backup.DisplayPath);
+            var drive = disk.Details(current.Backup);
+            var prepared = PlanBuilder.BuildMoves(current, profile?.Id ?? adhoc, options, moves,
+                drive.AllocationUnit, operation.Token, drive.AvailableBytes, operation);
+            engine.CheckBeforeApproval(prepared, operation);
+            return prepared;
+        }, heading: "Preparing backup moves");
+        if (await dialogs.ConfirmPlan(plan) is not { } approved)
+            return;
+        if (!ReferenceEquals(session, current) || sessionApplied || Busy || copy != options ||
+            profile?.Id != ActiveProfile?.Id)
+            throw new StaleDataException("The setup changed while reviewing moves. Compare again.");
+        var approval = approved.Approve(current);
+        sessionApplied = true;
+        retryAvailable = false;
+        Notify(nameof(IsApplied));
+        Banner = ResultsOutOfDate();
+        await RunPlan(approved, approval);
     }
 
     private async Task RecoverOnStartup()
@@ -1793,7 +1849,7 @@ internal sealed partial class MainViewModel : Observable
             operationHeading = heading;
             validationTotal = dryRun ? plan!.Operations.Length : 0;
             copyProgress = plan is null || dryRun ? null :
-                new(plan.Restore.HasValue ? "Restoring files" :
+                new(plan.Restore.HasValue ? "Restoring files" : plan.Summary.Moves > 0 ? "Moving verified backup files" :
                     plan.IsArchiveTransfer ? "Transferring saved version" : "Backing up files");
             if (plan is not null)
             {
@@ -1905,7 +1961,7 @@ internal sealed partial class MainViewModel : Observable
         else
         {
             var primary = snapshot.PlannedFiles > 0
-                ? $"Files {snapshot.CommittedFiles:N0} / {snapshot.PlannedFiles:N0}"
+                ? $"{(snapshot.PlannedMoves > 0 ? "Files moved" : "Files")} {snapshot.CommittedFiles:N0} / {snapshot.PlannedFiles:N0}"
                 : $"Folders {snapshot.Directories:N0} / {snapshot.PlannedDirectories:N0}";
             var rate = snapshot.ActiveElapsed.TotalSeconds > 0 ? snapshot.CommittedBytes / snapshot.ActiveElapsed.TotalSeconds : 0;
             if (snapshot.PlannedBytes > 0)
@@ -1917,7 +1973,7 @@ internal sealed partial class MainViewModel : Observable
             if (snapshot.Failed + snapshot.Skipped > 0)
                 details.Add($"Failed {snapshot.Failed:N0} · Skipped {snapshot.Skipped:N0}");
             if (snapshot.CurrentSize > 0 && !snapshot.RemovingDisplacedItems)
-                details.Add($"Current file {Text.Bytes(snapshot.CurrentBytes)} / {Text.Bytes(snapshot.CurrentSize)}");
+                details.Add($"{(snapshot.PlannedMoves > 0 ? "Current verification" : "Current file")} {Text.Bytes(snapshot.CurrentBytes)} / {Text.Bytes(snapshot.CurrentSize)}");
             if (snapshot.TransferredBytes > 0)
             {
                 details.Add($"Written {Text.Bytes(snapshot.TransferredBytes)} · Awaiting flush {Text.Bytes(snapshot.CachePendingBytes)}");

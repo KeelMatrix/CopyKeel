@@ -90,9 +90,15 @@
                                 </StackPanel>
                             </DockPanel>
                         </Border>
-                        <TextBlock Text="{Binding Summary}" Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="2,0,2,5"
-                                   Visibility="{Binding HasComparison, Converter={StaticResource VisibleWhenTrue}}"
-                                   AutomationProperties.Name="Comparison totals"/>
+                        <DockPanel Margin="2,0,2,5" Visibility="{Binding HasComparison, Converter={StaticResource VisibleWhenTrue}}">
+                            <Button x:Name="FindMovesButton" DockPanel.Dock="Right" Content="Find moves…" Margin="6,0,0,0" Padding="6,2"
+                                    VerticalAlignment="Center" Command="{Binding Commands[Rename]}"
+                                    AutomationProperties.Name="Find renamed or moved files"
+                                    Visibility="{Binding Banner.MayHaveMoves, Converter={StaticResource VisibleWhenTrue}}"
+                                    ToolTip="Check whether new files match files found only in the backup. Reuse verified copies by moving them."/>
+                            <TextBlock Text="{Binding Summary}" Style="{StaticResource Caption}" TextWrapping="Wrap"
+                                       VerticalAlignment="Center" AutomationProperties.Name="Comparison totals"/>
+                        </DockPanel>
                         <DockPanel x:Name="FilterBar" Margin="0,0,0,6" IsEnabled="{Binding Idle}"
                                    Visibility="{Binding HasComparison, Converter={StaticResource VisibleWhenTrue}}">
                             <Button DockPanel.Dock="Right" Content="Clear" Margin="5,0,0,0" Padding="6,2"
@@ -357,7 +363,7 @@
                                         <MenuItem Header="Fresh backup of a file or folder…" Tag="FreshBackup" Click="Action_Click"/>
                                         <Separator/>
                                         <MenuItem Header="Compare with SHA-256…" Tag="VerifyProfile" Click="Action_Click"/>
-                                        <MenuItem Header="Find rename and move candidates…" Tag="Rename" Click="Action_Click"/>
+                                        <MenuItem Header="Find renamed or moved files…" Tag="Rename" Click="Action_Click"/>
                                         <MenuItem Header="Find duplicate originals…" Tag="Duplicates" Click="Action_Click"/>
                                         <Separator/>
                                         <MenuItem Header="Browse saved versions…" Tag="Versions" Click="Action_Click"/>
