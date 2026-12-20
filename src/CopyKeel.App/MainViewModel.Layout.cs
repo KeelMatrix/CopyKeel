@@ -76,9 +76,10 @@ internal sealed partial class MainViewModel
                 : $"{plan.Original.DisplayPath} → {plan.Backup.DisplayPath}";
         ReportNeedsRecovery = counts.ContainsKey(RunStatus.CompletedRecoveryPending) || counts.ContainsKey(RunStatus.RecoveryRequired);
         var title = report.DryRun ? "Dry run" : plan.IsArchiveTransfer ? "Version transfer" : "Backup";
+        var incomplete = report.Interrupted || report.ErrorCount > 0 ||
+            counts.Any(pair => pair.Key != RunStatus.Completed && pair.Value > 0);
         var outcome = ReportNeedsRecovery ? "needs recovery" : report.Interrupted ? "interrupted" :
-            report.ErrorCount > 0 || counts.Any(pair => pair.Key != RunStatus.Completed && pair.Value > 0)
-                ? "needs attention" : "complete";
+            incomplete ? "needs attention" : "complete";
         ReportHeading = $"{title} {outcome}";
         var parts = new List<string>();
         Add(RunStatus.Failed, "failed");
@@ -97,9 +98,11 @@ internal sealed partial class MainViewModel
         ReportSummary = string.Join("  ·  ", parts);
         ReportHelp = ReportNeedsRecovery ? "Review the interrupted changes before copying again." :
             counts.ContainsKey(RunStatus.CompletedCleanupPending) ? "Check the saved items listed below before removing anything." :
-            report.Interrupted || report.ErrorCount > 0 ? "Check the messages below. Compare again after resolving the problem." :
+            incomplete ? "Check the messages below. Compare again after resolving the problem." :
             report.DryRun ? "No files were copied. Return to Comparison to review and copy your selection." :
             "All approved changes were applied. Compare again to refresh the results.";
+        if (report.RetrySucceeded && incomplete)
+            ReportHelp = "Retry succeeded. Other items still need attention. " + ReportHelp;
         Issues = report.Issues.Select(issue => new ReportIssue(issue)).ToArray();
         Notify(nameof(HasReport));
         Notify(nameof(ShowReportActions));

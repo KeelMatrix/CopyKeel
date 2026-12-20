@@ -68,7 +68,7 @@ internal sealed partial class RestoreViewModel
             canRetry = false;
             // Even an interrupted attempt can install files. Never reuse either comparison afterwards.
             Host.InvalidateAfterRestore(plan.Backup);
-            Report = null;
+            if (!retry) Report = null;
             Rows = [];
             ids = [];
             highlighted = [];
@@ -80,7 +80,9 @@ internal sealed partial class RestoreViewModel
             var time = Stopwatch.StartNew();
             var run = approval is null ? engine.DryRun(plan, op, tracker) : engine.Execute(approval, op, tracker);
             time.Stop();
-            var summary = SummarizeRun(run, scope!, time.Elapsed, retry);
+            run = run with { Elapsed = time.Elapsed };
+            if (retry) run = last!.WithRetry(run);
+            var summary = SummarizeRun(run, scope!);
             return (run, summary, retry: engine.CanRetry(run));
         }, plan, dry, dry ? "Checking the restore plan" : "Restoring files");
         Report = result.run;
@@ -88,7 +90,7 @@ internal sealed partial class RestoreViewModel
         canRetry = result.retry;
     }
 
-    private static (string Title, string Details) SummarizeRun(RunReport report, ComparisonSummary scope, TimeSpan elapsed, bool retry)
+    private static (string Title, string Details) SummarizeRun(RunReport report, ComparisonSummary scope)
     {
         long files = 0, bytes = 0, replaced = 0, failed = 0, skipped = 0, needsRecovery = 0, incomplete = 0;
         for (var i = 0; i < report.Results.Length; i++)
@@ -105,15 +107,17 @@ internal sealed partial class RestoreViewModel
             bytes += entry.Size;
             if (entry.Type == OperationType.UpdateFile) replaced++;
         }
-        var title = report.DryRun ? "Dry run" : retry ? "Restore retry" : "Restore";
+        var title = report.DryRun ? "Dry run" : "Restore";
         title += needsRecovery > 0 ? " needs recovery" : report.Interrupted ? " interrupted" :
             report.Successful ? " complete" : " needs attention";
         var text = report.DryRun
             ? $"Validated {report.Results.Count(status => status == RunStatus.Completed):N0} of {report.Results.Length:N0} items. No files were written."
             : $"Restored and verified with SHA-256   {files:N0} files · {Text.Bytes(bytes)}\n" +
               $"Folders created   {report.CreatedDirectories.Count:N0}   ·   Files replaced   {replaced:N0}" +
-              (retry ? "" : $"   ·   Existing files kept   {scope.ExistingFiles - replaced:N0}");
-        text += $"\nFailed   {failed:N0}   ·   Skipped or unfinished   {skipped:N0}   ·   Elapsed   {Text.Time(elapsed)}";
+              $"   ·   Existing files kept   {scope.ExistingFiles - replaced:N0}";
+        text += $"\nFailed   {failed:N0}   ·   Skipped or unfinished   {skipped:N0}   ·   Elapsed   {Text.Time(report.Elapsed)}";
+        if (report.RetrySucceeded && !report.Successful)
+            text += "\nRetry succeeded. Other items in the original restore still need attention.";
         if (scope.Blocked + scope.Unchecked > 0)
             text += $"\nOutside the plan   {scope.Blocked:N0} blocked · {scope.Unchecked:N0} unscanned folders";
         if (incomplete > 0) text += $"\nFolder details incomplete   {incomplete:N0}";

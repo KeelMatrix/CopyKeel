@@ -254,6 +254,56 @@ public sealed partial class DesktopTests
         });
 
     [Fact]
+    public Task Restore_retries_keep_changed_destinations_in_the_report_and_export() =>
+        RestoreCase(async (test, window, vm) =>
+        {
+            foreach (var name in new[] { "appeared.txt", "locked.txt", "normal.txt" })
+                File.WriteAllText(Path.Combine(test.Target, name), "data");
+            await RunRestore(vm, "Find");
+            var appeared = Path.Combine(test.Source, "appeared.txt");
+            async Task Apply(string command, bool lockSource = false)
+            {
+                FileStream? locked = null;
+                var confirm = InspectDialog(window, "RestorePlan", plan =>
+                {
+                    if (lockSource) locked = File.Open(Path.Combine(test.Target, "locked.txt"), FileMode.Open, FileAccess.Read, FileShare.None);
+                    if (command == "Restore") File.WriteAllText(appeared, "external");
+                    Click(ById<Button>(plan, "ApproveRestore"));
+                });
+                try
+                {
+                    await RunRestore(vm, command);
+                    await confirm;
+                }
+                finally { locked?.Dispose(); }
+            }
+
+            await Apply("Restore", true);
+            Assert.Contains(RunStatus.RecompareRequired, vm.Report!.Results);
+            Assert.True(vm.RetryAvailable);
+            await Apply("Retry", true);
+            Assert.True(vm.RetryAvailable);
+            await Apply("Retry");
+            Assert.False(vm.Report.Successful);
+            Assert.False(vm.RetryAvailable);
+            Assert.True(vm.HasIssues);
+            Assert.Contains("attention", vm.Outcome);
+            Assert.Contains("Retry succeeded", vm.Details);
+            Assert.Contains("2 files", vm.Details);
+            Assert.Equal(2, vm.Report.Results.Count(status => status == RunStatus.Completed));
+            Assert.Equal("external", File.ReadAllText(appeared));
+            Assert.Equal("appeared.txt", Assert.Single(vm.Report.Issues).Path);
+            var csv = Path.Combine(Directory.CreateDirectory(Path.Combine(test.Root, "Reports")).FullName, "retry.csv");
+            await vm.ExportReport(csv);
+            var rows = File.ReadAllLines(csv);
+            var issue = Assert.Single(rows, line => line.Contains("appeared.txt"));
+            Assert.Contains("RecompareRequired", issue);
+            Assert.Contains("Compare again", issue);
+            Assert.Single(rows, line => line.Contains("locked.txt") && line.Contains("Completed"));
+            Assert.Single(rows, line => line.Contains("normal.txt") && line.Contains("Completed"));
+        });
+
+    [Fact]
     public Task Restore_cancel_pause_retry_and_preserve_an_unrelated_comparison() =>
         RestoreCase(async (test, window, vm) =>
         {
@@ -279,11 +329,16 @@ public sealed partial class DesktopTests
             await WaitFor(() => vm.Idle);
             Assert.True(vm.RetryAvailable, vm.Message + vm.Details);
             var completed = vm.Report!.Results.Count(s => s == RunStatus.Completed);
-            var retry = InspectDialog(window, "RestorePlan", plan => Click(ById<Button>(plan, "ApproveRestore")));
+            var retry = InspectDialog(window, "RestorePlan", plan =>
+            {
+                Assert.Contains($"Missing files to restore  {25 - completed}", ById<TextBlock>(plan, "PlanCounts").Text);
+                Click(ById<Button>(plan, "ApproveRestore"));
+            });
             await RunRestore(vm, "Retry");
             await retry;
             Assert.True(vm.Report.Successful, vm.Message + vm.Details);
-            Assert.Equal(25 - completed, vm.Report.Plan.Operations.Length);
+            Assert.Equal(25, vm.Report.Plan.Operations.Length);
+            Assert.Contains("25 files", vm.Details);
             Assert.Equal(25, Directory.GetFiles(test.Source).Length);
             Assert.Same(before, Assert.Single(host.Rows));
             Assert.True(host.Commands["Apply"].CanExecute(null));

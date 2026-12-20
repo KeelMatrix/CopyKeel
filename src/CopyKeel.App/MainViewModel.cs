@@ -1287,7 +1287,7 @@ internal sealed partial class MainViewModel : Observable
         retryAvailable = false;
         Notify(nameof(IsApplied));
         Banner = ResultsOutOfDate();
-        var report = await RunPlan(plan, approval);
+        var report = await RunPlan(plan, approval, previous: retry ? previous : null);
         if (!retry && !plan.Summary.Partial && profile is not null && await Task.Run(() =>
         {
             lock (modelGate)
@@ -1305,11 +1305,13 @@ internal sealed partial class MainViewModel : Observable
     private static ComparisonBanner ResultsOutOfDate() =>
         new(ComparisonTone.Yellow, "Compare again", "Run a fresh comparison to see which items still need a backup.");
 
-    private async Task<RunReport> RunPlan(SyncPlan plan, ApprovedPlan? approval, string? freshItem = null)
+    private async Task<RunReport> RunPlan(SyncPlan plan, ApprovedPlan? approval, string? freshItem = null,
+        RunReport? previous = null)
     {
         var result = await Track((operation, tracker) =>
         {
             var report = approval is null ? engine.DryRun(plan, operation, tracker) : engine.Execute(approval, operation, tracker);
+            if (previous is not null) report = previous.WithRetry(report);
             var counts = new Dictionary<RunStatus, long>();
             foreach (var status in report.Results)
                 counts[status] = counts.GetValueOrDefault(status) + 1;

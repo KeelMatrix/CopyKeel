@@ -214,6 +214,7 @@ public sealed partial class DesktopTests
         await DriveDialogs(app, model, "Retry", ("PlanReview", Approve));
         var installed = Path.Combine(target, Path.GetFileName(path));
         await WaitFor(() => model.Idle && File.Exists(installed) && !model.CanRetry);
+        Assert.Contains("2 completed", model.ReportSummary);
         Assert.Equal("copy me", File.ReadAllText(installed));
         Assert.Empty(Directory.EnumerateFileSystemEntries(Path.Combine(target, "Designs")));
         model.ResultTab = 0;
