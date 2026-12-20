@@ -5,6 +5,34 @@ namespace CopyKeel.Tests;
 
 public sealed partial class RestoreIoTests
 {
+    [Fact]
+    public void Retry_recovers_guidance_for_a_changed_path_beyond_the_message_limit()
+    {
+        File.WriteAllText(From("a.txt"), "data");
+        File.WriteAllText(From("b.txt"), "data");
+        var session = Compare();
+        var plan = Build(session);
+        var changed = plan.Operations[0].RelativePath;
+        File.WriteAllText(To(changed), "external");
+        RunReport first;
+        using (File.Open(From(plan.Operations[1].RelativePath), FileMode.Open, FileAccess.Read, FileShare.None))
+            first = Run(session, plan);
+        var bounded = first with { Issues = first.Issues.Where(i => i.Path != changed).ToArray(), OmittedIssues = 1 };
+        var retry = PlanBuilder.Retry(plan, new HashSet<int> { 1 }, disk.Details(target).AllocationUnit);
+        var final = bounded.WithRetry(Run(session, retry));
+        Assert.Equal(changed, Assert.Single(final.Issues).Path);
+        Assert.Equal(1, final.ErrorCount);
+        Assert.False(final.Successful);
+        var reports = Folder("Reports");
+        ReportWriter.Run(reports, "retry.json", ReportFormat.Json, final, default);
+        using var document = System.Text.Json.JsonDocument.Parse(File.ReadAllText(Path.Combine(reports.DisplayPath, "retry.json")));
+        var rows = document.RootElement.GetProperty("entries");
+        Assert.Equal(2, rows.GetArrayLength());
+        Assert.Equal(changed, rows[0].GetProperty("Path").GetString());
+        Assert.Contains("Compare again", rows[0].GetProperty("Detail").GetString());
+        Assert.Equal("Completed", rows[1].GetProperty("Result").GetString());
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]

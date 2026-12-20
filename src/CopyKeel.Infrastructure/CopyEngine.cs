@@ -16,6 +16,18 @@ public sealed record RunReport(SyncPlan Plan, ImmutableArray<RunStatus> Results,
     IReadOnlyDictionary<int, DirectoryIdentity> CreatedDirectories)
 {
     internal const int IssueLimit = 10_000;
+    internal const string FolderAdvice = "The folder was created. Check its dates and attributes manually. Retrying files will not update them.";
+
+    internal static string Guidance(RunStatus status) => status switch
+    {
+        RunStatus.IncompleteMetadata => FolderAdvice,
+        RunStatus.RecompareRequired => "An item changed. Compare again before copying.",
+        RunStatus.CompletedCleanupPending => "The link was installed. Check the saved item before removing it.",
+        RunStatus.RecoveryRequired or RunStatus.CompletedRecoveryPending => "Review interrupted changes before copying again.",
+        RunStatus.Failed or RunStatus.Pending or RunStatus.Skipped => "Check both locations and compare again.",
+        _ => ""
+    };
+
     public TimeSpan Elapsed { get; init; }
     public bool RetrySucceeded { get; private init; }
 
@@ -34,13 +46,23 @@ public sealed record RunReport(SyncPlan Plan, ImmutableArray<RunStatus> Results,
         var directories = new Dictionary<int, DirectoryIdentity>(CreatedDirectories);
         var retained = Issues.Select(issue => issue.Path).ToHashSet(StringComparer.Ordinal);
         retained.Remove(""); // Run-level interruptions describe only the latest attempt.
+        var knownErrors = OmittedIssues == 0 ? null :
+            Issues.Where(issue => !issue.Warning).Select(issue => issue.Path).ToHashSet(StringComparer.Ordinal);
+        var recovered = new List<RunIssue>();
         var next = 0;
         long errors = retry.ErrorCount;
         for (var i = 0; i < results.Length; i++)
         {
             if (!IsRetryable(i))
             {
-                if (results[i] != RunStatus.Completed) errors++;
+                if (results[i] != RunStatus.Completed)
+                {
+                    errors++;
+                    // A retry can free slots for earlier errors beyond the message limit.
+                    if (knownErrors is not null && recovered.Count < IssueLimit &&
+                        !knownErrors.Contains(Plan.Operations[i].RelativePath))
+                        recovered.Add(new(Plan.Operations[i].RelativePath, OperationPhase.Error, Guidance(results[i]), false));
+                }
                 continue;
             }
             var operation = Plan.Operations[i];
@@ -61,7 +83,7 @@ public sealed record RunReport(SyncPlan Plan, ImmutableArray<RunStatus> Results,
         if (next != retry.Results.Length)
             throw new ArgumentException("Unexpected extra retry operations.", nameof(retry));
 
-        var kept = Issues.Where(issue => retained.Contains(issue.Path)).ToArray();
+        var kept = Issues.Where(issue => retained.Contains(issue.Path)).Concat(recovered).ToArray();
         var missingErrors = Math.Max(0, errors - retry.ErrorCount - kept.LongCount(issue => !issue.Warning));
         var messages = kept.Concat(retry.Issues).OrderBy(issue => issue.Warning).ToArray();
         return new(Plan, ImmutableCollectionsMarshal.AsImmutableArray(results), messages.Take(IssueLimit).ToArray(),
@@ -111,7 +133,6 @@ internal enum CopyCheckpoint
 public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recovery, CopyTimings? timings = null,
     RestoreLocations? restoration = null)
 {
-    private const string FolderAdvice = "The folder was created. Check its dates and attributes manually. Retrying files will not update them.";
     private const uint WriteAttributes = 0x100;
     internal Action<CopyCheckpoint, string>? Checkpoint { get; init; }
 
@@ -291,7 +312,7 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
             if (directory.Source is not null && run.Results[index] == RunStatus.Completed)
             {
                 run.Results[index] = RunStatus.IncompleteMetadata;
-                run.Issue(plan.Operations[index].RelativePath, OperationPhase.Metadata, FolderAdvice);
+                run.Issue(plan.Operations[index].RelativePath, OperationPhase.Metadata, RunReport.FolderAdvice);
             }
         }
         return Finish(run, interrupted, created.ToDictionary(pair => pair.Key, pair => pair.Value.Identity));
@@ -490,7 +511,7 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
             catch (Exception failure) when (Expected(failure))
             {
                 run.Results[index] = RunStatus.IncompleteMetadata;
-                run.Issue(operation.RelativePath, OperationPhase.Metadata, $"{FolderAdvice} {failure.Message}");
+                run.Issue(operation.RelativePath, OperationPhase.Metadata, $"{RunReport.FolderAdvice} {failure.Message}");
                 if (Critical(failure))
                     throw;
             }
