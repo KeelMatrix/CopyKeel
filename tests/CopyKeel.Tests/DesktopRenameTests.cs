@@ -132,4 +132,3 @@ public sealed partial class DesktopTests
         }
     });
 }
-

@@ -45,7 +45,7 @@ If you rename `Photos\2010\IMG_0123.jpg` to `Photos\Trips\Paris.jpg` in the orig
 
 1. Compare the folders. Choose **Find moves…** above the results when available, or **Tools → Find renamed or moved files…**.
 2. Choose **Check with SHA-256**. Size-only analysis is read-only and cannot authorize a move. SHA-256 checks equal-sized new and backup-only files on both sides.
-3. Check the verified matches you want to move. A content match suggests a rename but cannot prove its history. Check both paths. **Other matches and issues** explains ambiguous or unsuitable candidates.
+3. Check the verified matches you want to move. Matching content suggests a possible rename. Review both paths before choosing. **Other matches and issues** explains ambiguous or unsuitable candidates.
 4. Choose **Review selected moves…**. The approval lists the previous and new backup names, files to move, folders to create, data to reuse and required space. **Move selected files** starts only that approved plan. Neither highlighting a match nor checking other backup results authorizes these moves.
 5. The old backup name disappears when the file moves to the new one. Original files, existing destination items and unchecked files stay untouched. Old folders remain in place, even when empty. Relative directory structure is preserved. Compare again, then use **Review and copy** for remaining changes.
 
@@ -53,7 +53,7 @@ Moves are supported for one-to-one, scanned ordinary files on NTFS backup volume
 
 The move keeps the existing backup file's ID, contents, permissions, ownership and file details. NTFS can adjust creation time at a recently used destination name, which is reported if detected. The new folder's creation and metadata use the existing approved directory-creation rules. Version preservation does not create an additional version of a file being moved. CopyKeel revalidates both pinned files, their parent directories, their SHA-256 digests and any matching additional data streams before using one non-overwriting, same-volume rename. Existing file data needs no new storage allocation. Verification still reads both files during analysis and execution, so elapsed time depends on storage speed and caching.
 
-Interrupted moves record both names before changing them. Automatic recovery only identifies the verified file at one of those names and keeps it there. It never resumes a move or removes an unrelated item. If the file or folders changed, check **Tools → Review interrupted changes** before continuing. Session reports and exports include the previous and new backup paths and cumulative move results.
+Interrupted moves record both names before changing them. Automatic recovery only identifies the verified file at one of those names and keeps it there. It never resumes a move or removes an unrelated item. If the file or folders changed, check **Tools → Review interrupted changes** before continuing. Session reports summarize completed moves and show both backup names for affected issues. Exports list both names and the result for every planned move, including cumulative results across retries.
 
 ### Links and fresh backups
 
@@ -210,7 +210,7 @@ Run `dotnet run -c Release --project tools/CopyKeel.Benchmarks -- --moves 8 64 3
 | File payload written | 512 MiB | 0 B |
 | Estimated peak additional space | 528 MiB | 16 MiB |
 
-These are warm-cache measurements on the development machine. Verified moves read both existing files twice, once during discovery and once before execution, while ordinary SHA-256 copies verify the staged data. Elapsed-time savings depend on drive performance. Reduced writes and additional storage requirements are the consistent benefits.
+These are warm-cache measurements on the development machine. Verified moves read both existing files twice, once during discovery and once before execution, while ordinary SHA-256 copies verify the staged data. Elapsed-time savings depend on drive performance. Reduced writes and additional storage requirements are the consistent benefits. The existing synthetic million-entry mixed and wide comparison cases also completed in 1.33 s and 1.84 s respectively, with both deterministic ETA scenarios stabilizing within 15 simulated seconds.
 
 ### Reliability measurements
 
