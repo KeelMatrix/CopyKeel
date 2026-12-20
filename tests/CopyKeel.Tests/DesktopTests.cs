@@ -17,11 +17,12 @@ public sealed class DesktopApplication : IAsyncLifetime
 {
     private readonly TaskCompletionSource<CopyKeel.App.App> ready =
         new(TaskCreationOptions.RunContinuationsAsynchronously);
-    private readonly TaskCompletionSource stopped = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private Exception? dispatcherFailure;
+    internal TestDesktop Surface { get; } = TestDesktop.Create();
 
     public async Task InitializeAsync()
     {
-        var thread = new Thread(() =>
+        Surface.Start(() =>
         {
             var dispatcher = Dispatcher.CurrentDispatcher;
             dispatcher.BeginInvoke(async () =>
@@ -40,10 +41,10 @@ public sealed class DesktopApplication : IAsyncLifetime
                 }
             });
             Dispatcher.Run();
-            stopped.SetResult();
-        }) { IsBackground = true };
-        thread.SetApartmentState(ApartmentState.STA);
-        thread.Start();
+        }, failure =>
+        {
+            if (!ready.TrySetException(failure)) dispatcherFailure = failure;
+        });
         await ready.Task.WaitAsync(TimeSpan.FromSeconds(15));
     }
 
@@ -59,13 +60,26 @@ public sealed class DesktopApplication : IAsyncLifetime
         {
             var app = await ready.Task;
             app.Dispatcher.BeginInvokeShutdown(DispatcherPriority.Background);
-            await stopped.Task.WaitAsync(TimeSpan.FromSeconds(10));
         }
+        Surface.Join();
+        Surface.Dispose();
+        if (dispatcherFailure is not null)
+            throw new InvalidOperationException("The WPF test dispatcher failed.", dispatcherFailure);
     }
 }
 
 public sealed partial class DesktopTests(DesktopApplication desktop) : IClassFixture<DesktopApplication>
 {
+    [Fact]
+    public Task Main_window_and_modal_dialog_stay_on_the_private_desktop() => Scenario(async test =>
+    {
+        Assert.True(desktop.Surface.Contains(test.Window));
+        var inspect = InspectDialog(test.Window, "Settings", dialog =>
+            Assert.True(desktop.Surface.Contains(dialog)));
+        test.Model.RunCommand("Settings");
+        await inspect;
+    });
+
     [Fact] public Task Layout_scrolls_and_resizes() => Scenario(test => DesktopLayoutTests.Run(
         (CopyKeel.App.App)Application.Current, test.Window, test.Model));
     [Fact] public Task Setup_reflects_the_profile_depth_and_mode() => Scenario(ProfileAndDepth);
