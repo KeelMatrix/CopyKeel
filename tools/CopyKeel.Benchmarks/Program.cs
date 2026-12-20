@@ -19,6 +19,7 @@ internal static class Program
             Console.WriteLine("--copy-kind mixed|new|replace|verified --verification basic|size|sha256 --versions --workers N");
             Console.WriteLine("--ambient render | compare [--passes N] | copy --real --copy [--count N]  [--pairs N]");
             Console.WriteLine("--restore present|few|photos|tree|wide|deep   or   --restore photos|mixed --real --copy");
+            Console.WriteLine("--moves [files MiB-per-file pairs]  (isolated physical rename comparison)");
             return 0;
         }
 
@@ -26,6 +27,11 @@ internal static class Program
         {
             if (args is ["--ambient", ..])
                 return AmbientBenchmark.Run(args[1..]);
+            if (args is ["--moves", ..])
+            {
+                RenameBenchmark.Run(args[1..]);
+                return 0;
+            }
             if (args is ["--restore", ..])
             {
                 RestoreBenchmark.Run(args[1..]);

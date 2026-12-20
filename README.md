@@ -37,7 +37,23 @@ CopyKeel identifies a backup drive by volume ID, serial number and filesystem. I
 
 In **Settings**, theme and page size are application preferences. Comparison and copy settings affect the current setup. **Apply** keeps the dialog open. Update the profile to reuse edited settings later. Saving unchanged settings or exclusions retains the results. Advanced options cover timestamp tolerance, workers and retries.
 
-**Tools** includes **Restore from backup…**, full-depth SHA-256 comparison, duplicate detection, saved versions and recovery. For rename and move candidates, **Size only** finds possible matches. **Check with SHA-256** reads equal-sized candidates. Cancel or Escape stops before analysis. Neither analysis moves files.
+**Tools** includes **Restore from backup…**, full-depth SHA-256 comparison, duplicate detection, renamed and moved file analysis, saved versions and recovery.
+
+### Reuse renamed and moved files
+
+If you rename `Photos\2010\IMG_0123.jpg` to `Photos\Trips\Paris.jpg` in the original, a normal comparison shows a new file and a backup-only file. CopyKeel can reuse the existing backup file without writing another copy of its contents.
+
+1. Compare the folders. Choose **Find moves…** above the results when available, or **Tools → Find renamed or moved files…**.
+2. Choose **Check with SHA-256**. Size-only analysis is read-only and cannot authorize a move. SHA-256 checks equal-sized new and backup-only files on both sides.
+3. Check the verified matches you want to move. A content match suggests a rename but cannot prove its history. Check both paths. **Other matches and issues** explains ambiguous or unsuitable candidates.
+4. Choose **Review selected moves…**. The approval lists the previous and new backup names, files to move, folders to create, data to reuse and required space. **Move selected files** starts only that approved plan. Neither highlighting a match nor checking other backup results authorizes these moves.
+5. The old backup name disappears when the file moves to the new one. Original files, existing destination items and unchecked files stay untouched. Old folders remain in place, even when empty. Relative directory structure is preserved. Compare again, then use **Review and copy** for remaining changes.
+
+Moves are supported for one-to-one, scanned ordinary files on NTFS backup volumes with matching main contents, modification times, attributes and additional data streams. Files with multiple hard links, encryption, special paths, conflicting names, differing file details or ambiguous matches remain available for ordinary copying where supported. Case-only renames and automatic whole-folder deletion are outside this workflow. FAT32 and exFAT retain ordinary new-file copying. Limited-depth and excluded entries are not silently scanned. Analysis retains at most 10,000 matching groups and reports omissions.
+
+The move keeps the existing backup file's ID, contents, permissions, ownership and file details. NTFS can adjust creation time at a recently used destination name, which is reported if detected. The new folder's creation and metadata use the existing approved directory-creation rules. Version preservation does not create an additional version of a file being moved. CopyKeel revalidates both pinned files, their parent directories, their SHA-256 digests and any matching additional data streams before using one non-overwriting, same-volume rename. Existing file data needs no new storage allocation. Verification still reads both files during analysis and execution, so elapsed time depends on storage speed and caching.
+
+Interrupted moves record both names before changing them. Automatic recovery only identifies the verified file at one of those names and keeps it there. It never resumes a move or removes an unrelated item. If the file or folders changed, check **Tools → Review interrupted changes** before continuing. Session reports and exports include the previous and new backup paths and cumulative move results.
 
 ### Links and fresh backups
 
@@ -95,7 +111,7 @@ Cancelling verification of an individual file clears its approval and removes it
 
 ## File safety and recovery
 
-- Comparison and integrity actions are read-only. Backup-only files stay in place. Each backup plan is immutable, uses selection from one comparison revision, and requires confirmation.
+- Comparison and integrity actions are read-only. Backup-only files stay in place during ordinary copying. Explicitly approved moves only change the matching backup names. Each backup plan is immutable, uses selection from one comparison revision, and requires confirmation.
 - CopyKeel pins the approved volume, roots, and parent directories during mutation. Planned children use the actual identity returned by directory creation. Replaced ordinary directories, reparse points, overlapping roots, and unsafe names block writes. Installs use non-overwriting, handle-relative renames.
 - Incoming bytes go into a unique temporary file. Source stability and transfer length are mandatory checks. **Size** also inspects the staged file length. **SHA-256** independently rereads the staged file and verifies its digest against the source bytes before committing. Basic and Size replacements calculate a SHA-256 recovery digest during the original transfer. Basic and Size copies to unused names without alternate streams skip hashing. When copying alternate streams, CopyKeel checks their digests independently and records one digest covering the stream names and contents for recovery. CopyKeel applies supported metadata and flushes the staging file before changing the destination name.
 - When comparison hashes a pair of files and finds different main contents, CopyKeel retains both SHA-256 digests for that replacement in memory. The immutable plan and its retries use the same evidence. CopyKeel checks the old backup through the handle held for replacement and checks the original using its transfer hash. A same-size edit that kept the timestamp stops the replacement and requires a new comparison. Equal pairs retain only their match status. Fast comparisons without a content check retain their metadata-only behavior.
@@ -113,6 +129,8 @@ Open **Tools → Review interrupted changes** after reconnecting the expected de
 
 **Retry automatic recovery** repeats the checked recovery procedure. On NTFS, **Preserve conflicts** moves the displayed files to separate, unused names in the affected destination directory. **Restore previous…** is available when the original destination name is vacant and the previous file matches the recorded evidence. If an unexpected file occupies that name, preserve it first. CopyKeel records the intended move before renaming and checks its outcome when review resumes.
 
+For an interrupted backup move the review shows the previous and new names instead of staging and rollback files. Retry checks the evidence without changing either location. Mark resolved requires checking both locations and accounting for the moved file.
+
 Every repair requires confirmation. **Mark resolved** removes only the active record once the relevant files are accounted for. Preserved files stay on disk. Unreadable records, a replaced directory, an unavailable volume, or missing evidence can still require manual inspection. FAT32 and exFAT replacement restrictions remain in effect.
 
 ### Previous versions
@@ -126,6 +144,8 @@ Versions consume storage for as long as they are kept. CopyKeel never automatica
 ## Progress and ETA
 
 Discovery shows discovered and compared counts. A dry run shows plan entries checked. During copying the main panel shows completed files, committed bytes, average throughput and remaining time. The heading stays steady during ordinary copy steps. Detailed counters and the current path update about eight times per second within a fixed area. Hover for the complete path. The estimate updates at most every five seconds of active work and is withdrawn when unreliable. During approved cleanup of a displaced folder, the count advances as items are removed, without a preliminary scan.
+
+Move progress counts verified files moved and bytes checked, with no file payload bytes written. The estimated work includes both main-file verification reads and the namespace and recovery work.
 
 Pause waits for workers to reach safe boundaries. Escape requests cancellation. Closing during work asks before requesting cancellation and keeps the app open to show the outcome. Transferred bytes can exceed planned main-file bytes after retries or when copying alternate streams. Sparse holes advance file progress without adding to bytes written.
 
@@ -177,6 +197,20 @@ See [restore benchmark commands and measurements](tools/CopyKeel.Benchmarks/Rest
 For the separate live-window benchmark, see [measuring ambient animation costs](tools/CopyKeel.Benchmarks/Ambient.md). It records paired playback-on and playback-off runs, actual WPF drawing submissions, CPU time, allocations, memory and input queue delays.
 
 Only '--real' generates a physical dataset. It creates and removes its own temporary directories. '--copy' runs a backup into that fixture and defaults to SHA-256 copy verification. The benchmark reports comparison throughput, first-page projection, filtering, selection, process peak memory, allocation, cancellation, progress-counter overhead, and a WPF dispatcher heartbeat. The heartbeat is a dispatch-latency measure. It uses no rendering or human input. The ETA simulation reports warm-up, stabilization after a sustained slowdown, midpoint error, and range coverage.
+
+### Rename-aware backup benchmark
+
+Run `dotnet run -c Release --project tools/CopyKeel.Benchmarks -- --moves 8 64 3` to alternate three paired runs of ordinary SHA-256 copies and verified moves with eight distinct, same-sized 64 MiB files on disposable storage. The benchmark warms up both paths and separates detection and execution. Fixture setup and final checks are outside the measured time.
+
+| 512 MiB fixture, NTFS, 1 worker | Ordinary copy | Verified moves |
+| --- | ---: | ---: |
+| Median detection time | — | 0.74 s |
+| Median execution time | 1.74 s | 0.89 s |
+| Median total time | 1.74 s | 1.65 s |
+| File payload written | 512 MiB | 0 B |
+| Estimated peak additional space | 528 MiB | 16 MiB |
+
+These are warm-cache measurements on the development machine. Verified moves read both existing files twice, once during discovery and once before execution, while ordinary SHA-256 copies verify the staged data. Elapsed-time savings depend on drive performance. Reduced writes and additional storage requirements are the consistent benefits.
 
 ### Reliability measurements
 
