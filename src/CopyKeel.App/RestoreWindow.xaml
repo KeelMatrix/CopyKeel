@@ -2,7 +2,7 @@
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:local="clr-namespace:CopyKeel.App"
-        Title="Restore from backup · CopyKeel" AutomationProperties.AutomationId="RestoreWindow"
+        Title="Restore from backup · CopyKeel" Icon="Assets/CopyKeel.ico" AutomationProperties.AutomationId="RestoreWindow"
         Background="{DynamicResource WindowSurface}" Width="1100" Height="720" MinWidth="740" MinHeight="460"
         FontFamily="Segoe UI" FontSize="13" ShowInTaskbar="False" WindowStartupLocation="CenterOwner"
         PreviewKeyDown="WindowKey" Closing="WindowClosing">

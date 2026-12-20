@@ -4,6 +4,8 @@
              StartupUri="MainWindow.xaml">
     <Application.Resources>
         <ResourceDictionary>
+            <BitmapImage x:Key="CopyKeelMark" UriSource="pack://application:,,,/CopyKeel;component/Assets/SeaTurtle.png"
+                         DecodePixelWidth="144"/>
             <Style x:Key="Caption" TargetType="TextBlock">
                 <Setter Property="FontSize" Value="12"/>
                 <Setter Property="Foreground" Value="{DynamicResource MutedText}"/>

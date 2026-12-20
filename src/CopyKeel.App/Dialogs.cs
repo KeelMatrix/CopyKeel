@@ -451,7 +451,7 @@ internal sealed partial class Dialogs(Window owner)
         var area = SystemParameters.WorkArea;
         var window = new Window
         {
-            Owner = owner, Title = title + " · CopyKeel", Width = Math.Min(width, area.Width),
+            Owner = owner, Icon = owner.Icon, Title = title + " · CopyKeel", Width = Math.Min(width, area.Width),
             Height = Math.Min(height, area.Height), MinWidth = Math.Min(360, area.Width),
             MinHeight = Math.Min(285, area.Height), ResizeMode = ResizeMode.CanResize,
             WindowStartupLocation = WindowStartupLocation.CenterOwner, ShowInTaskbar = false, UseLayoutRounding = true,

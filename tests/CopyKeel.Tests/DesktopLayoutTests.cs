@@ -174,6 +174,7 @@ internal static class DesktopLayoutTests
         path.SetCurrentValue(TextBlock.TextProperty, new string('a', 1_000) + "\\file.txt");
         window.UpdateLayout();
         Assert.Equal(height, window.ProgressDetailsArea.ActualHeight);
+        AssertInWindow(window.BrandMark, window);
         AssertInWindow(window.CancelOperation, window);
     }
 
@@ -185,6 +186,9 @@ internal static class DesktopLayoutTests
         window.Height = height;
         await Idle();
         window.UpdateLayout();
+        AssertInWindow(window.BrandMark, window);
+        Assert.IsAssignableFrom<BitmapSource>(window.BrandMark.Source);
+        Assert.NotNull(window.Icon);
         AssertInWindow(window.CompareButton, window);
         AssertInWindow(window.SidebarActions, window);
         AssertInWindow(window.ResultGrid, window);
