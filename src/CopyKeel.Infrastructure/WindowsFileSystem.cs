@@ -322,14 +322,25 @@ public sealed class WindowsFileSystem(RecoveryStore? recovery = null) : IScanFil
         Hash(root, relative, expected, null, control, bytes);
 
     public byte[] Hash(Endpoint root, string relative, FileStamp expected, DirectoryIdentity? expectedParent,
+        OperationControl control, Action<int>? bytes = null) =>
+        HashOpened(root, relative, expected, expectedParent, control, bytes, out _);
+
+    public ObservedHash HashObserved(Endpoint root, string relative, FileStamp expected, DirectoryIdentity? expectedParent,
         OperationControl control, Action<int>? bytes = null)
+    {
+        var digest = HashOpened(root, relative, expected, expectedParent, control, bytes, out var before);
+        return new(digest, new(before.Stamp, IdentityOf(before)) { Changed = before.Changed });
+    }
+
+    private static byte[] HashOpened(Endpoint root, string relative, FileStamp expected, DirectoryIdentity? expectedParent,
+        OperationControl control, Action<int>? bytes, out HandleInfo before)
     {
         control.Checkpoint();
         using var parent = Pin(root, RelativePath.Parent(relative));
         RequireScannedParent(parent, expectedParent);
         using var file = OpenFile(parent, RelativePath.Name(relative), WindowsNative.GenericRead, FileShare.Read)
             ?? throw new FileNotFoundException("The file is no longer present.", relative);
-        var before = WindowsNative.Inspect(file);
+        before = WindowsNative.Inspect(file);
         VerifyExpected(relative, expected, before.Stamp);
         using var stream = new FileStream(file, FileAccess.Read, 1);
         var digest = HashStream(stream, control, bytes, out var length);

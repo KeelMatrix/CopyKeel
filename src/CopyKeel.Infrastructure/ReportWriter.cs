@@ -32,7 +32,9 @@ public static class ReportWriter
             PlannedPaths.RequireExportOutside(folder, report.Plan.Original);
         if (report.Plan.Restore.HasValue)
             PlannedPaths.RequireExportOutside(folder, report.Plan.Backup);
+        var moves = report.Plan.Summary.Moves > 0;
         var run = report.Plan.Restore.HasValue ? (report.DryRun ? "Restore dry run" : "Restore") :
+            moves ? (report.DryRun ? "Move dry run" : "Backup moves") :
             report.DryRun ? "Dry run" : report.Plan.IsArchiveTransfer ? "Saved version transfer" : "Backup run";
         var issueMap = report.Issues.ToLookup(issue => issue.Path, StringComparer.Ordinal);
         string Detail(string path, RunStatus status)
@@ -43,14 +45,35 @@ public static class ReportWriter
             return text.Length == 0 ? RunReport.Guidance(status) : $"{text} | {RunReport.Guidance(status)}";
         }
 
-        WriteNew(folder, name, output => WriteRows(output, format, ["Path", "Action", "Result", "Bytes", "Detail", "Run"],
-            report.Plan.Operations.Select((operation, index) => new string?[]
+        var description = $"{run} · {report.Outcome} · {report.ErrorCount:N0} errors";
+        if (moves)
+        {
+            long completed = 0, reused = 0;
+            for (var index = 0; index < report.Results.Length; index++)
             {
-                operation.RelativePath, operation.Type.ToString(), report.Results[index].ToString(),
-                Number(operation.Size), Detail(operation.RelativePath, report.Results[index]), run
-            }).Concat(issueMap[""].Select(issue => new string?[] { "", "", "Run issue", "", issue.Message, run })),
-            $"{run} · {report.Outcome} · {report.ErrorCount:N0} errors" +
-            (report.OmittedIssues > 0 ? $" · {report.OmittedIssues:N0} additional messages omitted" : ""), token));
+                token.ThrowIfCancellationRequested();
+                if (report.Results[index] != RunStatus.Completed || report.Plan.Operations[index].Type != OperationType.MoveFile)
+                    continue;
+                completed++;
+                reused += report.Plan.Operations[index].Size;
+            }
+            description += report.DryRun
+                ? $" · {completed:N0} of {report.Plan.Summary.Moves:N0} moves validated"
+                : $" · {completed:N0} of {report.Plan.Summary.Moves:N0} files moved · {reused:N0} bytes reused";
+        }
+        if (report.OmittedIssues > 0)
+            description += $" · {report.OmittedIssues:N0} additional messages omitted";
+        var headings = moves ? new[] { "Path", "Previous path", "Action", "Result", "Bytes", "Detail", "Run" } :
+            ["Path", "Action", "Result", "Bytes", "Detail", "Run"];
+        WriteNew(folder, name, output => WriteRows(output, format, headings,
+            report.Plan.Operations.Select((operation, index) => Row(operation.RelativePath, operation.PreviousPath,
+                operation.Type.ToString(), report.Results[index].ToString(), Number(operation.Size),
+                Detail(operation.RelativePath, report.Results[index])))
+                .Concat(issueMap[""].Select(issue => Row("", null, "", "Run issue", "", issue.Message))),
+            description, token));
+
+        string?[] Row(string path, string? previous, string action, string status, string? bytes, string detail) =>
+            moves ? [path, previous, action, status, bytes, detail, run] : [path, action, status, bytes, detail, run];
     }
 
     public static void Profile(Endpoint folder, string name, Profile profile)

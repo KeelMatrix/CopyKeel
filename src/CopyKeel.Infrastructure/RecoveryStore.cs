@@ -22,7 +22,7 @@ internal sealed record ActiveMutation(
     MutationStage Stage = MutationStage.Reserved, RecoveryFile? Temporary = null, VersionKey? Version = null,
     string? Sha256 = null, RecoveryFile? Installed = null, RecoveryFile? Displaced = null,
     ManualRecovery? Manual = null, string? StreamsSha256 = null, FileStamp? LinkSource = null,
-    Endpoint? RestoreSource = null)
+    Endpoint? RestoreSource = null, RecordedBackupMove? Move = null)
 {
     public string TempName => $".copykeel-tmp-{Id:N}";
     public bool KeepsBoth => LinkSource.HasValue && Prior.HasValue;
@@ -199,6 +199,8 @@ public sealed partial class RecoveryStore
     private RecoveryDisposition ReconcileMutation(ActiveMutation record, CancellationToken cancellationToken)
     {
         Validate(record);
+        if (record.Move is not null)
+            return ReconcileMove(record, cancellationToken);
         if (record.Manual is not null)
             throw new SafetyException("This record has a recovery move in progress. Continue from the recovery review.");
         if (record.Prior.HasValue && record.Backup.Volume.FileSystem != "NTFS")
@@ -347,6 +349,11 @@ public sealed partial class RecoveryStore
             !Guid.TryParse(record.Backup.Volume.Id[10..], out _))
             throw new SafetyException("The recovery record has an invalid volume or operation ID.");
         RelativePath.Validate(record.RelativePath);
+        if (record.Move is not null)
+        {
+            ValidateMove(record);
+            return;
+        }
         if (record.RestoreSource is { } sourceRoot)
         {
             // Recovery needs only the pinned restore destination. Never resolve,

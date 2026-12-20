@@ -62,20 +62,40 @@ internal static class NtfsStreams
         return Convert.ToHexString(manifest.GetHashAndReset());
     }
 
-    public static string? Digest(StreamFile file, OperationControl control, Action<int>? progress = null)
+    public static string? Digest(StreamFile file, OperationControl control, Action<int>? progress = null) =>
+        DigestPinned(file, file.List(), control, progress, null, FileShare.Read | FileShare.Delete);
+
+    // Rename verification must also hold the individual streams. Windows share
+    // modes for the main data stream alone do not exclude writes to other streams.
+    internal static string? DigestPinned(StreamFile file, (string Name, long Size)[] streams,
+        OperationControl control, Action<int>? progress, List<SafeFileHandle>? pinned, FileShare share)
     {
-        var streams = file.List();
         if (streams.Length == 0)
             return null;
 
         using var manifest = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         foreach (var (name, size) in streams)
         {
-            using var input = new FileStream(file.Open(name, create: false, FileShare.Read | FileShare.Delete), FileAccess.Read, 1);
-            var digest = WindowsFileSystem.HashStream(input, control, progress, out var length);
-            if (length != size)
-                throw new StaleDataException("An alternate data stream changed size during verification.");
-            Append(manifest, name, digest);
+            control.Checkpoint();
+            SafeFileHandle? handle = file.Open(name, create: false, share);
+            try
+            {
+                using var reader = new FileStream(pinned is null ? handle :
+                    new SafeFileHandle(handle.DangerousGetHandle(), ownsHandle: false), FileAccess.Read, 1);
+                var digest = WindowsFileSystem.HashStream(reader, control, progress, out var length);
+                if (length != size)
+                    throw new StaleDataException("An alternate data stream changed size during verification.");
+                Append(manifest, name, digest);
+                if (pinned is not null)
+                {
+                    pinned.Add(handle);
+                    handle = null;
+                }
+            }
+            finally
+            {
+                handle?.Dispose();
+            }
         }
         if (!streams.SequenceEqual(file.List()))
             throw new StaleDataException("The alternate data streams changed during verification.");

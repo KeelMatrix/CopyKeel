@@ -128,7 +128,12 @@ public sealed record ResultQuery(string Search, ComparisonStatus? Status, bool F
     }
 }
 
-public sealed record AdvisoryGroup(string Kind, long Size, int OriginalCount, int BackupCount, IReadOnlyList<string> Examples);
+public sealed record AdvisoryGroup(string Kind, long Size, int OriginalCount, int BackupCount, IReadOnlyList<string> Examples)
+{
+    internal RenameMatch? Match { get; init; }
+    public BackupMoveCandidate? Move { get; internal init; }
+    public string? MoveNote { get; internal init; }
+}
 public sealed record AdvisoryResult(IReadOnlyList<AdvisoryGroup> Groups, IReadOnlyList<string> Errors, long Omitted);
 
 public sealed class FileAdvisories(IScanFileSystem fileSystem)
@@ -139,10 +144,19 @@ public sealed class FileAdvisories(IScanFileSystem fileSystem)
         public int Original, Backup;
         private int first;
         public List<int>? Examples { get; private set; }
+        public RestoreFile? OriginalFile { get; private set; }
+        public RestoreFile? PreviousFile { get; private set; }
 
-        public void Include(int index, bool backup)
+        public void Include(int index, bool backup, PathObservation? observation = null)
         {
             var sideCount = backup ? ++Backup : ++Original;
+            // Keep identity evidence only for a unique representative on either side.
+            var file = sideCount == 1 && observation is { Identity: { } identity, Changed: { } changed }
+                ? (RestoreFile?)new RestoreFile(identity, changed) : null;
+            if (backup)
+                PreviousFile = file;
+            else
+                OriginalFile = file;
             if (Original + Backup == 1)
             {
                 first = index;
@@ -161,6 +175,8 @@ public sealed class FileAdvisories(IScanFileSystem fileSystem)
         OperationControl control, ProgressTracker progress)
     {
         var candidates = new List<Candidate>();
+        var prepareMoves = !duplicates && confirmRenames && session.Restore is null &&
+            session.Backup.Volume.FileSystem == "NTFS";
         foreach (var id in session.Traverse())
         {
             control.Checkpoint();
@@ -200,7 +216,8 @@ public sealed class FileAdvisories(IScanFileSystem fileSystem)
                 }
                 else
                 {
-                    var byDigest = new Dictionary<string, Group>(StringComparer.Ordinal);
+                    var byDigest = new Dictionary<FileDigest, Group>();
+                    var completeBucket = true;
                     for (var index = start; index < end; index++)
                     {
                         control.Checkpoint();
@@ -213,14 +230,17 @@ public sealed class FileAdvisories(IScanFileSystem fileSystem)
                             var root = candidate.Backup ? session.Backup : session.Original;
                             var stamp = (candidate.Backup ? item.Backup : item.Original)!.Value;
                             var parentIdentity = session.GetDirectoryIdentity(item.Parent, candidate.Backup);
-                            var hash = fileSystem.Hash(root, path, stamp, parentIdentity, control, progress.AddVerified);
-                            var key = Convert.ToHexString(hash);
+                            var hash = prepareMoves
+                                ? fileSystem.HashObserved(root, path, stamp, parentIdentity, control, progress.AddVerified)
+                                : new ObservedHash(fileSystem.Hash(root, path, stamp, parentIdentity, control, progress.AddVerified), default);
+                            var key = FileDigest.From(hash.Digest);
                             if (!byDigest.TryGetValue(key, out var group))
                                 byDigest.Add(key, group = new Group());
-                            group.Include(index, candidate.Backup);
+                            group.Include(index, candidate.Backup, hash.Observation);
                         }
                         catch (Exception failure) when (ComparisonService.IsFileError(failure))
                         {
+                            completeBucket = false;
                             if (errors.Count < 1000)
                                 errors.Add($"{path} — {failure.Message}");
                             else
@@ -228,11 +248,12 @@ public sealed class FileAdvisories(IScanFileSystem fileSystem)
                         }
                         progress.AddCompared(1);
                     }
-                    foreach (var group in byDigest.Values)
+                    foreach (var (digest, group) in byDigest)
                     {
                         control.Checkpoint();
                         if (duplicates ? group.Original > 1 : group.Original > 0 && group.Backup > 0)
-                            Add(duplicates ? "Duplicate originals (SHA-256)" : "Rename or move candidate (SHA-256)", size, group);
+                            Add(duplicates ? "Duplicate originals (SHA-256)" : "Rename or move candidate (SHA-256)", size, group,
+                                digest, completeBucket);
                     }
                 }
             }
@@ -242,13 +263,37 @@ public sealed class FileAdvisories(IScanFileSystem fileSystem)
 
         string Label(Candidate candidate) => (candidate.Backup ? "Backup · " : "Original · ") + session.GetPath(candidate.Id);
 
-        void Add(string kind, long bytes, Group group)
+        void Add(string kind, long bytes, Group group, FileDigest? digest = null, bool completeBucket = true)
         {
-            if (results.Count < 10_000)
-                results.Add(new(kind, bytes, group.Original, group.Backup,
-                    group.Examples!.Select(index => Label(candidates[index])).ToArray()));
-            else
+            if (results.Count == 10_000)
+            {
                 omitted++;
+                return;
+            }
+            var examples = group.Examples!.Select(index => Label(candidates[index])).ToArray();
+            var result = new AdvisoryGroup(kind, bytes, group.Original, group.Backup, examples);
+            if (prepareMoves && digest is { } verified)
+            {
+                if (!completeBucket)
+                    result = result with { MoveNote = "Some files of this size could not be checked. Compare again before moving." };
+                else if (group.Original != 1 || group.Backup != 1)
+                    result = result with { MoveNote = "More than one matching file. CopyKeel cannot select a unique old name." };
+                else if (group.OriginalFile is { } source && group.PreviousFile is { } previous)
+                {
+                    var first = candidates[group.Examples![0]];
+                    var second = candidates[group.Examples[1]];
+                    result = result with
+                    {
+                        Match = new(session.Handle(first.Backup ? second.Id : first.Id),
+                            session.Handle(first.Backup ? first.Id : second.Id), source, previous, verified)
+                    };
+                }
+                else
+                    result = result with { MoveNote = "File identity could not be verified." };
+            }
+            else if (!duplicates && confirmRenames)
+                result = result with { MoveNote = "Moving backup files requires an NTFS backup volume." };
+            results.Add(result);
         }
     }
 }

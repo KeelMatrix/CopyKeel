@@ -23,11 +23,13 @@ public readonly record struct PlannedOperation(
 {
     internal ComparisonDigests? Evidence { get; init; }
     internal RestoreEvidence? Restoration { get; init; }
+    internal BackupMoveEvidence? Move { get; init; }
     internal PathObservation? RestoreSource => Restoration?.Source.Observe(Original);
     internal PathObservation? RestoreTarget => ExpectedBackup is { } prior ? Restoration?.Target?.Observe(prior) : null;
     internal FileDigest? RestoreDigest => Restoration?.SourceDigest;
     public long Size => Type == OperationType.CreateDirectory ? 0 : Original.Size;
     public string InputPath => ArchiveSource ?? RelativePath;
+    public string? PreviousPath => Move?.PreviousPath;
 }
 
 public readonly record struct SpaceEstimate(long Incoming, long Growth, long Peak, long Margin);
@@ -36,6 +38,8 @@ public sealed record PlanSummary(long Files, long Directories, long Reviewed, Sp
 {
     public long Replacements { get; init; }
     public long Links { get; init; }
+    public long Moves { get; init; }
+    public long ReusedBytes { get; init; }
     public int LinkConflicts => LinkIndexes.Length;
     public ImmutableArray<int> LinkIndexes { get; init; } = [];
     public long? AvailableBytes { get; init; }
@@ -130,7 +134,7 @@ public sealed class ApprovedPlan
     }
 }
 
-public static class PlanBuilder
+public static partial class PlanBuilder
 {
     public static SyncPlan Build(ComparisonSession session, Guid profileId, CopyOptions options, int allocationUnit,
         CancellationToken cancellationToken = default, long? availableBytes = null,
@@ -308,7 +312,7 @@ public static class PlanBuilder
         bool restoring = false)
     {
         long files = 0, directories = 0, reviewed = 0, incoming = 0, growth = 0, peak = 0, reservedGrowth = 0;
-        long replacements = 0, links = 0, versionSpace = 0;
+        long replacements = 0, links = 0, versionSpace = 0, moves = 0, reused = 0;
         var linkIndexes = ImmutableArray.CreateBuilder<int>();
         var transient = new PriorityQueue<long, long>();
         var special = false;
@@ -326,6 +330,14 @@ public static class PlanBuilder
             }
             var original = operation.Original;
             files++;
+            if (operation.Type == OperationType.MoveFile)
+            {
+                if (!ntfs || restoring || operation.Move is null)
+                    throw new SafetyException("Backup moves require verified ordinary files on an NTFS backup.");
+                moves++;
+                reused = checked(reused + operation.Size);
+                continue; // Same-volume rename requires no new allocation for the file contents.
+            }
             reviewed += operation.ConflictApproved ? 1 : 0;
             links += original.Link is null ? 0 : 1;
             if (operation.Keep is not null)
@@ -368,21 +380,25 @@ public static class PlanBuilder
         var warnings = ImmutableArray.CreateBuilder<string>();
         var notes = ImmutableArray.CreateBuilder<string>();
         if (partial)
-            warnings.Add(restoring
-                ? "Only discovered, checked items will be restored. Some folders or files still need checking."
-                : "Only checked results are included. Unverified items may be missing and unscanned folders may be created empty.");
+            warnings.Add(moves > 0
+                ? "Only the selected, discovered matches will be moved. Other files and unscanned folders stay as they are."
+                : restoring
+                    ? "Only discovered, checked items will be restored. Some folders or files still need checking."
+                    : "Only checked results are included. Unverified items may be missing and unscanned folders may be created empty.");
         if (links > 0)
             warnings.Add("Links keep their original targets. They may point outside the backup or require Windows Subsystem for Linux.");
         if (encrypted)
             warnings.Add("Encrypted files need an encrypted destination folder. Its encryption settings control who can open these files.");
         if (special && !ntfs)
             warnings.Add("Compressed or sparse files use ordinary storage on this drive and may take more space.");
-        if (files > links && ntfs)
+        if (moves > 0)
+            notes.Add("Moved files retain their existing backup timestamps, permissions, ownership and storage attributes. Matching alternate data streams move with the file.");
+        if (files - moves > links && ntfs)
         {
             notes.Add("New files inherit destination folder permissions and ownership.");
             notes.Add("NTFS copies preserve alternate streams, compression and sparse storage. Space estimates use main file sizes. Extra streams can need more space.");
         }
-        else if (files > links)
+        else if (files - moves > links)
             notes.Add("This drive cannot store extra data streams. CopyKeel reports any it finds during copying.");
         var overhead = checked(directories * allocationUnit + versionSpace);
         if (options.Workers > 1)
@@ -392,7 +408,7 @@ public static class PlanBuilder
         return new(files, directories, reviewed, new(incoming, checked(growth + overhead), checked(peak + margin), margin),
             partial, warnings.ToImmutable())
         {
-            Replacements = replacements, Links = links, LinkIndexes = linkIndexes.ToImmutable(),
+            Replacements = replacements, Links = links, Moves = moves, ReusedBytes = reused, LinkIndexes = linkIndexes.ToImmutable(),
             AvailableBytes = availableBytes, Notes = notes.ToImmutable()
         };
     }

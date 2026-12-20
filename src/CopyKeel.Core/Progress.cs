@@ -32,7 +32,7 @@ public sealed record ProgressSnapshot(
     double AverageBytesPerSecond, double FilesPerSecond, double DirectoriesPerSecond, TimeSpan ActiveElapsed,
     TimeSpan WallElapsed, TimeSpan Paused, TimeSpan SinceActivity, double? EstimatedWorkProgress, EtaRange Eta,
     bool Stalled, double VerifyBytesPerSecond, long CachePendingBytes, long PlannedFiles = 0, long PlannedDirectories = 0,
-    long RemovedItems = 0, bool RemovingDisplacedItems = false);
+    long RemovedItems = 0, bool RemovingDisplacedItems = false, long PlannedMoves = 0);
 
 public sealed class ProgressTracker
 {
@@ -240,6 +240,7 @@ public sealed class ProgressTracker
     private readonly BucketLoad[] initialWorkload = new BucketLoad[8];
     private readonly Dictionary<int, Work> active = [];
     private readonly bool exactTotal;
+    private readonly bool moving;
     private readonly VerificationMode verification;
     private readonly bool preserve;
     private readonly int workers;
@@ -276,8 +277,9 @@ public sealed class ProgressTracker
         if (plan is null)
             return;
         exactTotal = true;
-        verification = plan.Options.Verification;
-        preserve = plan.Options.PreserveVersions;
+        moving = plan.Summary.Moves > 0;
+        verification = moving ? VerificationMode.Sha256 : plan.Options.Verification;
+        preserve = !moving && plan.Options.PreserveVersions;
         workers = plan.Options.Workers;
         plannedBytes = plan.Summary.Space.Incoming;
         plannedFiles = plan.Summary.Files;
@@ -363,7 +365,7 @@ public sealed class ProgressTracker
         lock (sync)
         {
             var work = active[index];
-            verifying.ModelBytes += Math.Clamp(bytes, 0, Math.Max(0, work.Operation.Size - work.Verify));
+            verifying.ModelBytes += Math.Clamp(bytes, 0, Math.Max(0, VerificationBytes(work.Operation.Size) - work.Verify));
             work.Verify += bytes;
             verified += bytes;
             verifying.Bytes += bytes;
@@ -473,7 +475,7 @@ public sealed class ProgressTracker
                     break;
                 case OperationOutcome.Completed or OperationOutcome.CommittedWithIssues:
                     committed++;
-                    committedBytes += operation.Size;
+                    if (!moving) committedBytes += operation.Size;
                     if (outcome == OperationOutcome.CommittedWithIssues)
                         errors++;
                     break;
@@ -585,13 +587,14 @@ public sealed class ProgressTracker
             };
             var wall = WallTime();
             return new(phaseLabel, path, discovered, compared, committed, directories,
-                errors, skipped, pending, transferred, plannedBytes, committedBytes, verified, work?.Transfer ?? 0,
-                work?.Operation.Size ?? 0, copying.Instant, copying.WallCost.Value > 0 ? 1 / copying.WallCost.Value : 0,
+                errors, skipped, pending, transferred, plannedBytes, committedBytes, verified,
+                moving ? work?.Verify ?? 0 : work?.Transfer ?? 0,
+                moving ? VerificationBytes(work?.Operation.Size ?? 0) : work?.Operation.Size ?? 0, copying.Instant, copying.WallCost.Value > 0 ? 1 / copying.WallCost.Value : 0,
                 now > 0 ? transferred / now : 0, now > 0 ? committed / now : 0, now > 0 ? directories / now : 0,
                 TimeSpan.FromSeconds(now), TimeSpan.FromSeconds(wall), TimeSpan.FromSeconds(Math.Max(0, wall - now)),
                 TimeSpan.FromSeconds(idle), finished ? 1 : estimatedProgress, eta,
                 !terminalAt.HasValue && !pauseStart.HasValue && operationIdle >= 4,
-                verifying.Instant, awaitingFlush, plannedFiles, plannedDirectories, removedItems, removingItems);
+                verifying.Instant, awaitingFlush, plannedFiles, plannedDirectories, removedItems, removingItems, moving ? plannedFiles : 0);
         }
     }
 
@@ -610,7 +613,7 @@ public sealed class ProgressTracker
             remainingFileCost += LoadCost(load, bucket);
             plannedFileCost += LoadCost(initialWorkload[bucket], bucket);
             if ((stats[(int)OperationPhase.Setup, bucket]?.Samples ?? 0) >= 4 ||
-                (bucket >= 4 && (stats[(int)OperationPhase.Copying, bucket]?.Samples ?? 0) >= 2))
+                (bucket >= 4 && (stats[(int)(moving ? OperationPhase.Verifying : OperationPhase.Copying), bucket]?.Samples ?? 0) >= 2))
                 modeledOperations += load.Count;
         }
 
@@ -647,12 +650,14 @@ public sealed class ProgressTracker
 
             void AdjustLiveWork(Work item, int sizeBucket, long moved, LiveRate live)
             {
-                moved = Math.Clamp(moved, 0, item.Operation.Size);
+                var totalBytes = item.Phase == OperationPhase.Verifying
+                    ? VerificationBytes(item.Operation.Size) : item.Operation.Size;
+                moved = Math.Clamp(moved, 0, totalBytes);
                 var cost = TransferCost(item.Phase, sizeBucket);
                 left -= moved * cost.SecondsPerByte;
                 var activeRate = live.WorkerCost;
                 if (activeRate.Samples >= 3 && moved > 0 && now - item.StageSince >= 1.5)
-                    adjustment += (item.Operation.Size - moved) * (activeRate.Value - cost.SecondsPerByte);
+                    adjustment += (totalBytes - moved) * (activeRate.Value - cost.SecondsPerByte);
             }
         }
 
@@ -691,7 +696,7 @@ public sealed class ProgressTracker
             variation = Math.Max(variation, copying.WorkerCost.Variation);
         if (verifying.WorkerCost.Samples > 0)
             variation = Math.Max(variation, verifying.WorkerCost.Variation);
-        if (plannedBytes == 0 || transferred == 0)
+        if (!moving && (plannedBytes == 0 || transferred == 0))
             variation = stats[(int)OperationPhase.Setup, AllSizes]?.Variation ?? 0.5;
         var changing = copying.WorkerCost.Changing || verifying.WorkerCost.Changing ||
             (stats[(int)OperationPhase.Copying, AllSizes]?.Changing ?? false);
@@ -765,15 +770,19 @@ public sealed class ProgressTracker
             if (Math.Abs(activeBucket - bucket) <= 1 && now - work.StageSince >= 2)
                 comparable = true;
         }
-        return comparable ? load.Bytes * (live.Value - TransferCost(stage, bucket).SecondsPerByte) * 0.75 : 0;
+        var bytes = stage == OperationPhase.Verifying ? VerificationBytes(load.Bytes) : load.Bytes;
+        return comparable ? bytes * (live.Value - TransferCost(stage, bucket).SecondsPerByte) * 0.75 : 0;
     }
+
+    private long VerificationBytes(long bytes) => moving ? checked(bytes * 2) : bytes;
 
     private double StageCost(OperationPhase stage, int bucket, long count, long bytes) => stage switch
     {
+        OperationPhase.Copying or OperationPhase.Metadata or OperationPhase.Flushing when moving => 0,
         OperationPhase.Copying => TransferCost(stage, bucket).Total(count, bytes),
         OperationPhase.Verifying when verification == VerificationMode.Basic => 0,
         OperationPhase.Verifying => verification == VerificationMode.Sha256
-            ? TransferCost(stage, bucket).Total(count, bytes) : count * Cost(stage, bucket, 0.0004),
+            ? TransferCost(stage, bucket).Total(count, VerificationBytes(bytes)) : count * Cost(stage, bucket, 0.0004),
         OperationPhase.Setup => count * Cost(stage, bucket, 0.004),
         OperationPhase.Flushing => count * Cost(stage, bucket, 0.008),
         OperationPhase.Metadata => count * Cost(stage, bucket, 0.002),

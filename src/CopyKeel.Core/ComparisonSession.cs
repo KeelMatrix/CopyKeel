@@ -39,6 +39,13 @@ internal readonly record struct FileDigest(ulong A, ulong B, ulong C, ulong D)
     public static FileDigest From(ReadOnlySpan<byte> hash) => hash.Length == 32
         ? System.Runtime.InteropServices.MemoryMarshal.Read<FileDigest>(hash)
         : throw new InvalidDataException("Expected a SHA-256 file digest.");
+
+    public string Hex()
+    {
+        Span<byte> bytes = stackalloc byte[32];
+        System.Runtime.InteropServices.MemoryMarshal.Write(bytes, this);
+        return Convert.ToHexString(bytes);
+    }
 }
 
 // FileStamp is already part of the operation. Keep just identity and change

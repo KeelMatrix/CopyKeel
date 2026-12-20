@@ -127,10 +127,10 @@ public sealed record RunReport(SyncPlan Plan, ImmutableArray<RunStatus> Results,
 internal enum CopyCheckpoint
 {
     DirectoryCreated, BeforeDirectoryMetadata, Reserved, StagingCreated, Copying, Verified, MetadataApplied,
-    Prepared, PreviousMoved, Renamed, InstalledRecorded, RollbackDeleted, BeforeRecordRemoval, BeforePreservedRemoval
+    Prepared, PreviousMoved, Renamed, InstalledRecorded, RollbackDeleted, BeforeRecordRemoval, BeforePreservedRemoval, BeforeBackupMove
 }
 
-public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recovery, CopyTimings? timings = null,
+public sealed partial class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recovery, CopyTimings? timings = null,
     RestoreLocations? restoration = null)
 {
     private const uint WriteAttributes = 0x100;
@@ -158,7 +158,7 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
                         run.End(index, RunStatus.Skipped, "A required parent directory failed its check.");
                         continue;
                     }
-                    ValidateReadOnly(plan, operation);
+                    ValidateReadOnly(plan, operation, control, progress);
                     run.End(index, RunStatus.Completed);
                 }
                 catch (Exception failure) when (Expected(failure))
@@ -220,7 +220,9 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
                 }
                 catch (Exception failure) when (Expected(failure))
                 {
-                    run.End(index, RunStatus.Failed, failure.Message);
+                    var staleMoveParent = plan.Summary.Moves > 0 && failure is StorageException { Code: 80 or 183 };
+                    run.End(index, staleMoveParent ? RunStatus.RecompareRequired : RunStatus.Failed,
+                        staleMoveParent ? "The planned backup folder appeared after comparison. Compare again." : failure.Message);
                     if (Critical(failure))
                         throw;
                 }
@@ -274,7 +276,8 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
                         }
                     }
                 }
-                catch (ComparisonChangedException failure)
+                catch (IOException failure) when (failure is ComparisonChangedException or RenameChangedException ||
+                    operation.Type == OperationType.MoveFile && failure is (StaleDataException or DirectoryNotFoundException))
                 {
                     run.End(index, RunStatus.RecompareRequired, failure.Message);
                 }
@@ -351,7 +354,7 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
             {
                 control.Checkpoint();
                 if (item.Type == OperationType.UpdateFile)
-                    ValidateReadOnly(plan, item);
+                    ValidateReadOnly(plan, item, control);
             }
     }
 
@@ -397,8 +400,14 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
             BackupParent = created[operation.ParentOperation].Identity
         };
 
-    private static void ValidateReadOnly(SyncPlan plan, PlannedOperation operation)
+    private static void ValidateReadOnly(SyncPlan plan, PlannedOperation operation, OperationControl control,
+        ProgressTracker? progress = null)
     {
+        if (operation.Type == OperationType.MoveFile)
+        {
+            ValidateMoveReadOnly(plan, operation, control, progress);
+            return;
+        }
         CheckFileSize(plan, operation);
         if (operation.Type == OperationType.CreateDirectory && !plan.IsArchiveTransfer)
         {
@@ -525,6 +534,8 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
     private (RunStatus Status, string? Message) CopyOne(SyncPlan plan, PlannedOperation operation, int index,
         OperationControl control, Run run)
     {
+        if (operation.Type == OperationType.MoveFile)
+            return MoveOne(plan, operation, index, control, run);
         ActiveMutation? record = null;
         var installed = false;
         try
@@ -1391,7 +1402,12 @@ public sealed class CopyEngine(WindowsFileSystem fileSystem, RecoveryStore recov
                     _ => OperationOutcome.Skipped
                 });
             if (message is not null)
-                Issue(plan.Operations[index].RelativePath, phase, message);
+            {
+                var operation = plan.Operations[index];
+                if (operation.PreviousPath is { } previous)
+                    message = $"Previous backup name: {previous}. {message}";
+                Issue(operation.RelativePath, phase, message);
+            }
         }
 
         public void Issue(string path, OperationPhase phase, string message, bool warning = false)

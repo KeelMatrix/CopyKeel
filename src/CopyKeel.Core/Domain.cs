@@ -14,7 +14,7 @@ public enum ComparisonStatus : byte
 public enum ScanState : byte { Complete, Partial, Unscanned, Excluded, Failed }
 public enum ProposedAction : byte { Skip, Copy, Update, Prepare, Review, Keep, Block, Inspect, Report }
 public enum VerificationState : byte { None, Metadata, SizeDifferent, LinkMatch, Sha256Match, Sha256Different, Revalidate }
-public enum OperationType : byte { CreateDirectory, CopyFile, UpdateFile }
+public enum OperationType : byte { CreateDirectory, CopyFile, UpdateFile, MoveFile }
 public enum AppTheme { System, Light, Dark }
 
 public sealed record ComparisonOptions
@@ -122,6 +122,8 @@ public readonly record struct PathObservation(FileStamp Stamp, DirectoryIdentity
     public long? Changed { get; init; }
 }
 
+public readonly record struct ObservedHash(byte[] Digest, PathObservation Observation);
+
 public interface IScanFileSystem
 {
     DirectoryListing List(Endpoint root, string relative, CancellationToken cancellationToken);
@@ -150,6 +152,12 @@ public interface IScanFileSystem
     byte[] Hash(Endpoint root, string relative, FileStamp expected, OperationControl control, Action<int>? bytes = null);
     byte[] Hash(Endpoint root, string relative, FileStamp expected, DirectoryIdentity? parent, OperationControl control,
         Action<int>? bytes = null) => Hash(root, relative, expected, control, bytes);
+
+    // Implementations with pinned file handles can additionally bind the digest
+    // to identity and change-time evidence. A plain digest is advisory only.
+    ObservedHash HashObserved(Endpoint root, string relative, FileStamp expected, DirectoryIdentity? parent,
+        OperationControl control, Action<int>? bytes = null) =>
+        new(Hash(root, relative, expected, parent, control, bytes), default);
 }
 
 public sealed class StaleDataException(string message) : IOException(message);

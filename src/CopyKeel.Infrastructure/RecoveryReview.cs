@@ -16,6 +16,8 @@ public sealed record RecoveryReviewItem(
     IReadOnlyList<RecoveryReviewAction> AvailableActions, bool CanOpenDirectory)
 {
     public bool IsRestore { get; init; }
+    public bool IsMove { get; init; }
+    public string? MoveSourceLocation { get; init; }
     public string OriginalLocation { get; init; } = DestinationPath;
     internal string? RecordToken { get; init; }
     internal RecoveryObservation[] Observations { get; init; } = [];
@@ -117,6 +119,8 @@ public sealed partial class RecoveryStore
         RequireRecordToken(review, record);
         if (!review.AvailableActions.Contains(action))
             throw new SafetyException("This recovery action was not available in the displayed review.");
+        if (record.Move is not null)
+            return ResolveMoveReview(record, review, action, cancellationToken);
         if (action == RecoveryReviewAction.RetryAutomatic && record.Manual is not null)
             throw new SafetyException("Finish reviewing the confirmed manual moves before retrying automatic recovery.");
         using var parent = PinReviewParent(record);
@@ -166,6 +170,8 @@ public sealed partial class RecoveryStore
         using var exclusive = Lock();
         var record = ReadReviewRecord(review.Id);
         RequireRecordToken(review, record);
+        if (record.Move is not null)
+            return MoveRecoveryDirectory(record);
         using var parent = PinReviewParent(record);
         var mounted = new WindowsFileSystem().Resolve(record.Backup.Binding);
         if (mounted.RootId != record.Backup.RootId)
@@ -175,6 +181,8 @@ public sealed partial class RecoveryStore
 
     private RecoveryReviewItem ReviewOne(ActiveMutation record)
     {
+        if (record.Move is not null)
+            return ReviewMove(record);
         var parentPath = Path.Combine(record.Backup.CanonicalPath, RelativePath.Parent(record.RelativePath));
         var observations = new[]
         {
