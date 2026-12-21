@@ -46,6 +46,8 @@ internal sealed record ComparisonBanner(ComparisonTone Tone, string Title, strin
                 : links ? "" : "No new or modified items were found.";
         if (links)
             evidence += (evidence.Length == 0 ? "" : " ") + "Links point to the same targets. Target contents weren’t checked.";
+        if (summary[ComparisonStatus.MatchingFolderIcon] > 0)
+            evidence += " Portable folder icon settings match.";
         if (summary[ComparisonStatus.BackupOnly] > 0)
             evidence += " Extra items in the backup can stay.";
         if (summary[ComparisonStatus.Excluded] > 0)

@@ -27,6 +27,7 @@ internal sealed class RestoreRow(ComparisonSession session, int id, bool expande
         { Scan: ScanState.Excluded } => "Excluded",
         _ when Unscanned => "Unchecked contents",
         { Backup: null } => "Missing",
+        { Result.Verification: VerificationState.FolderIconMatch } => "Icon settings match",
         { Result.Status: ComparisonStatus.ContentIdentical } => "Identical",
         _ when Reviewable => Entry.Backup?.LastWriteTicks > Entry.Original?.LastWriteTicks
             ? "Destination newer" : "Different",
@@ -58,6 +59,7 @@ internal sealed class RestoreRow(ComparisonSession session, int id, bool expande
             : "Keep the existing file, or review both copies before selecting a replacement.",
         { IsDirectory: true } => "Check to include missing items below this folder, including other pages. A dash means some are checked.",
         { Backup: null } => "Check to restore this file. Required folders will be created automatically.",
+        { Result.Verification: VerificationState.FolderIconMatch } => "The settings use a portable path to the same folder icon.",
         { Result.Status: ComparisonStatus.ContentIdentical } => "SHA-256 confirmed matching file contents.",
         _ => "Kept without reading its contents. Choose Review all items to compare the files."
     };

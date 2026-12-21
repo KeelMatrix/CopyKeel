@@ -44,10 +44,10 @@ internal static unsafe class WindowsNative
     private const uint GetReparsePoint = 0x000900A8;
     private const uint SetReparsePoint = 0x000900A4;
 
-    public static SafeFileHandle OpenAnchor(string absolute)
+    public static SafeFileHandle OpenAnchor(string absolute, uint access = ReadData | ReadAttributes)
     {
         const uint directoryFlags = 0x02000000 | 0x00200000;
-        var handle = CreateFileW(absolute, ReadData | ReadAttributes, FileShare.ReadWrite, IntPtr.Zero,
+        var handle = CreateFileW(absolute, access, FileShare.ReadWrite, IntPtr.Zero,
             3, directoryFlags, IntPtr.Zero);
         if (!handle.IsInvalid)
             return handle;
@@ -273,6 +273,20 @@ internal static unsafe class WindowsNative
         };
         if (!SetFileInformationByHandle(target, BasicInfo, &details, sizeof(BasicDetails)))
             throw Failure("Cannot apply file timestamps and attributes");
+    }
+
+    internal static void AddIconAttributes(SafeFileHandle target, FileAttributes flags)
+    {
+        const FileAttributes supported = FileAttributes.ReadOnly | FileAttributes.Hidden | FileAttributes.System |
+            FileAttributes.Archive | FileAttributes.NotContentIndexed | FileAttributes.Temporary | FileAttributes.Offline;
+        var existing = Inspect(target).Stamp.Attributes;
+        if ((existing & flags) == flags)
+            return;
+        var details = new BasicDetails { Attributes = (uint)((existing & supported) | flags) };
+        if (!SetFileInformationByHandle(target, BasicInfo, &details, sizeof(BasicDetails)))
+            throw Failure("Cannot apply folder icon attributes");
+        if ((Inspect(target).Stamp.Attributes & flags) != flags)
+            throw new IOException("Windows did not retain the folder icon attributes.");
     }
 
     // The x64 FILE_RENAME_INFO layout has a naturally aligned HANDLE at byte 8.

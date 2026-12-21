@@ -44,8 +44,9 @@ internal sealed partial class Dialogs
         if (version is null)
         {
             var changes = new List<string>();
-            Count(summary.Files - summary.Replacements - summary.Links - summary.Moves, "new file");
+            Count(summary.Files - summary.Replacements - summary.Links - summary.Moves - summary.IconRepairs, "new file");
             Count(summary.Moves, "verified move");
+            Count(summary.IconRepairs, "folder icon repair");
             Count(summary.Replacements, "file replacement");
             Count(summary.Directories, "new folder");
             Count(summary.Links, "link");

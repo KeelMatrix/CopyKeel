@@ -8,13 +8,16 @@ public enum VerificationMode { Basic, Size, Sha256 }
 public enum ComparisonStatus : byte
 {
     MatchedDirectory, New, NewDirectory, Modified, Different, ProbablyIdentical,
-    ContentIdentical, MatchingLink, Conflict, BackupOnly, Unscanned, Error, Excluded, AlreadyExists
+    ContentIdentical, MatchingLink, Conflict, BackupOnly, Unscanned, Error, Excluded, AlreadyExists, MatchingFolderIcon
 }
 
 public enum ScanState : byte { Complete, Partial, Unscanned, Excluded, Failed }
 public enum ProposedAction : byte { Skip, Copy, Update, Prepare, Review, Keep, Block, Inspect, Report }
-public enum VerificationState : byte { None, Metadata, SizeDifferent, LinkMatch, Sha256Match, Sha256Different, Revalidate }
-public enum OperationType : byte { CreateDirectory, CopyFile, UpdateFile, MoveFile }
+public enum VerificationState : byte
+{
+    None, Metadata, SizeDifferent, LinkMatch, Sha256Match, Sha256Different, Revalidate, FolderIconMatch, FolderIconDifferent
+}
+public enum OperationType : byte { CreateDirectory, CopyFile, UpdateFile, MoveFile, FolderIconMetadata }
 public enum AppTheme { System, Light, Dark }
 
 public sealed record ComparisonOptions
@@ -145,6 +148,9 @@ public interface IScanFileSystem
             throw new SafetyException($"The directory contains a colliding name: {relative}");
         return matches.Length == 0 ? null : new(matches[0].Stamp);
     }
+
+    FolderIconFile? ReadFolderIconFile(Endpoint root, string relative, FileStamp expected,
+        DirectoryIdentity? parent, OperationControl control) => null;
 
     bool IsManagedArtifact(Endpoint root, string relative, FileStamp stamp) => false;
     FileStamp ReadStamp(Endpoint root, string relative);

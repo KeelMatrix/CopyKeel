@@ -118,6 +118,8 @@ internal sealed partial class Dialogs
     {
         VerificationState.Sha256Different => "SHA-256 checks confirmed that the file contents differ.",
         VerificationState.Sha256Match => "The file contents matched in a SHA-256 check.",
+        VerificationState.FolderIconMatch => "The portable folder icon settings matched in a SHA-256 check.",
+        VerificationState.FolderIconDifferent => "The existing settings differ from the portable version of the folder icon settings.",
         VerificationState.SizeDifferent => "The file sizes differ. No content check was needed.",
         VerificationState.LinkMatch => "The links have the same target.",
         VerificationState.Metadata => "Compared size and modification time. File contents were not checked.",

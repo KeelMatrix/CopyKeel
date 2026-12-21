@@ -26,7 +26,8 @@ public sealed record ComparisonSummary(long[] Counts, bool Complete, long Approv
     public long Existing { get; init; }
     public long ExistingFiles { get; init; }
     public long Blocked { get; init; }
-    public long Unchanged => this[ComparisonStatus.ProbablyIdentical] + this[ComparisonStatus.ContentIdentical];
+    public long Unchanged => this[ComparisonStatus.ProbablyIdentical] + this[ComparisonStatus.ContentIdentical] +
+        this[ComparisonStatus.MatchingFolderIcon];
 }
 
 public readonly record struct SelectionTotals(long Files, long Directories, long Bytes);
@@ -55,7 +56,10 @@ internal readonly record struct RestoreFile(DirectoryIdentity Identity, long Cha
     public PathObservation Observe(FileStamp stamp) => new(stamp, Identity) { Changed = Changed };
 }
 internal sealed record RestoreEvidence(RestoreFile Source, RestoreFile? Target = null, FileDigest? SourceDigest = null);
-internal sealed record ComparisonDigests(FileDigest Original, FileDigest Backup, RestoreEvidence? Restoration = null);
+internal sealed record ComparisonDigests(FileDigest Original, FileDigest Backup, RestoreEvidence? Restoration = null)
+{
+    public FolderIconEvidence? Icon { get; init; }
+}
 
 public sealed class ComparisonSession
 {
@@ -121,6 +125,7 @@ public sealed class ComparisonSession
 
     // Only an explicit restore scan can supply the read-only source for preflight.
     internal IScanFileSystem? RestoreScanner { get; init; }
+    internal string? FreshScope { get; init; }
     public RestoreMode? Restore { get; internal init; }
     public Endpoint Original { get; }
     public Endpoint Backup { get; }
@@ -475,7 +480,7 @@ public sealed class ComparisonSession
 
     internal int Upsert(int id, int parent, string name, FileStamp? original, FileStamp? backup,
         ComparisonResult result, ScanState scan, string? detail = null, bool retainDirectory = true,
-        bool replaceIdentity = false)
+        bool replaceIdentity = false, bool retainIconEvidence = false)
     {
         byte flags = 0;
         if (original.HasValue)
@@ -497,7 +502,14 @@ public sealed class ComparisonSession
             (backup is null || backup.Value.IsDirectory && identities.Backup.HasValue);
         var sameEntry = !replaceIdentity && typeMatches && name == previous.Name && flags == (previous.Flags & (HasOriginal | HasBackup)) &&
             (knownDirectory || original.GetValueOrDefault() == previous.Original && backup.GetValueOrDefault() == previous.Backup);
-        if (id >= 0 && previous.Result.Verification is VerificationState.Sha256Match or VerificationState.Sha256Different or VerificationState.Revalidate)
+        // Folder icon evidence also depends on the containing folder's attributes and the approved scope.
+        // The merge inspects those again even when the file stamp has not changed.
+        if (id >= 0 && FolderIcons.IsSettings(name) && evidence.Count != 0 && evidence.GetValueOrDefault(id)?.Icon is not null)
+        {
+            if (!sameEntry || !retainIconEvidence)
+                evidence.Remove(id);
+        }
+        else if (id >= 0 && previous.Result.Verification is VerificationState.Sha256Match or VerificationState.Sha256Different or VerificationState.Revalidate)
         {
             // A metadata-only merge cannot supersede a content comparison or
             // restore eligibility after interrupted verification.
@@ -671,6 +683,13 @@ public sealed class ComparisonSession
     internal void UpdateResult(int id, ComparisonResult result, string? detail = null, ComparisonDigests? verified = null)
     {
         ref var n = ref At(id);
+        if (verified?.Icon is { } icon && GetEvidence(id)?.Icon is { } previousIcon &&
+            icon.References.SequenceEqual(previousIcon.References, StringComparer.OrdinalIgnoreCase))
+        {
+            // ImmutableArray normally compares by backing array. Reuse equivalent references
+            // so an unchanged recheck does not revoke a review approval.
+            verified = verified with { Icon = icon with { References = previousIcon.References } };
+        }
         if (n.Result.Action != result.Action || result.Verification == VerificationState.Revalidate ||
             (n.Flags & Approved) != 0 && GetEvidence(id) != verified)
         {
@@ -780,7 +799,8 @@ public sealed class ComparisonSession
             {
                 n.SelectedCount++;
                 if (!directory)
-                    n.SelectedBytes += n.Original.Size;
+                    n.SelectedBytes += FolderIcons.IsSettings(n.Name!) && GetEvidence(id)?.Icon is { } icon
+                        ? (icon.MetadataOnly ? 0 : icon.OutputLength) : n.Original.Size;
             }
         }
         if (directory && (candidate || ImplicitRestoreParent(n)) && n.SelectedCount > 0)

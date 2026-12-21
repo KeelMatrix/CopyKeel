@@ -278,6 +278,27 @@ public sealed class WindowsFileSystem(RecoveryStore? recovery = null) : IScanFil
 
     private static DirectoryIdentity IdentityOf(HandleInfo info) => new(info.Identity.Id, info.Identity.Created);
 
+    public FolderIconFile? ReadFolderIconFile(Endpoint root, string relative, FileStamp expected,
+        DirectoryIdentity? expectedParent, OperationControl control)
+    {
+        if (expected.Size < 0 || expected.Size > FolderIcons.MaximumBytes || expected.Reparse || expected.IsDirectory)
+            return null;
+        control.Checkpoint();
+        using var parent = Pin(root, RelativePath.Parent(relative));
+        RequireScannedParent(parent, expectedParent);
+        using var file = OpenFile(parent, RelativePath.Name(relative), WindowsNative.GenericRead, FileShare.Read)
+            ?? throw new StaleDataException("Folder settings changed. Compare again.");
+        var before = WindowsNative.Inspect(file);
+        VerifyExpected(relative, expected, before.Stamp);
+        using var input = new FileStream(file, FileAccess.Read, 1);
+        var contents = new byte[(int)expected.Size];
+        input.ReadExactly(contents);
+        if (input.ReadByte() != -1 || !Stable(before, WindowsNative.Inspect(file)))
+            throw new StaleDataException("Folder settings changed during inspection.");
+        return new(contents, WindowsNative.Inspect(parent.Handle).Stamp.Attributes,
+            new(before.Stamp, IdentityOf(before)) { Changed = before.Changed });
+    }
+
     public bool IsManagedArtifact(Endpoint root, string relative, FileStamp stamp)
     {
         var name = RelativePath.Name(relative);
@@ -388,14 +409,15 @@ public sealed class WindowsFileSystem(RecoveryStore? recovery = null) : IScanFil
             throw new StaleDataException($"The approved metadata changed for {relative}. Compare again.");
     }
 
-    internal static DirectoryLease Pin(Endpoint endpoint, string relative = "")
+    internal static DirectoryLease Pin(Endpoint endpoint, string relative = "", uint leafAccess = DirectoryAccess)
     {
         RelativePath.Validate(relative, allowEmpty: true);
         RelativePath.Validate(endpoint.RelativeRoot, allowEmpty: true);
         DirectoryLease lease;
         try
         {
-            lease = OpenVolume(endpoint.Volume.Id + "\\", endpoint.Volume);
+            lease = OpenVolume(endpoint.Volume.Id + "\\", endpoint.Volume,
+                endpoint.RelativeRoot.Length == 0 && relative.Length == 0 ? leafAccess : DirectoryAccess);
         }
         catch (StorageException failure) when (failure.Code is 2 or 3 or 15 or 21 or 55 or 433 or 1006 or 1110 or 1167)
         {
@@ -405,7 +427,7 @@ public sealed class WindowsFileSystem(RecoveryStore? recovery = null) : IScanFil
         {
             try
             {
-                Walk(lease, endpoint.RelativeRoot, create: false);
+                Walk(lease, endpoint.RelativeRoot, create: false, relative.Length == 0 ? leafAccess : DirectoryAccess);
             }
             catch (DirectoryNotFoundException failure)
             {
@@ -413,7 +435,7 @@ public sealed class WindowsFileSystem(RecoveryStore? recovery = null) : IScanFil
             }
             if (WindowsNative.Inspect(lease.Handle).Identity.Id != endpoint.RootId)
                 throw new SafetyException("A selected root directory was replaced after comparison.");
-            Walk(lease, relative, create: false);
+            Walk(lease, relative, create: false, leafAccess);
             return lease;
         }
         catch
@@ -423,9 +445,9 @@ public sealed class WindowsFileSystem(RecoveryStore? recovery = null) : IScanFil
         }
     }
 
-    internal static DirectoryLease OpenVolume(string path, VolumeKey? expected)
+    internal static DirectoryLease OpenVolume(string path, VolumeKey? expected, uint access = DirectoryAccess)
     {
-        var lease = new DirectoryLease(WindowsNative.OpenAnchor(path));
+        var lease = new DirectoryLease(WindowsNative.OpenAnchor(path, access));
         try
         {
             WindowsNative.RequireOrdinary(WindowsNative.Inspect(lease.Handle), directory: true);
@@ -441,14 +463,16 @@ public sealed class WindowsFileSystem(RecoveryStore? recovery = null) : IScanFil
         }
     }
 
-    internal static void Walk(DirectoryLease lease, string path, bool create)
+    internal static void Walk(DirectoryLease lease, string path, bool create, uint leafAccess = DirectoryAccess)
     {
         if (path.Length == 0)
             return;
-        foreach (var name in path.Split('\\'))
+        var parts = path.Split('\\');
+        for (var i = 0; i < parts.Length; i++)
         {
+            var name = parts[i];
             var sensitive = CheckCase(lease, name);
-            var handle = WindowsNative.OpenChild(lease.Handle, name, DirectoryAccess, FileShare.ReadWrite,
+            var handle = WindowsNative.OpenChild(lease.Handle, name, i == parts.Length - 1 ? leafAccess : DirectoryAccess, FileShare.ReadWrite,
                 create ? WindowsNative.OpenOrCreate : WindowsNative.OpenExisting, directory: true, exactCase: sensitive)
                 ?? throw new DirectoryNotFoundException($"Directory is missing: {name}");
             lease.Push(handle);

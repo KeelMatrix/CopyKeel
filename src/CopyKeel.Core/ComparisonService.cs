@@ -2,7 +2,7 @@ namespace CopyKeel.Core;
 
 public enum RefreshKind { Immediate, Extend, Recursive, Prepare, Rescan, Verify }
 
-public sealed class ComparisonService(IScanFileSystem fileSystem)
+public sealed partial class ComparisonService(IScanFileSystem fileSystem)
 {
     private readonly record struct Folder(int Id, string Path, int Levels, bool Verify = false);
     private readonly record struct FolderCursor(int NextSibling, string ParentPath, int Levels);
@@ -44,7 +44,7 @@ public sealed class ComparisonService(IScanFileSystem fileSystem)
         if (!RelativePath.IsSafeName(name) || Exclusions.IsReservedName(name))
             throw new ArgumentException("Choose a file or folder with a supported name.");
         using var worker = control.EnterWorker();
-        var session = new ComparisonSession(originalParent, backupParent, options);
+        var session = new ComparisonSession(originalParent, backupParent, options) { FreshScope = name };
         var sourceParent = fileSystem.RootIdentity(originalParent, control)
             ?? throw new SafetyException("The original folder could not be identified.");
         var destinationParent = fileSystem.RootIdentity(backupParent, control)
@@ -447,6 +447,15 @@ public sealed class ComparisonService(IScanFileSystem fileSystem)
             if ((++constructed & 511) == 0)
                 control.Checkpoint();
             var (result, scan, detail) = Classify(session, exclusions, folder.Path, name, source, destination, collision);
+            var icon = FolderIcons.IsSettings(name) && scan != ScanState.Excluded
+                ? InspectFolderIcon(session, folder.Id, RelativePath.Join(folder.Path, name), source, destination,
+                    result, tolerance, control, progress)
+                : null;
+            if (icon is { } customization)
+            {
+                result = customization.Result;
+                detail = customization.Error;
+            }
             DirectoryIdentity? kept = null;
             if (source?.Link is not null && result.Action == ProposedAction.Update)
             {
@@ -496,10 +505,15 @@ public sealed class ComparisonService(IScanFileSystem fileSystem)
             if (prior >= 0)
                 existing.Remove(name);
             var id = session.Upsert(prior, folder.Id, name, source, destination, result, scan, detail,
-                retainDirectory: !invalidateBoundary, replaceIdentity: replaced);
+                retainDirectory: !invalidateBoundary, replaceIdentity: replaced, retainIconEvidence: icon?.Evidence?.Icon is not null);
             if (kept.HasValue)
                 session.SetDirectoryIdentities(id, null, kept);
             children.Add(id);
+            if (icon is { } inspected)
+            {
+                session.UpdateResult(id, inspected.Result, inspected.Error, inspected.Evidence);
+                return;
+            }
             if (!directory && (folder.Verify || session.Options.Mode != ComparisonMode.Fast) &&
                 session.Get(id).CanVerifyFile && (folder.Verify ||
                 session.Restore == RestoreMode.ReviewAll && result.Action != ProposedAction.Block ||
@@ -536,7 +550,10 @@ public sealed class ComparisonService(IScanFileSystem fileSystem)
         var restricted = (session.Options.ExcludeHidden && attributes.HasFlag(FileAttributes.Hidden)) ||
             (session.Options.ExcludeSystem && attributes.HasFlag(FileAttributes.System));
         if (restricted || exclusions.Matches(parent, name, attributes))
-            return (new(ComparisonStatus.Excluded, ProposedAction.Skip), ScanState.Excluded, null);
+            return (new(ComparisonStatus.Excluded, ProposedAction.Skip), ScanState.Excluded,
+                FolderIcons.IsSettings(name) && original is { IsDirectory: false }
+                    ? "This exclusion skips Windows folder customization, including custom icons. Include the settings and icon image to preserve them."
+                    : null);
         if (collision || !RelativePath.IsSafeName(name))
             return (new(ComparisonStatus.Conflict, ProposedAction.Block), unscanned,
                 collision ? "Names collide under Windows case folding." : "Unsafe Windows name.");
@@ -619,6 +636,10 @@ public sealed class ComparisonService(IScanFileSystem fileSystem)
     private PairResult HashPair(ComparisonSession session, ComparisonEntry entry, string path,
         long tolerance, OperationControl control, ProgressTracker progress)
     {
+        if (FolderIcons.IsSettings(entry.Name) &&
+            InspectFolderIcon(session, entry.Parent, path, entry.Original, entry.Backup, entry.Result,
+                tolerance, control, progress) is { } icon)
+            return icon;
         try
         {
             control.Checkpoint();

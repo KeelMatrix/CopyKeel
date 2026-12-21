@@ -24,10 +24,11 @@ public readonly record struct PlannedOperation(
     internal ComparisonDigests? Evidence { get; init; }
     internal RestoreEvidence? Restoration { get; init; }
     internal BackupMoveEvidence? Move { get; init; }
+    internal FolderIconEvidence? Icon => Evidence?.Icon;
     internal PathObservation? RestoreSource => Restoration?.Source.Observe(Original);
     internal PathObservation? RestoreTarget => ExpectedBackup is { } prior ? Restoration?.Target?.Observe(prior) : null;
     internal FileDigest? RestoreDigest => Restoration?.SourceDigest;
-    public long Size => Type == OperationType.CreateDirectory ? 0 : Original.Size;
+    public long Size => Type is OperationType.CreateDirectory or OperationType.FolderIconMetadata ? 0 : Icon?.OutputLength ?? Original.Size;
     public string InputPath => ArchiveSource ?? RelativePath;
     public string? PreviousPath => Move?.PreviousPath;
 }
@@ -39,6 +40,8 @@ public sealed record PlanSummary(long Files, long Directories, long Reviewed, Sp
     public long Replacements { get; init; }
     public long Links { get; init; }
     public long Moves { get; init; }
+    public long IconRepairs { get; init; }
+    public long IconSettings { get; init; }
     public long ReusedBytes { get; init; }
     public int LinkConflicts => LinkIndexes.Length;
     public ImmutableArray<int> LinkIndexes { get; init; } = [];
@@ -156,6 +159,7 @@ public static partial class PlanBuilder
             ? ImmutableArray.CreateBuilder<PlannedOperation>(checked((int)(selected.Files + selected.Directories)))
             : ImmutableArray.CreateBuilder<PlannedOperation>();
         var dependencies = new Dictionary<int, int>();
+        HashSet<string>? iconReferences = null;
 
         foreach (var id in session.Traverse())
         {
@@ -192,24 +196,62 @@ public static partial class PlanBuilder
 
             var keep = entry.KeepsBoth ? new KeptBackup(Guid.NewGuid(), session.GetDirectoryIdentity(id, backup: true)
                 ?? throw new StaleDataException("The backup item needs to be checked again. Compare the folders.")) : null;
-            operations.Add(new(entry.Backup is null ? OperationType.CopyFile : OperationType.UpdateFile,
+            var checkedDifference = entry.Result.Verification is VerificationState.Sha256Different or VerificationState.FolderIconDifferent;
+            var evidence = FolderIcons.IsSettings(entry.Name) || checkedDifference
+                ? session.GetEvidence(id) : null;
+            if (checkedDifference && evidence is null)
+                throw new StaleDataException("Verify the changed file again before copying.");
+            if (evidence?.Icon is { References.Length: > 0 } icon)
+                (iconReferences ??= new(StringComparer.OrdinalIgnoreCase)).UnionWith(icon.References);
+            operations.Add(new(evidence?.Icon?.MetadataOnly == true ? OperationType.FolderIconMetadata :
+                    entry.Backup is null ? OperationType.CopyFile : OperationType.UpdateFile,
                 relative, original, entry.Backup, entry.Approved, dependency, false,
                 OriginalParent: sourceParent, BackupParent: backupParent, Keep: keep)
             {
                 Restoration = restoring ? BindRestoreFile(session, entry, relative, control!, progress) : null,
-                Evidence = entry.Result.Verification == VerificationState.Sha256Different
-                    ? session.GetEvidence(id) ?? throw new StaleDataException("Verify the changed file again before copying.")
-                    : null
+                Evidence = evidence
             });
         }
 
         var partial = session.Get(0).Scan != ScanState.Complete;
         var approved = operations.DrainToImmutable();
+        var missingIcons = iconReferences is not null && MissingIconReferences(session, approved, iconReferences,
+            cancellationToken, control);
         if (session.Revision != revision)
             throw new StaleDataException("The selection changed while preparing the plan. Review it again.");
         return new(session.Identity, revision, profileId, session.Original, session.Backup, options, approved,
-            Summarize(session.Backup, options, approved, partial, allocationUnit, availableBytes, cancellationToken, restoring),
+            Summarize(session.Backup, options, approved, partial, allocationUnit, availableBytes, cancellationToken, restoring,
+                missingIcons),
             restore: session.Restore);
+    }
+
+    private static bool MissingIconReferences(ComparisonSession session, ImmutableArray<PlannedOperation> operations,
+        HashSet<string> references, CancellationToken cancellationToken, OperationControl? control)
+    {
+        for (var index = 0; index < operations.Length; index++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if ((index & 511) == 0) control?.Checkpoint();
+            var operation = operations[index];
+            if (!operation.Original.IsDirectory && !operation.Original.Reparse)
+                references.Remove(operation.RelativePath);
+        }
+        if (references.Count == 0)
+            return false;
+        var names = references.Select(RelativePath.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        foreach (var id in session.Traverse())
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if ((id & 511) == 0) control?.Checkpoint();
+            var entry = session.Get(id);
+            if (names.Contains(entry.Name) && entry.Backup is { IsDirectory: false, Reparse: false } &&
+                entry.Result.Action is ProposedAction.Skip or ProposedAction.Keep && entry.Scan == ScanState.Complete)
+            {
+                references.Remove(session.GetPath(id));
+                if (references.Count == 0) return false;
+            }
+        }
+        return true;
     }
 
     private static RestoreEvidence BindRestoreFile(ComparisonSession session, ComparisonEntry entry, string path,
@@ -218,7 +260,8 @@ public static partial class PlanBuilder
         if (entry.Backup.HasValue)
         {
             if (session.Restore != RestoreMode.ReviewAll || !entry.Approved || entry.Backup.Value.Reparse ||
-                entry.Result is not { Action: ProposedAction.Review, Verification: VerificationState.Sha256Different } ||
+                entry.Result is not { Action: ProposedAction.Review,
+                    Verification: VerificationState.Sha256Different or VerificationState.FolderIconDifferent } ||
                 session.GetEvidence(entry.Id)?.Restoration is not { Target: not null } evidence)
                 throw new SafetyException($"Review the existing file before replacing {path}.");
             return evidence;
@@ -304,19 +347,23 @@ public static partial class PlanBuilder
         var list = operations.ToImmutable();
         return new(plan.SessionIdentity, plan.Revision, plan.ProfileId, plan.Original, plan.Backup, plan.Options, list,
             Summarize(plan.Backup, plan.Options, list, plan.Summary.Partial, allocationUnit, availableBytes, cancellationToken,
-                plan.Restore.HasValue), plan.IsArchiveTransfer, plan.Restore);
+                plan.Restore.HasValue, plan.Summary.Warnings.Contains(MissingIconWarning)), plan.IsArchiveTransfer, plan.Restore);
     }
+
+    private const string MissingIconWarning = "Some referenced folder icon images are outside the discovered or checked items. Include those files as well if you want their icons to work.";
 
     private static PlanSummary Summarize(Endpoint backup, CopyOptions options, ImmutableArray<PlannedOperation> operations,
         bool partial, int allocationUnit, long? availableBytes, CancellationToken cancellationToken = default,
-        bool restoring = false)
+        bool restoring = false, bool missingIcons = false)
     {
         long files = 0, directories = 0, reviewed = 0, incoming = 0, growth = 0, peak = 0, reservedGrowth = 0;
-        long replacements = 0, links = 0, versionSpace = 0, moves = 0, reused = 0;
+        long replacements = 0, links = 0, versionSpace = 0, moves = 0, reused = 0, iconRepairs = 0, iconSettings = 0;
         var linkIndexes = ImmutableArray.CreateBuilder<int>();
         var transient = new PriorityQueue<long, long>();
         var special = false;
         var encrypted = false;
+        var portableIcons = false;
+        var externalIcons = false;
         var ntfs = backup.Volume.FileSystem == "NTFS";
         allocationUnit = Math.Max(allocationUnit, 512);
         for (var index = 0; index < operations.Length; index++)
@@ -330,6 +377,17 @@ public static partial class PlanBuilder
             }
             var original = operation.Original;
             files++;
+            if (operation.Icon is { } icon)
+            {
+                iconSettings++;
+                portableIcons |= icon.Relocated;
+                externalIcons |= icon.ExternalReference;
+            }
+            if (operation.Type == OperationType.FolderIconMetadata)
+            {
+                iconRepairs++;
+                continue;
+            }
             if (operation.Type == OperationType.MoveFile)
             {
                 if (!ntfs || restoring || operation.Move is null)
@@ -351,8 +409,8 @@ public static partial class PlanBuilder
                 (operation.Keep is null && operation.ExpectedBackup?.Attributes.HasFlag(FileAttributes.Encrypted) == true);
             checked
             {
-                incoming += original.Size;
-                var allocation = original.Link is null ? Allocate(original.Size, allocationUnit) : allocationUnit;
+                incoming += operation.Size;
+                var allocation = original.Link is null ? Allocate(operation.Size, allocationUnit) : allocationUnit;
                 var old = 0L;
                 if (operation.ExpectedBackup is { } previous && operation.Keep is null)
                 {
@@ -387,18 +445,26 @@ public static partial class PlanBuilder
                     : "Only checked results are included. Unverified items may be missing and unscanned folders may be created empty.");
         if (links > 0)
             warnings.Add("Links keep their original targets. They may point outside the backup or require Windows Subsystem for Linux.");
+        if (externalIcons)
+            warnings.Add("Some custom folder icons refer to images or Windows resources outside the selected folders. Those references stay as written. Include a local icon image in the selected folders for a portable icon.");
+        if (missingIcons)
+            warnings.Add(MissingIconWarning);
+        if (portableIcons)
+            warnings.Add("CopyKeel writes relative image paths into the copied folder icon settings and verifies those settings with SHA-256.");
+        else if (iconSettings != 0)
+            notes.Add("CopyKeel checks custom folder icon settings with SHA-256 and applies the Windows attributes needed to show the icon.");
         if (encrypted)
             warnings.Add("Encrypted files need an encrypted destination folder. Its encryption settings control who can open these files.");
         if (special && !ntfs)
             warnings.Add("Compressed or sparse files use ordinary storage on this drive and may take more space.");
         if (moves > 0)
             notes.Add("Moved files retain their existing backup timestamps, permissions, ownership and storage attributes. Matching alternate data streams move with the file.");
-        if (files - moves > links && ntfs)
+        if (files - moves - iconRepairs > links && ntfs)
         {
             notes.Add("New files inherit destination folder permissions and ownership.");
             notes.Add("NTFS copies preserve alternate streams, compression and sparse storage. Space estimates use main file sizes. Extra streams can need more space.");
         }
-        else if (files - moves > links)
+        else if (files - moves - iconRepairs > links)
             notes.Add("This drive cannot store extra data streams. CopyKeel reports any it finds during copying.");
         var overhead = checked(directories * allocationUnit + versionSpace);
         if (options.Workers > 1)
@@ -408,7 +474,8 @@ public static partial class PlanBuilder
         return new(files, directories, reviewed, new(incoming, checked(growth + overhead), checked(peak + margin), margin),
             partial, warnings.ToImmutable())
         {
-            Replacements = replacements, Links = links, Moves = moves, ReusedBytes = reused, LinkIndexes = linkIndexes.ToImmutable(),
+            Replacements = replacements, Links = links, Moves = moves, ReusedBytes = reused, IconRepairs = iconRepairs, IconSettings = iconSettings,
+            LinkIndexes = linkIndexes.ToImmutable(),
             AvailableBytes = availableBytes, Notes = notes.ToImmutable()
         };
     }

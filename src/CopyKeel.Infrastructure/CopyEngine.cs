@@ -318,6 +318,7 @@ public sealed partial class CopyEngine(WindowsFileSystem fileSystem, RecoverySto
                 run.Issue(plan.Operations[index].RelativePath, OperationPhase.Metadata, RunReport.FolderAdvice);
             }
         }
+        NotifyIconFolders(plan, run);
         return Finish(run, interrupted, created.ToDictionary(pair => pair.Key, pair => pair.Value.Identity));
     }
 
@@ -408,6 +409,11 @@ public sealed partial class CopyEngine(WindowsFileSystem fileSystem, RecoverySto
             ValidateMoveReadOnly(plan, operation, control, progress);
             return;
         }
+        if (operation.Type == OperationType.FolderIconMetadata)
+        {
+            _ = RepairFolderIcon(plan, operation, control, run: null);
+            return;
+        }
         CheckFileSize(plan, operation);
         if (operation.Type == OperationType.CreateDirectory && !plan.IsArchiveTransfer)
         {
@@ -432,6 +438,8 @@ public sealed partial class CopyEngine(WindowsFileSystem fileSystem, RecoverySto
                 var source = WindowsNative.Inspect(handle);
                 RequireRestoreFile(operation.RestoreSource, source, "backup source");
                 WindowsFileSystem.VerifyExpected(operation.RelativePath, operation.Original, source.Stamp);
+                if (operation.Icon is not null)
+                    ValidateIconSource(plan, operation, WindowsNative.Inspect(original.Handle), handle, control);
             }
         }
         if (operation.ParentOperation >= 0)
@@ -451,8 +459,12 @@ public sealed partial class CopyEngine(WindowsFileSystem fileSystem, RecoverySto
                 (operation.ExpectedBackup.HasValue ? WindowsNative.Delete : 0), FileShare.Read);
         var actual = current is null ? null : (HandleInfo?)WindowsNative.Inspect(current);
         RequireRestoreFile(operation.RestoreTarget, actual, "destination");
+        if (operation.Icon?.Target is { } iconTarget && operation.ExpectedBackup is { } iconStamp)
+            RequireRestoreFile(iconTarget.Observe(iconStamp), actual, "backup");
         WindowsFileSystem.VerifyExpected(operation.RelativePath, operation.ExpectedBackup, actual?.Stamp);
         ValidateReplacement(plan, dest, name, actual);
+        if (operation.Icon is not null && current is not null && operation.Evidence is { } evidence)
+            RequireIconDigest(current, evidence.Backup, operation.ExpectedBackup!.Value.Size, control, "backup");
         RequireEncryptedDestination(plan.Backup, operation.Original, actual?.Stamp, WindowsNative.Inspect(dest.Handle).Stamp);
     }
 
@@ -536,6 +548,11 @@ public sealed partial class CopyEngine(WindowsFileSystem fileSystem, RecoverySto
     {
         if (operation.Type == OperationType.MoveFile)
             return MoveOne(plan, operation, index, control, run);
+        if (operation.Type == OperationType.FolderIconMetadata)
+        {
+            run.Progress.Stage(index, OperationPhase.Metadata);
+            return RepairFolderIcon(plan, operation, control, run);
+        }
         ActiveMutation? record = null;
         var installed = false;
         try
@@ -556,6 +573,8 @@ public sealed partial class CopyEngine(WindowsFileSystem fileSystem, RecoverySto
                 record = null;
                 // Do not learn the cost of a potentially unbounded folder walk as ordinary file cleanup.
                 run.Progress.Record(OperationPhase.Cleanup, operation.Size, run.Progress.ActiveSeconds - started);
+                if (operation.Icon is not null)
+                    return ActivateInstalledIcon(plan, operation, committed, control, run);
                 if (operation.Keep?.RemoveAfterInstall == true)
                 {
                     try
@@ -593,6 +612,8 @@ public sealed partial class CopyEngine(WindowsFileSystem fileSystem, RecoverySto
                                 $"The link was installed. Recovery kept the old item at {record.RollbackName}. You can remove it after checking its contents.");
                         run.Issue(operation.RelativePath, OperationPhase.Committing,
                             $"Installation succeeded and cleanup was reconciled. {failure.Message}", warning: true);
+                        if (operation.Icon is not null)
+                            return ActivateInstalledIcon(plan, operation, record, control, run);
                         return (RunStatus.Completed, null);
                     }
                 }
@@ -928,9 +949,16 @@ public sealed partial class CopyEngine(WindowsFileSystem fileSystem, RecoverySto
         native = StartTiming();
         var original = WindowsNative.Inspect(source);
         RequireRestoreFile(operation.RestoreSource, original, "backup source");
+        if (operation.Icon is { } folderIcon)
+        {
+            RequireIconFolder(sourceParentInfo, folderIcon);
+            RequireRestoreFile(folderIcon.Source.Observe(operation.Original), original, plan.Restore.HasValue ? "backup source" : "original");
+        }
         WindowsFileSystem.VerifyExpected(operation.RelativePath, operation.Original, original.Stamp);
         var previous = prior is null ? null : (HandleInfo?)WindowsNative.Inspect(prior);
         RequireRestoreFile(operation.RestoreTarget, previous, "destination");
+        if (operation.Icon?.Target is { } iconTarget && operation.ExpectedBackup is { } iconStamp)
+            RequireRestoreFile(iconTarget.Observe(iconStamp), previous, plan.Restore.HasValue ? "destination" : "backup");
         if (plan.Restore.HasValue && !operation.ExpectedBackup.HasValue && previous.HasValue)
             throw new ComparisonChangedException("destination", appeared: true);
         WindowsFileSystem.VerifyExpected(operation.RelativePath, operation.ExpectedBackup, previous?.Stamp);
@@ -965,7 +993,7 @@ public sealed partial class CopyEngine(WindowsFileSystem fileSystem, RecoverySto
         CheckSpace(plan.Backup, checked(operation.Size + (ntfs ? streams.Sum(stream => stream.Size) : 0)));
         RecordTiming(CopyStage.Validation, native);
 
-        if (operation.Evidence is { } evidence)
+        if (operation.Evidence is { } evidence && (operation.Icon is null || operation.ExpectedBackup.HasValue))
         {
             // Read the very handle retained through displacement. Its share mode
             // excludes writes and renames, including during the source transfer.
@@ -1015,30 +1043,45 @@ public sealed partial class CopyEngine(WindowsFileSystem fileSystem, RecoverySto
 
             started = SetPhase(OperationPhase.Copying);
             native = StartTiming();
-            var verification = plan.Options.Verification;
+            var verification = operation.Icon is null ? plan.Options.Verification : VerificationMode.Sha256;
             var verifyContents = verification == VerificationMode.Sha256;
             // A replacement needs recovery evidence even when the selected mode skips a staged-file reread.
-            using var originalHash = verifyContents || prior is not null || (ntfs && streams.Length > 0)
+            using var originalHash = operation.Icon is null && (verifyContents || prior is not null || (ntfs && streams.Length > 0))
                 ? IncrementalHash.CreateHash(HashAlgorithmName.SHA256) : null;
             var copyCheckpoint = Checkpoint;
             var reportedCopy = false;
-            var copied = Transfer(input, output, originalHash, operation.Size, control, (processed, written) =>
+            long copied;
+            byte[]? sourceDigest;
+            if (operation.Icon is { } icon)
             {
-                progress.Transfer(index, processed, written);
-                if (copyCheckpoint is not null && !reportedCopy)
+                var contents = ReadPreparedIcon(input, plan, operation, icon, control);
+                Revalidate(contents.Length);
+                output.Write(contents);
+                progress.Transfer(index, contents.Length, contents.Length);
+                copyCheckpoint?.Invoke(CopyCheckpoint.Copying, operation.RelativePath);
+                copied = contents.Length;
+                sourceDigest = SHA256.HashData(contents);
+            }
+            else
+            {
+                copied = Transfer(input, output, originalHash, operation.Size, control, (processed, written) =>
                 {
-                    reportedCopy = true;
-                    copyCheckpoint(CopyCheckpoint.Copying, operation.RelativePath);
-                }
-            }, Revalidate, preserveSparse: ntfs && sparse);
-            if (copied != operation.Size || input.Position != operation.Size || output.Position != copied)
+                    progress.Transfer(index, processed, written);
+                    if (copyCheckpoint is not null && !reportedCopy)
+                    {
+                        reportedCopy = true;
+                        copyCheckpoint(CopyCheckpoint.Copying, operation.RelativePath);
+                    }
+                }, Revalidate, preserveSparse: ntfs && sparse);
+                sourceDigest = originalHash?.GetHashAndReset();
+                if ((operation.Evidence?.Original ?? operation.RestoreDigest) is { } expected &&
+                    (sourceDigest is null || FileDigest.From(sourceDigest) != expected))
+                    throw new ComparisonChangedException(plan.Restore.HasValue ? "backup source" : "original");
+            }
+            if (copied != operation.Size || input.Position != operation.Original.Size || output.Position != copied)
                 throw new StaleDataException("The transfer length differs from the approved source length.");
             if (output.Length < copied && ntfs && sparse)
                 output.SetLength(copied);
-            var sourceDigest = originalHash?.GetHashAndReset();
-            if ((operation.Evidence?.Original ?? operation.RestoreDigest) is { } expected &&
-                (sourceDigest is null || FileDigest.From(sourceDigest) != expected))
-                throw new ComparisonChangedException(plan.Restore.HasValue ? "backup source" : "original");
             var stagingFile = new StreamFile(parent, record.TempName, stagedInfo.Identity);
             var streamDigest = ntfs ? NtfsStreams.Copy(sourceFile, stagingFile, streams, control,
                 bytes => progress.Transfer(index, 0, bytes), Revalidate) : null;
@@ -1128,6 +1171,12 @@ public sealed partial class CopyEngine(WindowsFileSystem fileSystem, RecoverySto
                     run.RequireSafe();
                     Revalidate(0);
                     PlannedPaths.Require(sourceParent, expectedOriginalParent, operation.RelativePath);
+                    if (operation.Icon is { } committingIcon)
+                    {
+                        RequireIconFolder(WindowsNative.Inspect(sourceParent.Handle), committingIcon);
+                        if (!WindowsFileSystem.Stable(original, WindowsNative.Inspect(source)))
+                            throw new ComparisonChangedException(plan.Restore.HasValue ? "backup source" : "original");
+                    }
                     if (plan.Restore.HasValue)
                         RequireRestoreFile(operation.RestoreSource, WindowsNative.Inspect(source), "backup source");
                     if (streamDigest is not null)

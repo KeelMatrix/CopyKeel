@@ -304,9 +304,9 @@ internal sealed partial class Dialogs(Window owner)
         var versions = Flag("Preserve previous backup versions", "Versions", copy.PreserveVersions,
             "Keep a copy of each file you replace. Uses extra space and requires a saved profile.");
         var hidden = Flag("Exclude hidden files and folders", "ExcludeHidden", comparison.ExcludeHidden,
-            "Skip items marked Hidden in Windows on both sides.");
+            "Skip items marked Hidden in Windows on both sides. This can skip custom folder icons and their settings.");
         var system = Flag("Exclude system files and folders", "ExcludeSystem", comparison.ExcludeSystem,
-            "Skip items marked System in Windows on both sides.");
+            "Skip items marked System in Windows on both sides. This can skip custom folder icons and their settings.");
 
         body.Children.Add(tuning);
         var tolerance = Number(advanced, "Time tolerance in milliseconds", "Tolerance", comparison.ToleranceMilliseconds, 0, 60000,
