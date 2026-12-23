@@ -356,7 +356,24 @@ internal sealed partial class MainViewModel : Observable
     public string Summary { get => summary; private set => Set(ref summary, value); }
     public ComparisonBanner? Banner { get => banner; private set { if (Set(ref banner, value)) NotifyLayout(); } }
     public string Selection { get => selection; private set => Set(ref selection, value); }
-    public string OptionsText => $"{Text.Label(copy.Verification)} validation · Versions {(copy.PreserveVersions ? "on" : "off")} · {comparison.Exclusions.Length:N0} exclusion rules";
+    public string OptionsText
+    {
+        get
+        {
+            var summary = $"{Text.Label(copy.Verification)} verification · Previous versions {(copy.PreserveVersions ? "on" : "off")}";
+            var skipped = (comparison.ExcludeHidden, comparison.ExcludeSystem) switch
+            {
+                (true, true) => "Skip hidden and system items",
+                (true, false) => "Skip hidden items",
+                (false, true) => "Skip system items",
+                _ => ""
+            };
+            var count = comparison.Exclusions.Length;
+            if (count > 0)
+                skipped += (skipped.Length > 0 ? " · " : "") + (count == 1 ? "1 exclusion rule" : $"{count:N0} exclusion rules");
+            return skipped.Length == 0 ? summary : $"{summary}\n{skipped}";
+        }
+    }
     public bool Busy { get => busy; private set { if (Set(ref busy, value)) { Notify(nameof(Idle)); Notify(nameof(CanRetry)); NotifyLayout(); CommandManager.InvalidateRequerySuggested(); } } }
     public bool Idle => !Busy;
     public bool HasProgress { get => hasProgress; private set { if (Set(ref hasProgress, value)) NotifyLayout(); } }
@@ -381,7 +398,7 @@ internal sealed partial class MainViewModel : Observable
         }
     }
     public IReadOnlyList<ReportIssue> Issues { get; private set; } = [];
-    public string ReportSummary { get; private set; } = "Run a dry run or backup to see its results.";
+    public string ReportSummary { get; private set; } = "After a dry run or backup, review the results here. Export the report before closing CopyKeel if you want to keep it.";
     public bool CanRetry => HasSession() && sessionApplied && retryAvailable && lastReport is { } report &&
         report.Plan.Matches(session!) && report.Plan.Options == copy && report.Plan.ProfileId == (ActiveProfile?.Id ?? adhoc);
     public bool CanExport => ResultTab switch { 0 => session is not null, 1 => lastReport is not null, _ => false };

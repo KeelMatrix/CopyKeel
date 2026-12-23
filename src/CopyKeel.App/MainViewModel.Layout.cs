@@ -24,10 +24,12 @@ internal sealed partial class MainViewModel
     public bool EffectiveFlat { get => Flat || HasFilters; set { if (!HasFilters) Flat = value; } }
     public string ComparisonEmptyTitle => HasComparison
         ? HasFilters ? "No matching items" : "No items to list"
-        : Banner is null ? "Compare two folders" : "Check your folders and try again";
+        : Banner is null ? "Back up your files" : "Check your folders and try again";
     public string ComparisonEmptyHelp => HasComparison
-        ? HasFilters ? "Clear the search and status filters to see all results." : "There are no entries to show in this comparison."
-        : "Choose the original and the backup, then select Compare. You review changes before anything is copied.";
+        ? HasFilters ? "Choose Clear to show all results. Your checks stay in place." : "Check the folder paths and exclusions if you expected to see files."
+        : Banner is null
+            ? "Choose both folders and select Compare to preview changes.\nTo recover files, use Tools → Restore from backup."
+            : "Check the message above, then select Compare again. Comparing never copies files.";
 
     private void AddLayoutCommands(Dictionary<string, ICommand> commands)
     {

@@ -153,8 +153,7 @@
                                             Command="{Binding DataContext.Commands[Expand],RelativeSource={RelativeSource AncestorType=Window}}"
                                             CommandParameter="{Binding}" AutomationProperties.Name="{Binding Name,StringFormat=Expand or collapse {0}}"
                                             Visibility="{Binding CanBrowse,Converter={StaticResource VisibleWhenTrue}}"/>
-                                    <TextBlock DockPanel.Dock="Left" Text="{Binding Icon}" FontFamily="Segoe MDL2 Assets" FontSize="13"
-                                               ToolTip="{Binding Kind}" VerticalAlignment="Center" Margin="4,0,0,0"/>
+                                    <Path DockPanel.Dock="Left" Style="{StaticResource ItemIcon}" Margin="4,0,0,0"/>
                                     <TextBlock Text="{Binding Name}" Style="{StaticResource Cell}"/>
                                 </DockPanel>
                             </DataTemplate>

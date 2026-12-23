@@ -137,7 +137,6 @@ internal class ResultRow : Observable
     };
     public string OriginalTime => Entry.Original?.LastWriteUtc.ToLocalTime().ToString("g") ?? "—";
     public string BackupTime => Entry.Backup?.LastWriteUtc.ToLocalTime().ToString("g") ?? "—";
-    public string Icon => Kind == "Link" ? "\uE71B" : Entry.IsDirectory ? "\uE8B7" : "\uE7C3";
     public string Triangle => Expanded ? "▾" : "▸";
     public bool Expanded { get; }
     public bool CanExpand => !flat && Entry.IsDirectory && Entry.Result.Action != ProposedAction.Block && Entry.Scan != ScanState.Excluded;

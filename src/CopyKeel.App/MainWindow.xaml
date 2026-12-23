@@ -12,8 +12,7 @@
         <KeyBinding Key="Escape" Command="{Binding Commands[Cancel]}"/>
     </Window.InputBindings>
     <Window.Resources>
-        <Style x:Key="InlineError" TargetType="TextBlock" BasedOn="{StaticResource Caption}">
-            <Setter Property="Foreground" Value="{DynamicResource ComparisonRedAccent}"/>
+        <Style x:Key="InlineNote" TargetType="TextBlock" BasedOn="{StaticResource Caption}">
             <Setter Property="TextWrapping" Value="Wrap"/>
             <Setter Property="AutomationProperties.LiveSetting" Value="Polite"/>
             <Style.Triggers>
@@ -21,6 +20,9 @@
                     <Setter Property="Visibility" Value="Collapsed"/>
                 </Trigger>
             </Style.Triggers>
+        </Style>
+        <Style x:Key="InlineError" TargetType="TextBlock" BasedOn="{StaticResource InlineNote}">
+            <Setter Property="Foreground" Value="{DynamicResource ComparisonRedAccent}"/>
         </Style>
         <Style x:Key="GridText" TargetType="TextBlock">
             <Setter Property="Padding" Value="5,0"/>
@@ -104,7 +106,7 @@
                             <Button DockPanel.Dock="Right" Content="Clear" Margin="5,0,0,0" Padding="6,2"
                                     AutomationProperties.Name="Clear search and filters" Command="{Binding Commands[ClearFilters]}"
                                     Visibility="{Binding HasFilters, Converter={StaticResource VisibleWhenTrue}}"/>
-                            <CheckBox DockPanel.Dock="Right" Content="Flat" IsChecked="{Binding EffectiveFlat}" Margin="6,0,0,0"
+                            <CheckBox DockPanel.Dock="Right" Content="Flat list" IsChecked="{Binding EffectiveFlat}" Margin="6,0,0,0"
                                       IsEnabled="{Binding CanSwitchLayout}" VerticalAlignment="Center" ToolTipService.ShowOnDisabled="True"
                                       ToolTip="Search and status filters always use a flat list. Clear them to choose tree or flat view."/>
                             <ComboBox x:Name="StatusFilter" DockPanel.Dock="Right" Width="152" Margin="5,0,0,0"
@@ -196,8 +198,7 @@
                                                     Visibility="{Binding CanExpand, Converter={StaticResource VisibleWhenTrue}}"
                                                     Command="{Binding DataContext.Commands[ToggleFolder], RelativeSource={RelativeSource AncestorType=Window}}"
                                                     CommandParameter="{Binding}" AutomationProperties.Name="{Binding Name, StringFormat=Expand or collapse {0}}"/>
-                                            <TextBlock DockPanel.Dock="Left" Text="{Binding Icon}" FontFamily="Segoe MDL2 Assets" FontSize="13" VerticalAlignment="Center"
-                                                       ToolTip="{Binding Kind}" Margin="3,0,6,0"/>
+                                            <Path DockPanel.Dock="Left" Style="{StaticResource ItemIcon}" Margin="3,0,6,0"/>
                                             <TextBlock Text="{Binding Name}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
                                         </DockPanel>
                                     </DataTemplate>
@@ -353,7 +354,8 @@
                                     </ContextMenu>
                                 </Button.ContextMenu>
                             </Button>
-                            <Button HorizontalAlignment="Stretch" Padding="3,3" Content="Settings…" Command="{Binding Commands[Settings]}"/>
+                            <Button HorizontalAlignment="Stretch" Padding="3,3" Content="Settings…" Command="{Binding Commands[Settings]}"
+                                    ToolTip="Choose copy verification, previous versions, theme and other preferences."/>
                             <Button HorizontalAlignment="Stretch" Padding="3,3" x:Name="ToolsMenuButton" Click="Menu_Click" Content="Tools ▾"
                                     ToolTip="Restore files, verify backups, find duplicates or review interrupted changes.">
                                 <Button.ContextMenu>
@@ -430,10 +432,9 @@
                                      AutomationProperties.HelpText="Approved changes are copied here. Items only in this folder are kept."/>
                         </DockPanel>
                         <TextBlock Style="{StaticResource InlineError}" Text="{Binding BackupError}"/>
-                        <TextBlock Text="{Binding VolumeText}" TextWrapping="Wrap" Margin="0,4,0,8" ToolTip="{Binding VolumeDetailsText}"
-                                   Style="{StaticResource Caption}" AutomationProperties.LiveSetting="Polite"
-                                   AutomationProperties.HelpText="{Binding VolumeDetailsText}"/>
-                        <Grid>
+                        <TextBlock Text="{Binding VolumeText}" Margin="0,4,0,0" ToolTip="{Binding VolumeDetailsText}"
+                                   Style="{StaticResource InlineNote}" AutomationProperties.HelpText="{Binding VolumeDetailsText}"/>
+                        <Grid Margin="0,8,0,0">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*"/>
                                 <ColumnDefinition Width="*"/>
@@ -480,7 +481,8 @@
                         <TextBlock Text="{Binding DepthExplanation}" Style="{StaticResource Caption}" TextWrapping="Wrap"/>
                         <Button Content="Exclusions…" Command="{Binding Commands[Exclusions]}" HorizontalAlignment="Left" Margin="0,6,0,0"
                                 ToolTip="Skip matching files or folders on both sides of the comparison."/>
-                        <TextBlock Text="{Binding OptionsText}" Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="0,5,0,0"/>
+                        <TextBlock Text="{Binding OptionsText}" Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="0,5,0,0"
+                                   ToolTip="Change verification, previous versions and hidden or system file exclusions in Settings."/>
                     </StackPanel>
                 </ScrollViewer>
                 <Grid Grid.Row="1" x:Name="ProgressPanel" Margin="12" Visibility="{Binding HasProgress, Converter={StaticResource VisibleWhenTrue}}">
@@ -564,7 +566,7 @@
                                     Visibility="{Binding ShowCompareAll, Converter={StaticResource VisibleWhenTrue}}"/>
                             <Button DockPanel.Dock="Right" Content="Dry run" Command="{Binding Commands[DryRun]}" Margin="5,0,0,0"
                                     Visibility="{Binding ShowReviewAndCopy, Converter={StaticResource VisibleWhenTrue}}"
-                                    ToolTip="Check the selected plan without writing anything."/>
+                                    ToolTip="Check the selected changes and available space without copying files."/>
                             <Button x:Name="CompareButton" Content="Compare" HorizontalAlignment="Stretch" Command="{Binding Commands[Compare]}"
                                     ToolTip="Find differences without copying files (Ctrl+Enter)."/>
                         </DockPanel>

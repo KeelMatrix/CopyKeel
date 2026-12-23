@@ -209,6 +209,8 @@ public sealed partial class DesktopTests(DesktopApplication desktop) : IClassFix
         Assert.Equal("Unlimited", Assert.IsType<DepthChoice>(depth.SelectedItem).Label);
         Assert.Null(new ComparisonOptions().Depth);
         Assert.Equal(ComparisonMode.Fast, model.Mode);
+        Assert.Contains("Restore from backup", model.ComparisonEmptyHelp);
+        Assert.DoesNotContain("exclusion", model.OptionsText);
         foreach (var choice in model.Modes)
         {
             modes.SetCurrentValue(ComboBox.SelectedValueProperty, choice.Value);
@@ -217,7 +219,11 @@ public sealed partial class DesktopTests(DesktopApplication desktop) : IClassFix
             Assert.Equal(choice.Description, explanation.Text);
         }
 
-        var saved = new Profile { Name = "Depth-limited backup", Comparison = new() { Depth = 2 } };
+        var saved = new Profile
+        {
+            Name = "Depth-limited backup",
+            Comparison = new() { Depth = 2, ExcludeHidden = true, ExcludeSystem = true, Exclusions = ["*.tmp"] }
+        };
         model.Profiles.Add(saved);
         model.ActiveProfile = saved;
         await dispatcher.InvokeAsync(() => { }, DispatcherPriority.ContextIdle);
@@ -225,6 +231,9 @@ public sealed partial class DesktopTests(DesktopApplication desktop) : IClassFix
         Assert.Same(saved, profiles.SelectedItem);
         Assert.Equal(System.Windows.Visibility.Collapsed, placeholder.Visibility);
         Assert.Equal(2, Assert.IsType<DepthChoice>(depth.SelectedItem).Depth);
+        Assert.Contains("hidden and system", model.OptionsText);
+        Assert.Contains("1 exclusion rule", model.OptionsText);
+        Assert.DoesNotContain("1 exclusion rules", model.OptionsText);
     }
 
     private static async Task ManualSelection(DesktopCase test)
