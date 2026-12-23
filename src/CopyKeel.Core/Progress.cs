@@ -80,16 +80,18 @@ public sealed class ProgressTracker
             {
                 if (windowCount == 0)
                     return files > 0 ? seconds / files : 0;
-                // Trim one extreme window at each end. Regular slow flushes contribute to
-                // whole batches while a single blocked disk request can't reprice every file.
+                // Keep routine fluctuations, including slower flushes. Exclude a lone
+                // extreme batch until another batch corroborates the change in pace.
                 Span<double> costs = stackalloc double[5];
                 windows.AsSpan(0, windowCount).CopyTo(costs);
                 costs[..windowCount].Sort();
-                var trim = windowCount >= 3 ? 1 : 0;
+                var first = windowCount >= 3 && costs[0] * 2 < costs[1] ? 1 : 0;
+                var end = windowCount >= 2 && costs[windowCount - 1] > costs[windowCount - 2] * 2
+                    ? windowCount - 1 : windowCount;
                 var total = 0d;
-                for (var i = trim; i < windowCount - trim; i++)
+                for (var i = first; i < end; i++)
                     total += costs[i];
-                return total / (windowCount - 2 * trim);
+                return total / (end - first);
             }
         }
 
@@ -100,7 +102,7 @@ public sealed class ProgressTracker
             AverageBytes += (bytes - AverageBytes) * weight;
             seconds += overhead;
             files++;
-            if (files < 32 && seconds < 1)
+            if (files < 16 && seconds < 1)
                 return;
             windows ??= new double[5];
             windows[next] = seconds / files;
@@ -276,6 +278,7 @@ public sealed class ProgressTracker
     }
 
     private const long BulkThreshold = 1L << 20;
+    private const int FirstBulkBucket = 4;
     private static readonly long[] Boundaries = [0, 4L << 10, 64L << 10, BulkThreshold, 16L << 20, 256L << 20, 1L << 30];
     private static readonly OperationPhase[] Stages = [OperationPhase.Setup, OperationPhase.Copying,
         OperationPhase.Verifying, OperationPhase.Metadata, OperationPhase.Flushing, OperationPhase.PreservingVersion,
@@ -670,7 +673,7 @@ public sealed class ProgressTracker
             remainingFileCost += LoadCost(load, bucket);
             plannedFileCost += LoadCost(initialWorkload[bucket], bucket);
             if ((stats[(int)OperationPhase.Setup, bucket]?.Samples ?? 0) >= 4 ||
-                (bucket >= 4 && (stats[(int)(moving ? OperationPhase.Verifying : OperationPhase.Copying), bucket]?.Samples ?? 0) >= 2))
+                (bucket >= FirstBulkBucket && (stats[(int)(moving ? OperationPhase.Verifying : OperationPhase.Copying), bucket]?.Samples ?? 0) >= 2))
                 modeledOperations += load.Count;
         }
 
@@ -746,8 +749,11 @@ public sealed class ProgressTracker
             ? Math.Max(committed, stats[(int)OperationPhase.Setup, AllSizes]?.Samples ?? 0)
             : stats[(int)OperationPhase.DirectoryCreation, AllSizes]?.Samples ?? 0;
         var liveSamples = Math.Max(copying.WorkerCost.Samples, verifying.WorkerCost.Samples);
-        if (now < 1.5 || (samples < 4 && liveSamples < 4))
+        if (now < 1.5)
             return (default, null);
+        double? fraction = estimatedWork > 0 ? Math.Clamp(accountedWork / estimatedWork, 0, 0.995) : 0;
+        if (samples < 4 && liveSamples < 4)
+            return (default, directories > 0 ? fraction : null);
         var coverage = modeledOperations / Math.Max(1, pending - pendingDirectories);
         var variation = stats[(int)OperationPhase.Flushing, AllSizes]?.Variation ?? 0;
         if (copying.WorkerCost.Samples > 0)
@@ -768,8 +774,7 @@ public sealed class ProgressTracker
         var upper = Math.Clamp(totalRemaining * (1 + uncertainty) + Math.Max(0, idle - 3), lower, TimeSpan.FromDays(3_650).TotalSeconds);
         if (!double.IsFinite(lower) || !double.IsFinite(upper))
             return (default, null);
-        return (new(TimeSpan.FromSeconds(lower), TimeSpan.FromSeconds(upper), confidence),
-            estimatedWork > 0 ? Math.Clamp(accountedWork / estimatedWork, 0, 0.995) : 0);
+        return (new(TimeSpan.FromSeconds(lower), TimeSpan.FromSeconds(upper), confidence), fraction);
     }
 
     private double LoadCost(BucketLoad load, int bucket)
@@ -795,7 +800,7 @@ public sealed class ProgressTracker
             if (group.Count == 0 || observed.Samples < 3)
                 return modeled;
             var averageBytes = (double)group.Bytes / group.Count;
-            if (bucket >= 4 && (averageBytes < observed.AverageBytes / 4 || averageBytes > observed.AverageBytes * 4))
+            if (bucket >= FirstBulkBucket && (averageBytes < observed.AverageBytes / 4 || averageBytes > observed.AverageBytes * 4))
                 return modeled;
 
             // Learn fixed overhead from comparable files, but price all queued bytes at current
@@ -807,7 +812,7 @@ public sealed class ProgressTracker
                 if (verification == VerificationMode.Sha256)
                     observedCost += StageCost(OperationPhase.Verifying, bucket, group.Count, group.Bytes);
             }
-            var weight = Math.Min(0.9, observed.Samples / 10d);
+            var weight = Math.Min(1, observed.Samples / 10d);
             return observedCost > 0 ? modeled + (observedCost - modeled) * weight : modeled;
         }
     }
@@ -815,7 +820,7 @@ public sealed class ProgressTracker
     private double LiveQueueAdjustment(BucketLoad load, int bucket, OperationPhase stage)
     {
         var live = RateFor(stage)?.WorkerCost;
-        if (bucket < 4 || live is not { Samples: >= 4 })
+        if (bucket < FirstBulkBucket || live is not { Samples: >= 4 })
             return 0;
         var bytes = stage == OperationPhase.Verifying ? VerificationBytes(load.Bytes) : load.Bytes;
         return bytes * (live.Value - TransferCost(stage, bucket).SecondsPerByte) * 0.9;
@@ -844,7 +849,7 @@ public sealed class ProgressTracker
             return default;
         var nominal = 1 / (stage == OperationPhase.Copying ? 70d * 1_048_576 : 100d * 1_048_576);
         var own = stats[(int)stage, bucket];
-        if (bucket >= 4 && own is { Samples: >= 4 })
+        if (bucket >= FirstBulkBucket && own is { Samples: >= 4 })
             return new(0, own.Value);
 
         var phase = stage == OperationPhase.Copying ? 0 : 1;
@@ -875,17 +880,15 @@ public sealed class ProgressTracker
             fixedTime = Math.Max(0, seconds - bytes * unit);
         }
 
-        if (bucket < 4)
+        if (bucket < FirstBulkBucket)
         {
             // A one-byte transfer and a 4 KiB transfer can take the same time. Price the
             // repeatable part once per file, even with thousands of samples in this bucket.
             var local = dataObservations[phase, bucket] ?? small;
-            if (local is not null && local.Bytes <= BulkThreshold)
-            {
-                unit = Math.Min(unit, local.Seconds / local.Bytes);
-                fixedTime = local.Seconds - local.Bytes * unit;
-            }
-            return new(Math.Max(0, fixedTime), unit);
+            if (local is null || local.Bytes > BulkThreshold)
+                return new(0, unit);
+            unit = Math.Min(unit, local.Seconds / local.Bytes);
+            return new(Math.Max(0, local.Seconds - local.Bytes * unit), unit);
         }
 
         // Keep the nominal bulk rate if only tiny-file latency has been observed.
@@ -896,9 +899,18 @@ public sealed class ProgressTracker
     private double Cost(OperationPhase stage, int bucket, double fallback)
     {
         var own = stats[(int)stage, bucket];
-        var broad = stats[(int)stage, AllSizes];
         if (own is { Samples: >= 4 })
             return own.Value;
+        var broad = stats[(int)stage, AllSizes];
+        if (bucket < FirstBulkBucket && stage is OperationPhase.Setup or OperationPhase.Flushing)
+        {
+            // Bulk setup and cache drains can take seconds. Only borrow per-file
+            // latency from other small files when predicting an unfamiliar size.
+            broad = null;
+            for (var i = 0; i < FirstBulkBucket; i++)
+                if (i != bucket && stats[(int)stage, i] is { } peer && peer.Samples > (broad?.Samples ?? 0))
+                    broad = peer;
+        }
         return own is { Samples: > 0 }
             ? (own.Value * own.Samples + (broad?.Value ?? fallback) * (4 - own.Samples)) / 4
             : broad?.Value ?? fallback;

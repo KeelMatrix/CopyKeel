@@ -138,6 +138,7 @@ public sealed class ProgressTests
         var result = Benchmarks.EtaScenario.VerifiedQueue(plan.Original, plan.Backup);
         Assert.InRange(result.WorstError, 0, 0.15);
         Assert.InRange(result.Jump, 1, 1.15);
+        Assert.Equal(0, result.Dropouts);
     }
 
     [Fact]
@@ -174,6 +175,52 @@ public sealed class ProgressTests
         }
         // Three groups of four 20-second transfers, eight seconds into the first group.
         Assert.InRange(Midpoint(tracker.Snapshot()), 48, 56);
+    }
+
+    [Fact]
+    public void Long_flush_of_a_large_file_is_not_charged_to_every_unseen_small_file()
+    {
+        var plan = Plan(10008, i => i < 8 ? 1_500_000_000 : 4096, VerificationMode.Basic);
+        var clock = new Clock();
+        var tracker = new ProgressTracker(plan, clock);
+        for (var i = 0; i < 8; i++)
+        {
+            Work(plan, tracker, clock, i, 250_000_000, 4);
+            _ = tracker.Snapshot();
+        }
+        // There is no small-file timing yet. A bulk cache drain cannot be used as a
+        // per-file latency sample for 10,000 tiny files.
+        Assert.InRange(Midpoint(tracker.Snapshot()), 1, 1000);
+    }
+
+    [Fact]
+    public void Directory_only_work_has_a_remaining_estimate_until_metadata_finishes()
+    {
+        var basis = Plan(1000, _ => 0);
+        var directories = basis.Operations.Select(op => op with
+        {
+            Type = OperationType.CreateDirectory, Original = new(0, 0, FileAttributes.Directory)
+        }).ToImmutableArray();
+        var plan = new SyncPlan(Guid.Empty, 1, Guid.Empty, basis.Original, basis.Backup, basis.Options,
+            directories, new(0, 1000, 0, default, false, []));
+        var clock = new Clock();
+        var tracker = new ProgressTracker(plan, clock);
+        for (var i = 0; i < directories.Length; i++)
+        {
+            tracker.Begin(i, directories[i]);
+            clock.Advance(0.02);
+            tracker.Record(OperationPhase.DirectoryCreation, 0, 0.02);
+            tracker.Complete(i, OperationOutcome.Completed);
+            if (i == 499) Assert.InRange(Midpoint(tracker.Snapshot()), 12, 15);
+        }
+        tracker.Observe(OperationPhase.Finalizing, "folders");
+        for (var i = 0; i < 500; i++)
+        {
+            clock.Advance(0.007);
+            tracker.Record(OperationPhase.Finalizing, 0, 0.007);
+            tracker.CompleteDirectoryMetadata();
+        }
+        Assert.InRange(Midpoint(tracker.Snapshot()), 3.5, 4);
     }
 
     [Fact]
