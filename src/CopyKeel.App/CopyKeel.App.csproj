@@ -9,10 +9,11 @@
     <PlatformTarget>x64</PlatformTarget>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>Assets/CopyKeel.ico</ApplicationIcon>
-    <Description>Manual, one-way incremental file backup</Description>
+    <Description>Manual file backup and selective restore for Windows</Description>
   </PropertyGroup>
   <ItemGroup>
     <Resource Include="Assets/CopyKeel.ico;Assets/SeaTurtle.png" />
+    <None Include="../../LICENSE" Link="LICENSE" CopyToPublishDirectory="PreserveNewest" />
     <ProjectReference Include="../CopyKeel.Infrastructure/CopyKeel.Infrastructure.csproj" />
     <InternalsVisibleTo Include="CopyKeel.Benchmarks" />
     <InternalsVisibleTo Include="CopyKeel.Tests" />
