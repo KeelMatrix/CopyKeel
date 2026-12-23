@@ -21,6 +21,9 @@ public sealed class StopwatchClock : IMonotonicClock
 
 public readonly record struct EtaRange(TimeSpan? Minimum, TimeSpan? Maximum, EtaConfidence Confidence)
 {
+    // Keep the uncertainty interval for diagnostics. The running UI uses the central forecast.
+    public TimeSpan? Expected => Minimum is { } low && Maximum is { } high
+        ? low + (high - low) / 2 : null;
     public DateTimeOffset? EarliestFinish => Minimum.HasValue ? DateTimeOffset.Now + Minimum.Value : null;
     public DateTimeOffset? LatestFinish => Maximum.HasValue ? DateTimeOffset.Now + Maximum.Value : null;
 }
@@ -50,23 +53,61 @@ public sealed class ProgressTracker
 
     private sealed class DataObservation
     {
-        public Performance Bytes { get; } = new();
-        public Performance Seconds { get; } = new();
+        public int Samples { get; private set; }
+        public double Bytes { get; private set; }
+        public double Seconds { get; private set; }
+
+        public void Add(long bytes, double seconds)
+        {
+            // Apply identical weights so changes in file mix cannot skew time relative to bytes.
+            var weight = 1d / Math.Min(++Samples, 32);
+            Bytes += (bytes - Bytes) * weight;
+            Seconds += (seconds - Seconds) * weight;
+        }
     }
 
     private struct CompletedObservation
     {
         public long Samples;
         public double AverageBytes;
-        public double AverageOverhead;
+        private double[]? windows;
+        private int windowCount, next, files;
+        private double seconds;
+
+        public readonly double AverageOverhead
+        {
+            get
+            {
+                if (windowCount == 0)
+                    return files > 0 ? seconds / files : 0;
+                // Trim one extreme window at each end. Regular slow flushes contribute to
+                // whole batches while a single blocked disk request can't reprice every file.
+                Span<double> costs = stackalloc double[5];
+                windows.AsSpan(0, windowCount).CopyTo(costs);
+                costs[..windowCount].Sort();
+                var trim = windowCount >= 3 ? 1 : 0;
+                var total = 0d;
+                for (var i = trim; i < windowCount - trim; i++)
+                    total += costs[i];
+                return total / (windowCount - 2 * trim);
+            }
+        }
 
         public void Add(long bytes, double overhead)
         {
             Samples++;
-            // Retain the cost of occasional long disk operations instead of clipping them as outliers.
             var weight = 1d / Math.Min(Samples, 128);
             AverageBytes += (bytes - AverageBytes) * weight;
-            AverageOverhead += (overhead - AverageOverhead) * weight;
+            seconds += overhead;
+            files++;
+            if (files < 32 && seconds < 1)
+                return;
+            windows ??= new double[5];
+            windows[next] = seconds / files;
+            next = (next + 1) % windows.Length;
+            windowCount = Math.Min(windows.Length, windowCount + 1);
+            seconds = 0;
+            files = 0;
         }
     }
 
@@ -80,7 +121,6 @@ public sealed class ProgressTracker
         public double? RemovalStartedAt;
         public double StartedAt;
         public double MeasuredDataSeconds;
-        public double StageSince;
         public double LastActivity;
         public double RetryUntil;
         public OperationPhase Phase = OperationPhase.Setup;
@@ -113,35 +153,49 @@ public sealed class ProgressTracker
 
     private sealed class LiveRate
     {
-        public Occupancy Time { get; } = new();
+        private readonly Occupancy time = new();
+        private readonly Occupancy bulkTime = new();
         public Performance WorkerCost { get; } = new(resetOnShift: true);
         public Performance WallCost { get; } = new(resetOnShift: true);
         public long Bytes;
         public long ModelBytes;
         private long sampledBytes, sampledModelBytes;
-        private double sampledWorkerSeconds, sampledOccupiedSeconds, sampledAt;
+        private double sampledWorkerSeconds, sampledBulkSeconds, sampledOccupiedSeconds, sampledAt;
         public double Instant { get; private set; }
+
+        public void Change(double now, long size, int delta)
+        {
+            time.Change(now, delta);
+            if (size > BulkThreshold)
+                bulkTime.Change(now, delta);
+        }
 
         public void Sample(double now)
         {
-            Time.Advance(now);
-            var wall = Time.OccupiedSeconds - sampledOccupiedSeconds;
+            // Keep the last sustained bulk rate across file and phase boundaries. Short files
+            // include open/close latency, so they must not determine the rate for queued GiBs.
+            bulkTime.Advance(now);
+            var bulk = bulkTime.OccupiedSeconds - sampledBulkSeconds;
+            var modelBytes = ModelBytes - sampledModelBytes;
+            if (bulk >= 0.5 && (modelBytes > 0 || bulk >= 4))
+            {
+                if (modelBytes > 0)
+                    WorkerCost.Add(bulkTime.OccupiedSeconds, (bulkTime.WorkerSeconds - sampledWorkerSeconds) / modelBytes);
+                sampledWorkerSeconds = bulkTime.WorkerSeconds;
+                sampledBulkSeconds = bulkTime.OccupiedSeconds;
+                sampledModelBytes = ModelBytes;
+            }
+            time.Advance(now);
+            var wall = time.OccupiedSeconds - sampledOccupiedSeconds;
             // Short transfers can accumulate a useful pure-phase sample across several files.
             if (wall < 0.5 && (now - sampledAt < 0.5 || wall < 0.025))
                 return;
-            var worker = Time.WorkerSeconds - sampledWorkerSeconds;
             var bytes = Bytes - sampledBytes;
-            var modelBytes = ModelBytes - sampledModelBytes;
             Instant = bytes / wall;
-            // A zero-byte window is a stall, not a made-up bandwidth sample.
-            if (modelBytes > 0)
-                WorkerCost.Add(now, worker / modelBytes);
             if (bytes > 0)
                 WallCost.Add(now, wall / bytes);
             sampledBytes = Bytes;
-            sampledModelBytes = ModelBytes;
-            sampledOccupiedSeconds = Time.OccupiedSeconds;
-            sampledWorkerSeconds = Time.WorkerSeconds;
+            sampledOccupiedSeconds = time.OccupiedSeconds;
             sampledAt = now;
         }
     }
@@ -221,7 +275,8 @@ public sealed class ProgressTracker
         }
     }
 
-    private static readonly long[] Boundaries = [0, 4L << 10, 64L << 10, 1L << 20, 16L << 20, 256L << 20, 1L << 30];
+    private const long BulkThreshold = 1L << 20;
+    private static readonly long[] Boundaries = [0, 4L << 10, 64L << 10, BulkThreshold, 16L << 20, 256L << 20, 1L << 30];
     private static readonly OperationPhase[] Stages = [OperationPhase.Setup, OperationPhase.Copying,
         OperationPhase.Verifying, OperationPhase.Metadata, OperationPhase.Flushing, OperationPhase.PreservingVersion,
         OperationPhase.Committing, OperationPhase.Cleanup];
@@ -323,8 +378,9 @@ public sealed class ProgressTracker
         {
             var initial = operation.Type == OperationType.CreateDirectory ? OperationPhase.DirectoryCreation : OperationPhase.Setup;
             var now = ActiveTime();
-            active[index] = new Work(operation) { Phase = initial, StartedAt = now, StageSince = now, LastActivity = now };
-            occupied.Change(now, 1);
+            active[index] = new Work(operation) { Phase = initial, StartedAt = now, LastActivity = now };
+            if (operation.Type != OperationType.CreateDirectory)
+                occupied.Change(now, 1);
             current = index;
             SetActivity(initial, operation.RelativePath, now);
         }
@@ -349,7 +405,8 @@ public sealed class ProgressTracker
         lock (sync)
         {
             var work = active[index];
-            copying.ModelBytes += Math.Clamp(processedBytes, 0, Math.Max(0, work.Operation.Size - work.Transfer));
+            if (work.Operation.Size > BulkThreshold)
+                copying.ModelBytes += Math.Clamp(processedBytes, 0, Math.Max(0, work.Operation.Size - work.Transfer));
             work.Transfer += processedBytes;
             work.Written += writtenBytes;
             transferred += writtenBytes;
@@ -365,7 +422,8 @@ public sealed class ProgressTracker
         lock (sync)
         {
             var work = active[index];
-            verifying.ModelBytes += Math.Clamp(bytes, 0, Math.Max(0, VerificationBytes(work.Operation.Size) - work.Verify));
+            if (work.Operation.Size > BulkThreshold)
+                verifying.ModelBytes += Math.Clamp(bytes, 0, Math.Max(0, VerificationBytes(work.Operation.Size) - work.Verify));
             work.Verify += bytes;
             verified += bytes;
             verifying.Bytes += bytes;
@@ -432,8 +490,7 @@ public sealed class ProgressTracker
                 if ((index.HasValue || active.Count == 1) && active.TryGetValue(index ?? current, out var work))
                     work.MeasuredDataSeconds += seconds;
                 var series = dataObservations[stage == OperationPhase.Copying ? 0 : 1, bucket] ??= new();
-                series.Bytes.Add(now, bytes);
-                series.Seconds.Add(now, seconds);
+                series.Add(bytes, seconds);
             }
         }
     }
@@ -445,9 +502,8 @@ public sealed class ProgressTracker
             if (!active.Remove(index, out var work))
                 return;
             var now = ActiveTime();
-            RateFor(work.Phase)?.Time.Change(now, -1);
-            occupied.Change(now, -1);
             var operation = work.Operation;
+            RateFor(work.Phase)?.Change(now, operation.Size, -1);
             pending--;
             if (operation.Type == OperationType.CreateDirectory)
             {
@@ -457,6 +513,7 @@ public sealed class ProgressTracker
             }
             else
             {
+                occupied.Change(now, -1);
                 var bucket = Bucket(operation.Size);
                 workload[bucket] = workload[bucket].Add(operation, -1);
                 // A successful link install can end with an unbounded walk of a displaced folder.
@@ -638,26 +695,25 @@ public sealed class ProgressTracker
                 left -= StageCost(factored, bucket, 1, work.Operation.Size);
             }
             double adjustment = 0;
-            if (work.Phase == OperationPhase.Copying)
-                AdjustLiveWork(work, bucket, work.Transfer, copying);
-            if (work.Phase == OperationPhase.Verifying && verification == VerificationMode.Sha256)
-                AdjustLiveWork(work, bucket, work.Verify, verifying);
+            if (!moving && work.Phase <= OperationPhase.Copying)
+                AdjustLiveWork(OperationPhase.Copying, work.Transfer, copying);
+            if (verification == VerificationMode.Sha256 && work.Phase <= OperationPhase.Verifying)
+                AdjustLiveWork(OperationPhase.Verifying, work.Verify, verifying);
             left = Math.Max(0, left);
             remainingFileCost -= originalCost - left;
             var predicted = Math.Max(0, left + adjustment) + Math.Max(0, work.RetryUntil - now);
             activeAdjustment += predicted - left;
             longestActiveFile = Math.Max(longestActiveFile, predicted);
 
-            void AdjustLiveWork(Work item, int sizeBucket, long moved, LiveRate live)
+            void AdjustLiveWork(OperationPhase stage, long moved, LiveRate live)
             {
-                var totalBytes = item.Phase == OperationPhase.Verifying
-                    ? VerificationBytes(item.Operation.Size) : item.Operation.Size;
+                var totalBytes = stage == OperationPhase.Verifying
+                    ? VerificationBytes(work.Operation.Size) : work.Operation.Size;
                 moved = Math.Clamp(moved, 0, totalBytes);
-                var cost = TransferCost(item.Phase, sizeBucket);
+                var cost = TransferCost(stage, bucket);
                 left -= moved * cost.SecondsPerByte;
-                var activeRate = live.WorkerCost;
-                if (activeRate.Samples >= 3 && moved > 0 && now - item.StageSince >= 1.5)
-                    adjustment += (totalBytes - moved) * (activeRate.Value - cost.SecondsPerByte);
+                if (work.Operation.Size > BulkThreshold && live.WorkerCost.Samples >= 3)
+                    adjustment += (totalBytes - moved) * (live.WorkerCost.Value - cost.SecondsPerByte);
             }
         }
 
@@ -669,8 +725,8 @@ public sealed class ProgressTracker
             if (load.Count > 0)
             {
                 var phaseCost = LoadCost(load, bucket);
-                var predicted = CalibratedQueueCost(load, bucket) + LiveQueueAdjustment(load, bucket, OperationPhase.Copying, now) +
-                    (verification == VerificationMode.Sha256 ? LiveQueueAdjustment(load, bucket, OperationPhase.Verifying, now) : 0);
+                var predicted = CalibratedQueueCost(load, bucket) + LiveQueueAdjustment(load, bucket, OperationPhase.Copying) +
+                    (verification == VerificationMode.Sha256 ? LiveQueueAdjustment(load, bucket, OperationPhase.Verifying) : 0);
                 predicted = Math.Max(0, predicted);
                 queuedAdjustment += predicted - phaseCost;
                 longestQueuedFile = Math.Max(longestQueuedFile, predicted / load.Count);
@@ -685,8 +741,10 @@ public sealed class ProgressTracker
         // Use completed work for the progress bar, independently of short-term bandwidth or retry delays.
         var accountedWork = plannedDirectoryCost - remainingDirectoryCost + Math.Max(0, plannedFileCost - remainingFileCost);
         var estimatedWork = plannedDirectoryCost + plannedFileCost;
-        var samples = (stats[(int)OperationPhase.Setup, AllSizes]?.Samples ?? 0) +
-            (stats[(int)OperationPhase.DirectoryCreation, AllSizes]?.Samples ?? 0);
+        // Directory creation is serial and reveals neither file throughput nor copy worker overlap.
+        var samples = plannedFiles > 0
+            ? Math.Max(committed, stats[(int)OperationPhase.Setup, AllSizes]?.Samples ?? 0)
+            : stats[(int)OperationPhase.DirectoryCreation, AllSizes]?.Samples ?? 0;
         var liveSamples = Math.Max(copying.WorkerCost.Samples, verifying.WorkerCost.Samples);
         if (now < 1.5 || (samples < 4 && liveSamples < 4))
             return (default, null);
@@ -737,7 +795,7 @@ public sealed class ProgressTracker
             if (group.Count == 0 || observed.Samples < 3)
                 return modeled;
             var averageBytes = (double)group.Bytes / group.Count;
-            if (averageBytes < observed.AverageBytes / 4 || averageBytes > observed.AverageBytes * 4)
+            if (bucket >= 4 && (averageBytes < observed.AverageBytes / 4 || averageBytes > observed.AverageBytes * 4))
                 return modeled;
 
             // Learn fixed overhead from comparable files, but price all queued bytes at current
@@ -754,24 +812,13 @@ public sealed class ProgressTracker
         }
     }
 
-    private double LiveQueueAdjustment(BucketLoad load, int bucket, OperationPhase stage, double now)
+    private double LiveQueueAdjustment(BucketLoad load, int bucket, OperationPhase stage)
     {
         var live = RateFor(stage)?.WorkerCost;
         if (bucket < 4 || live is not { Samples: >= 4 })
             return 0;
-        var comparable = false;
-        foreach (var work in active.Values)
-        {
-            if (work.Phase != stage)
-                continue;
-            var activeBucket = Bucket(work.Operation.Size);
-            if (activeBucket < 4)
-                return 0; // Tiny-file latency would skew a bulk-transfer forecast.
-            if (Math.Abs(activeBucket - bucket) <= 1 && now - work.StageSince >= 2)
-                comparable = true;
-        }
         var bytes = stage == OperationPhase.Verifying ? VerificationBytes(load.Bytes) : load.Bytes;
-        return comparable ? bytes * (live.Value - TransferCost(stage, bucket).SecondsPerByte) * 0.75 : 0;
+        return bytes * (live.Value - TransferCost(stage, bucket).SecondsPerByte) * 0.9;
     }
 
     private long VerificationBytes(long bytes) => moving ? checked(bytes * 2) : bytes;
@@ -793,16 +840,18 @@ public sealed class ProgressTracker
 
     private DataCost TransferCost(OperationPhase stage, int bucket)
     {
+        if (bucket == 0)
+            return default;
         var nominal = 1 / (stage == OperationPhase.Copying ? 70d * 1_048_576 : 100d * 1_048_576);
         var own = stats[(int)stage, bucket];
-        if (own is { Samples: >= 4 })
+        if (bucket >= 4 && own is { Samples: >= 4 })
             return new(0, own.Value);
 
         var phase = stage == OperationPhase.Copying ? 0 : 1;
         DataObservation? small = null, large = null;
         for (var index = 0; index < workload.Length; index++)
         {
-            if (dataObservations[phase, index] is not { Seconds.Samples: >= 2 } observation)
+            if (dataObservations[phase, index] is not { Samples: >= 2 } observation)
                 continue;
             small ??= observation;
             large = observation;
@@ -810,20 +859,33 @@ public sealed class ProgressTracker
 
         var unit = nominal;
         var fixedTime = 0d;
-        if (large is not null)
+        if (large is { Bytes: >= BulkThreshold })
         {
-            var bytes = large.Bytes.Value;
-            var seconds = large.Seconds.Value;
-            if (small is not null && bytes >= small.Bytes.Value * 2)
+            var bytes = large.Bytes;
+            var seconds = large.Seconds;
+            if (small is not null && bytes >= small.Bytes * 2)
             {
                 // Fit seconds = setup overhead + bytes * transfer cost using differently sized observations.
                 var measuredRate = seconds / bytes;
-                unit = Math.Clamp((seconds - small.Seconds.Value) / (bytes - small.Bytes.Value),
+                unit = Math.Clamp((seconds - small.Seconds) / (bytes - small.Bytes),
                     measuredRate * 0.1, measuredRate);
             }
-            else if (bytes >= 1_048_576)
+            else
                 unit = seconds / bytes;
             fixedTime = Math.Max(0, seconds - bytes * unit);
+        }
+
+        if (bucket < 4)
+        {
+            // A one-byte transfer and a 4 KiB transfer can take the same time. Price the
+            // repeatable part once per file, even with thousands of samples in this bucket.
+            var local = dataObservations[phase, bucket] ?? small;
+            if (local is not null && local.Bytes <= BulkThreshold)
+            {
+                unit = Math.Min(unit, local.Seconds / local.Bytes);
+                fixedTime = local.Seconds - local.Bytes * unit;
+            }
+            return new(Math.Max(0, fixedTime), unit);
         }
 
         // Keep the nominal bulk rate if only tiny-file latency has been observed.
@@ -856,10 +918,9 @@ public sealed class ProgressTracker
     {
         if (work.Phase != stage)
         {
-            RateFor(work.Phase)?.Time.Change(now, -1);
-            RateFor(stage)?.Time.Change(now, 1);
+            RateFor(work.Phase)?.Change(now, work.Operation.Size, -1);
+            RateFor(stage)?.Change(now, work.Operation.Size, 1);
             work.Phase = stage;
-            work.StageSince = now;
         }
         work.LastActivity = now;
     }

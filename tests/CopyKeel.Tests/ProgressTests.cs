@@ -125,6 +125,89 @@ public sealed class ProgressTests
     }
 
     [Fact]
+    public void A_change_in_tiny_file_sizes_does_not_scale_open_latency_by_each_byte()
+    {
+        var plan = Plan(1, _ => 0);
+        Assert.InRange(Benchmarks.EtaScenario.TinyFileShift(plan.Original, plan.Backup), 0, 0.10);
+    }
+
+    [Fact]
+    public void Verified_queue_retains_confirmed_throughput_between_copy_and_verification()
+    {
+        var plan = Plan(1, _ => 0);
+        var result = Benchmarks.EtaScenario.VerifiedQueue(plan.Original, plan.Backup);
+        Assert.InRange(result.WorstError, 0, 0.15);
+        Assert.InRange(result.Jump, 1, 1.15);
+    }
+
+    [Fact]
+    public void Serial_directory_preparation_does_not_predict_file_speed_or_reduce_parallelism()
+    {
+        var basis = Plan(24, _ => 800_000_000, VerificationMode.Basic, workers: 4);
+        var operations = basis.Operations.Select((op, i) => i < 12 ? op with
+        {
+            Type = OperationType.CreateDirectory, Original = new(0, 0, FileAttributes.Directory)
+        } : op).ToImmutableArray();
+        var plan = new SyncPlan(Guid.Empty, 1, Guid.Empty, basis.Original, basis.Backup, basis.Options,
+            operations, new(12, 12, 0, new(12 * 800_000_000L, 0, 0, 0), false, []));
+        var clock = new Clock();
+        var tracker = new ProgressTracker(plan, clock);
+        for (var i = 0; i < 12; i++)
+        {
+            tracker.Begin(i, operations[i]);
+            clock.Advance(2);
+            tracker.Record(OperationPhase.DirectoryCreation, 0, 2);
+            tracker.Complete(i, OperationOutcome.Completed);
+            Assert.Null(tracker.Snapshot().Eta.Expected);
+        }
+        for (var i = 12; i < 16; i++)
+        {
+            tracker.Begin(i, operations[i]);
+            tracker.Stage(i, OperationPhase.Copying);
+        }
+        for (var second = 0; second < 8; second++)
+        {
+            clock.Advance(1);
+            for (var i = 12; i < 16; i++)
+                tracker.Transfer(i, 40_000_000);
+            _ = tracker.Snapshot();
+        }
+        // Three groups of four 20-second transfers, eight seconds into the first group.
+        Assert.InRange(Midpoint(tracker.Snapshot()), 48, 56);
+    }
+
+    [Fact]
+    public void Isolated_flush_delay_does_not_multiply_a_one_off_wait_over_the_queue()
+    {
+        var plan = Plan(10_000, _ => 4096, VerificationMode.Basic);
+        var clock = new Clock();
+        var tracker = new ProgressTracker(plan, clock);
+        for (var i = 0; i < 200; i++)
+            Work(plan, tracker, clock, i, 80_000_000, 0.010);
+        var steady = Midpoint(tracker.Snapshot());
+        Work(plan, tracker, clock, 200, 80_000_000, 8);
+        Assert.InRange(Midpoint(tracker.Snapshot()), steady * 0.95, steady * 1.2);
+    }
+
+    [Fact]
+    public void Sustained_change_in_per_file_overhead_is_reflected_in_both_directions()
+    {
+        var plan = Plan(10_000, _ => 4096, VerificationMode.Basic);
+        var clock = new Clock();
+        var tracker = new ProgressTracker(plan, clock);
+        for (var i = 0; i < 200; i++)
+            Work(plan, tracker, clock, i, 80_000_000, 0.010);
+        for (var i = 200; i < 224; i++)
+            Work(plan, tracker, clock, i, 80_000_000, 0.240);
+        var slow = (10_000 - 224) * 0.247;
+        Assert.InRange(Midpoint(tracker.Snapshot()), slow * 0.8, slow * 1.2);
+        for (var i = 224; i < 424; i++)
+            Work(plan, tracker, clock, i, 80_000_000, 0.010);
+        var fast = (10_000 - 424) * 0.017;
+        Assert.InRange(Midpoint(tracker.Snapshot()), fast * 0.8, fast * 1.2);
+    }
+
+    [Fact]
     public void One_slow_transfer_among_many_fast_files_does_not_reprice_the_queue()
     {
         const int count = 500;

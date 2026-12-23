@@ -1,5 +1,6 @@
 using System.Collections.Immutable;
 using System.IO;
+using CopyKeel.App;
 using CopyKeel.Core;
 
 namespace CopyKeel.Benchmarks;
@@ -17,6 +18,101 @@ internal static class EtaScenario
         Console.WriteLine($"ETA simulated cache slowdown: first estimate {result.First:N1} s; stabilized {result.Stabilized:N1} s after slowdown; median absolute midpoint error " +
             $"{result.MedianError:P1}; range coverage {result.Coverage:P1}; {result.Observations} observations");
         RunInFlightSlowdown(original, backup);
+        var phases = VerifiedQueue(original, backup);
+        Console.WriteLine($"ETA verified queue after slowdown: median error {phases.MedianError:P1}, " +
+            $"worst error {phases.WorstError:P1}, largest consecutive forecast ratio {phases.Jump:N2}x, " +
+            $"{phases.Dropouts} seconds without a displayed estimate");
+        Console.WriteLine($"ETA tiny-file size shift: error {TinyFileShift(original, backup):P1}");
+    }
+
+    internal readonly record struct QueueResult(double MedianError, double WorstError, double Jump, int Dropouts);
+
+    // Switch from cached to sustained writes. Verification keeps its own steady pace.
+    // Observe every second, including transitions between files and between writes and reads.
+    internal static QueueResult VerifiedQueue(Endpoint original, Endpoint backup)
+    {
+        const int count = 80;
+        const int cached = 8;
+        const int size = 1_600_000_000;
+        const int writeSeconds = 20;
+        const int verifySeconds = 4;
+        var op = new PlannedOperation(OperationType.CopyFile, "fixture", new(size, 0, FileAttributes.Normal),
+            null, false, -1, false);
+        var plan = new SyncPlan(Guid.Empty, 0, Guid.Empty, original, backup,
+            new() { Verification = VerificationMode.Sha256 }, Enumerable.Repeat(op, count).ToImmutableArray(),
+            new(count, 0, 0, new((long)count * size, 0, 0, 0), false, []));
+        var clock = new ManualClock();
+        var tracker = new ProgressTracker(plan, clock);
+        var display = new CopyProgressDisplay("Backing up files");
+        var errors = new List<double>();
+        double previous = 0, jump = 1;
+        var dropouts = 0;
+        var end = cached * (2 + verifySeconds) + (count - cached) * (writeSeconds + verifySeconds);
+        for (var i = 0; i < cached + 12; i++)
+        {
+            tracker.Begin(i, op);
+            tracker.Record(OperationPhase.Setup, size, 0.001);
+            Transfer(OperationPhase.Copying, i < cached ? 2 : writeSeconds);
+            Transfer(OperationPhase.Verifying, verifySeconds);
+            tracker.Complete(i, OperationOutcome.Completed);
+
+            void Transfer(OperationPhase stage, int duration)
+            {
+                tracker.Stage(i, stage);
+                for (var second = 1; second <= duration; second++)
+                {
+                    clock.Seconds++;
+                    if (stage == OperationPhase.Copying) tracker.Transfer(i, size / duration);
+                    else tracker.VerifyBytes(i, size / duration);
+                    var sample = tracker.Snapshot();
+                    var text = display.Update(sample).Timing;
+                    if (i < cached) continue;
+                    if (!text.StartsWith("About ", StringComparison.Ordinal)) dropouts++;
+                    // Allow the first few measurements to confirm a new speed.
+                    if (i == cached && stage == OperationPhase.Copying && second < 8) continue;
+                    var prediction = (sample.Eta.Minimum!.Value.TotalSeconds + sample.Eta.Maximum!.Value.TotalSeconds) / 2;
+                    var remaining = end - clock.Seconds;
+                    errors.Add(Math.Abs(prediction - remaining) / remaining);
+                    if (previous > 0)
+                        jump = Math.Max(jump, Math.Max(prediction / previous, previous / prediction));
+                    previous = prediction;
+                }
+                tracker.Record(stage, size, duration, size);
+            }
+        }
+        errors.Sort();
+        return new(errors[errors.Count / 2], errors[^1], jump, dropouts);
+    }
+
+    internal static double TinyFileShift(Endpoint original, Endpoint backup)
+    {
+        const int small = 100;
+        const int queued = 10_000;
+        const double rate = 80 * 1_048_576;
+        const double overhead = 0.02;
+        const double open = 0.0005;
+        var operations = Enumerable.Range(0, small + queued).Select(i =>
+            new PlannedOperation(OperationType.CopyFile, "fixture", new(i < small ? 1 : 4096, 0, FileAttributes.Normal),
+                null, false, -1, false)).ToImmutableArray();
+        var plan = new SyncPlan(Guid.Empty, 0, Guid.Empty, original, backup, new() { Verification = VerificationMode.Basic },
+            operations, new(operations.Length, 0, 0, new(small + queued * 4096, 0, 0, 0), false, []));
+        var clock = new ManualClock();
+        var tracker = new ProgressTracker(plan, clock);
+        for (var i = 0; i < small; i++)
+        {
+            tracker.Begin(i, operations[i]);
+            clock.Seconds += overhead;
+            tracker.Record(OperationPhase.Setup, 1, overhead);
+            tracker.Stage(i, OperationPhase.Copying);
+            clock.Seconds += open + 1 / rate;
+            tracker.Transfer(i, 1);
+            tracker.Record(OperationPhase.Copying, 1, open + 1 / rate, 1);
+            tracker.Complete(i, OperationOutcome.Completed);
+        }
+        var estimate = tracker.Snapshot().Eta;
+        var predicted = (estimate.Minimum!.Value.TotalSeconds + estimate.Maximum!.Value.TotalSeconds) / 2;
+        var actual = queued * (overhead + open + 4096 / rate);
+        return Math.Abs(predicted - actual) / actual;
     }
 
     internal readonly record struct MixedResult(double? First, double? Stabilized, double MedianError, double Coverage, int Observations);
