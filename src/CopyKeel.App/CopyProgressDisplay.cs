@@ -6,23 +6,22 @@ internal sealed class CopyProgressDisplay(string operation)
 {
     private const int SampleCount = 5;
     private const double PublishInterval = 5;
-    private readonly (double Earliest, double Latest)[] samples = new (double, double)[SampleCount];
+    private const double StaleAfter = 2 * PublishInterval;
+    private const string WarmingUp = "Estimating time remaining…";
+    private readonly double[] deadlines = new double[SampleCount];
     private int nextSample;
     private int sampleCount;
     private double sampledAt = double.NegativeInfinity;
     private double publishedAt = double.NegativeInfinity;
-    private (double Earliest, double Latest)? displayedFinish;
-    private string estimate = "Estimating time remaining…";
+    private double? displayedFinish;
+    private double roundedSeconds;
+    private string estimate = WarmingUp;
 
     public (string Heading, string Timing) Update(ProgressSnapshot snapshot)
     {
-        if (snapshot.Stalled || snapshot.RemovingDisplacedItems || snapshot.Eta.Minimum is null || snapshot.Eta.Maximum is null)
-        {
-            sampleCount = nextSample = 0;
-            sampledAt = publishedAt = double.NegativeInfinity;
-            displayedFinish = null;
-            estimate = "Estimating time remaining…";
-        }
+        if (snapshot.RemovingDisplacedItems || snapshot.Stalled && snapshot.SinceActivity.TotalSeconds >= StaleAfter ||
+            snapshot.Phase is OperationPhase.Finished or OperationPhase.Error or OperationPhase.Cancelling)
+            Reset();
         var timing = snapshot.Phase switch
         {
             OperationPhase.PauseRequested => "Waiting for a safe point to pause",
@@ -44,63 +43,85 @@ internal sealed class CopyProgressDisplay(string operation)
         _ => operation ?? Text.Label(phase)
     };
 
+    private void Reset()
+    {
+        sampleCount = nextSample = 0;
+        sampledAt = publishedAt = double.NegativeInfinity;
+        displayedFinish = null;
+        roundedSeconds = 0;
+        estimate = WarmingUp;
+    }
+
     private string Estimate(double now, EtaRange range)
     {
-        if (now - sampledAt < 1 || range.Minimum is not { } minimum || range.Maximum is not { } maximum)
+        // Bridge a brief gap in observations, but don't extrapolate an old deadline indefinitely.
+        if (range.Expected is not { } expected)
+        {
+            if (sampleCount > 0 && now - sampledAt >= StaleAfter)
+                Reset();
+            return estimate;
+        }
+        if (now - sampledAt < 1)
             return estimate;
 
-        // Filter projected finish times. A steady deadline then counts down with active time.
-        samples[nextSample] = (now + minimum.TotalSeconds, now + maximum.TotalSeconds);
-        nextSample = (nextSample + 1) % samples.Length;
-        sampleCount = Math.Min(sampleCount + 1, samples.Length);
+        // Median finish time rejects isolated spikes without lagging a steady countdown.
+        deadlines[nextSample] = now + expected.TotalSeconds;
+        nextSample = (nextSample + 1) % SampleCount;
+        sampleCount = Math.Min(sampleCount + 1, SampleCount);
         sampledAt = now;
-        if (sampleCount < 3 || now - publishedAt < PublishInterval)
+        var warmup = range.Confidence == EtaConfidence.Low ? SampleCount : 3;
+        if (sampleCount < warmup || now - publishedAt < PublishInterval)
             return estimate;
 
-        Span<double> earliest = stackalloc double[sampleCount];
-        Span<double> latest = stackalloc double[sampleCount];
-        for (var index = 0; index < sampleCount; index++)
-            (earliest[index], latest[index]) = samples[index];
-        earliest.Sort();
-        latest.Sort();
-        var middle = sampleCount / 2;
-        var proposed = (Earliest: earliest[middle], Latest: latest[middle]);
+        Span<double> ordered = stackalloc double[sampleCount];
+        deadlines.AsSpan(0, sampleCount).CopyTo(ordered);
+        ordered.Sort();
+        var proposed = Math.Max(0, ordered[sampleCount / 2] - now);
         publishedAt = now;
 
         if (displayedFinish is { } previous)
         {
-            var remaining = Math.Max(0, previous.Latest - now);
-            var proposedRemaining = Math.Max(0, proposed.Latest - now);
-            var shorter = Math.Min(remaining, proposedRemaining);
-            var longer = Math.Max(remaining, proposedRemaining);
-            if (longer - shorter > Math.Max(30, shorter))
-            {
-                // Several observations indicate a different pace. Withdraw the old estimate until the next update.
-                displayedFinish = null;
-                return estimate = "Recalculating time remaining…";
-            }
-
-            var maxCorrection = Math.Max(5, remaining * 0.15);
-            proposed = (Smooth(previous.Earliest, proposed.Earliest, maxCorrection),
-                Smooth(previous.Latest, proposed.Latest, maxCorrection));
+            var remaining = Math.Max(0, previous - now);
+            var change = proposed - remaining;
+            // Let sustained shifts correct faster than small fluctuations. Limit the size
+            // of a single visible revision in either direction, even after a cache cliff.
+            var weight = Math.Abs(change) > remaining * 0.15 ? 0.65 : 0.3;
+            var decrease = Math.Max(15, remaining * 0.30);
+            var increase = Math.Max(20, remaining * 0.40);
+            proposed = remaining + Math.Clamp(change * weight, -decrease, increase);
         }
 
-        displayedFinish = proposed;
-        return estimate = Format(Math.Max(0, proposed.Earliest - now), Math.Max(0, proposed.Latest - now));
+        displayedFinish = now + proposed;
+        return estimate = Format(proposed);
     }
 
-    private static double Smooth(double previous, double proposed, double maxCorrection) =>
-        previous + Math.Clamp((proposed - previous) * 0.35, -maxCorrection, maxCorrection);
-
-    private static string Format(double from, double to)
+    private string Format(double seconds)
     {
-        if (to <= 30)
-            return "Less than 30s remaining";
-        var step = to >= 1_800 ? 300 : to >= 600 ? 60 : to >= 120 ? 30 : 15;
-        var lower = TimeSpan.FromSeconds(Math.Floor(from / step) * step);
-        var upper = TimeSpan.FromSeconds(Math.Ceiling(to / step) * step);
-        return lower == TimeSpan.Zero
-            ? $"About {Text.Time(upper)} or less remaining"
-            : $"About {Text.Time(lower)}–{Text.Time(upper)} remaining";
+        if (seconds < 10)
+        {
+            roundedSeconds = 0;
+            return "Less than 10s remaining";
+        }
+        var step = seconds switch
+        {
+            >= 86_400 => 3600,
+            >= 21_600 => 900,
+            >= 3600 => 300,
+            >= 600 => 60,
+            >= 120 => 15,
+            _ => 5
+        };
+        // A small dead band keeps a noisy forecast from bouncing across a rounding boundary.
+        if (Math.Abs(seconds - roundedSeconds) < step * 0.65)
+            return estimate;
+        roundedSeconds = Math.Round(seconds / step) * step;
+        var duration = TimeSpan.FromSeconds(roundedSeconds);
+        var label = duration switch
+        {
+            { TotalHours: >= 1, Minutes: 0 } => $"{(int)duration.TotalHours}h",
+            { TotalHours: < 1, Minutes: > 0, Seconds: 0 } => $"{duration.Minutes}m",
+            _ => Text.Time(duration)
+        };
+        return $"About {label} remaining";
     }
 }
