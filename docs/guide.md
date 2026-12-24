@@ -19,6 +19,14 @@
 
 CopyKeel is a **Windows 10/11 x64** desktop app built with .NET 10 and WPF. Use directly attached drives. **NTFS** is recommended for a backup you plan to update. FAT32 and exFAT destinations accept new items only.
 
+### Download a Windows test build
+
+1. Sign in to GitHub and open [Windows CI on main](https://github.com/KeelMatrix/CopyKeel/actions/workflows/ci.yml?query=branch%3Amain+event%3Apush).
+2. Choose a successful **push** run for `main`. Under **Artifacts**, download **CopyKeel-win-x64**. The two `tests-` downloads contain test reports.
+3. Extract the entire ZIP, then open `CopyKeel.exe` inside the extracted folder. The .NET runtime is included.
+
+These are test builds from individual commits. They expire after 14 days. If no build is available, follow the source instructions below. GitHub’s **Code → Download ZIP** contains source files only.
+
 ### Build and run
 
 Install the [.NET 10 SDK for Windows x64](https://dotnet.microsoft.com/download/dotnet/10.0). Clone this repository or extract its source ZIP. In PowerShell, open the folder containing `CopyKeel.slnx` and run the following commands.
@@ -29,6 +37,8 @@ dotnet publish src/CopyKeel.App -c Release -r win-x64 --self-contained true -o a
 ```
 
 To run this build on another Windows x64 PC, copy the **entire** `CopyKeel-win-x64` folder. It includes the runtime.
+
+### Choose your folders
 
 Network shares and redirected folder roots are unsupported. A copied symbolic link can still point outside the backup. See [link handling](#links-and-fresh-backups) and [filesystem limits](#storage-and-metadata-limits).
 
@@ -47,6 +57,12 @@ For a first backup, choose an empty destination at the same folder level as the 
 6. Read **Session report**. Select an issue for its path, guidance and original technical message. **Export** writes only the active tab to a new CSV, JSON or tab-separated text file. Comparison exports cover the full discovered comparison, including filtered-out rows. A CSV run report identifies dry runs separately from actual copies.
 
 When free space is short, review shows required and available space and disables copying. Dry runs and execution independently check the current free space. After copying, compare again before making another plan. Checking a folder or verifying a file cannot refresh the whole backup. **Retry unfinished changes** requires a matching comparison and original plan settings. It opens a fresh approval for eligible failed, skipped or unfinished operations. Installed items, unfinished cleanup and incomplete folder metadata stay out of retries. When recovery is required, review the interruption first.
+
+### Read the report after a retry
+
+Backup and restore reports count each planned item once across attempts. **Retry succeeded** means the retried items finished. Other items from the original plan can still need attention.
+
+For example, if one file was locked and another changed after approval, a retry can finish the locked file. The changed file still needs a new comparison. Check **Session report** for backups or **View issues…** for restores. The exported report also includes outstanding issues. If cleanup is pending, [review interrupted changes](#review-interrupted-changes) before copying again.
 
 ### Finding and selecting changes
 
@@ -104,14 +120,12 @@ Keep the referenced icon images inside the selected source and include them in t
 
 ## Restore from backup
 
-Review missing paths before approving. Uncheck anything you deleted intentionally. To recover photos, for example, the backup drive is now **From** and your photo collection on the PC is **To**.
-
 Use **Tools → Restore from backup…** to recover files from an ordinary folder. You can use a new computer and a backup drive alone. You do not need a profile, catalog or earlier installation of CopyKeel.
 
 1. Set **From · Backup folder** to the folder holding your copies. Set **To · Restore folder** to the corresponding folder on this computer. Browse, type or drop either folder. Restore copies the contents, so choose matching levels such as `E:\Photos` and `D:\Photos`.
 2. Leave **Restore missing items** and **Unlimited** selected. Choose **Find missing items**. CopyKeel looks through the backup, automatically checks missing files and folders, and keeps existing files without reading their contents. It skips the contents of destination-only folders. Backup exclusions, including hidden and system filters, do not apply.
-3. Check the missing paths and the totals across all pages. **Dry run** checks the plan without writing files. Choose **Review and restore…** to see both locations, new files, folders, replacements, incoming bytes, peak space and available space. **Restore** starts the approved work.
-4. Pause, resume or cancel as needed. Completed files stay in place. The report shows transferred data, verified files and any failures. **Retry unfinished items…** prepares a new approval for eligible work. Check **View issues…** or scan again for changed items. Export the report before closing or starting another scan if you want to keep it.
+3. Check the missing paths and totals across all pages. Uncheck anything you deleted intentionally. **Dry run** checks the plan without writing files. Choose **Review and restore…** to see both locations, new files, folders, replacements, incoming bytes, peak space and available space. **Restore** starts the approved work.
+4. Pause, resume or cancel as needed. Completed files stay in place. **Retry unfinished items…** prepares a new approval for eligible work. [Review the cumulative report](#read-the-report-after-a-retry) and export it before closing or starting another scan if you want to keep it.
 
 **Example — 37 missing photos in a large collection.** Scan the whole backup with the default mode. If 37 photos are missing and all their folders still exist, the plan should show 37 missing files, zero new folders and zero replacements. The transfer writes only those photos. An existing photo stays untouched even if it is smaller, older, newer or damaged. Missing-only discovery cannot detect corruption or distinguish an accidental deletion from an intentional one.
 

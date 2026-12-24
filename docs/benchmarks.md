@@ -22,6 +22,19 @@ For the separate live-window benchmark, see [measuring ambient animation costs](
 
 In the comparison commands above, `--real` generates a physical dataset. It creates and removes its own temporary directories. `--copy` runs a backup into that fixture and defaults to SHA-256 copy verification. The benchmark reports comparison throughput, first-page projection, filtering, selection, process peak memory, allocation, cancellation, progress-counter overhead, and a WPF dispatcher heartbeat. The heartbeat is a dispatch-latency measure. It uses no rendering or human input. The ETA simulations measure warm-up, adaptation to sustained slowdowns, changes in tiny-file sizes, jumps between copying and verification, and time without a displayed estimate. Midpoint error and range coverage describe the underlying forecast. The uncertainty range is only used for diagnostics.
 
+## Remaining time simulations
+
+The first command above runs these deterministic scenarios. Results below use [`68b7d44`](https://github.com/KeelMatrix/CopyKeel/commit/68b7d44284682cfdde2e5fdabafcd8ee03100753). Times are simulated. The [progress panel](guide.md#progress-and-eta) shows a rounded estimate, so its visible changes can lag the underlying forecast.
+
+| Scenario | Observed result |
+| --- | --- |
+| Cache slowdown across mixed files | 8.7 s to stabilize, 0.7% median absolute midpoint error across 148 observations |
+| Slowdown during a large file | 5 s to stabilize, 0.4% error after 10 s |
+| Alternating writes and verification after a slowdown | 7.5% worst forecast error after the initial adjustment, 1.08× largest consecutive forecast ratio, no gaps in the displayed estimate |
+| Shift from one-byte files to 4 KiB files | 0.1% forecast error |
+
+These exercises test how the estimator responds to controlled changes. Actual drive timing depends on the workload and storage device.
+
 ## Historical measurements
 
 The tables below describe development runs from different revisions. Use them as examples of the workloads and tradeoffs. Disk cache, hardware, file mix, available memory and other activity can change the results substantially. Compare like workloads on the same machine. Worker durations can overlap and should not be added to elapsed time.

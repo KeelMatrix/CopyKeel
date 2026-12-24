@@ -53,7 +53,7 @@ On a new PC, choose an empty destination to recover the whole collection. All yo
 
 CopyKeel targets **Windows 10 and 11 x64** with directly attached drives. Choose **NTFS** for a backup you plan to update. FAT32 and exFAT destinations accept new items only.
 
-[Build and run CopyKeel](docs/guide.md#build-and-run) with the .NET 10 SDK. The self-contained build includes the runtime, so you can copy the entire published folder to another Windows x64 PC.
+[Download a Windows test build](docs/guide.md#download-a-windows-test-build) from a successful run on `main` or [build from source](docs/guide.md#build-and-run) with the .NET 10 SDK. The portable build includes the runtime. Keep the extracted folder together.
 
 ---
 
