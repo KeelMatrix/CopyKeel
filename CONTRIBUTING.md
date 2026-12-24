@@ -22,6 +22,8 @@ dotnet build CopyKeel.slnx -c Release
 dotnet test CopyKeel.slnx -c Release --no-build
 ```
 
+[Windows CI](https://github.com/KeelMatrix/CopyKeel/actions/workflows/ci.yml) runs both configurations on pushes and pull requests to `main`. It saves TRX test reports for seven days. After both pass, it publishes and checks the self-contained Windows x64 build. The `CopyKeel-win-x64` artifact is available for 14 days for testing.
+
 Desktop tests use real WPF windows on a private desktop. To inspect the rendered layouts, set `COPYKEEL_TEST_RENDER` to an existing, empty output directory before running the tests. Review captures for machine-specific details before sharing them.
 
 | Project | Responsibility |

@@ -5,6 +5,8 @@
   </picture>
 </h1>
 
+[![Windows CI](https://github.com/KeelMatrix/CopyKeel/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/KeelMatrix/CopyKeel/actions/workflows/ci.yml)
+
 **Back up only what changed. Restore only what’s missing.**
 
 CopyKeel compares two folders on Windows and shows you what would change before you copy anything. You decide when to run a backup and which files to include. The result is a folder of ordinary files you can open in File Explorer.

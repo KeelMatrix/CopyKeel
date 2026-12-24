@@ -1,0 +1,84 @@
+name: Windows CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+  DOTNET_NOLOGO: '1'
+
+jobs:
+  test:
+    name: Build and test (${{ matrix.configuration }})
+    runs-on: windows-2025
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        configuration: [Debug, Release]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: 10.0.x
+      - name: Restore dependencies
+        run: dotnet restore CopyKeel.slnx
+      - name: Build solution
+        run: dotnet build CopyKeel.slnx -c ${{ matrix.configuration }} --no-restore
+      - name: Run all tests including WPF and NTFS
+        run: dotnet test CopyKeel.slnx -c ${{ matrix.configuration }} --no-build --results-directory TestResults --logger "trx;LogFileName=tests.trx"
+      - name: Check test discovery
+        run: |
+          [xml]$report = Get-Content -Raw TestResults/tests.trx
+          if ([int]$report.TestRun.ResultSummary.Counters.executed -lt 1) { throw "No tests executed" }
+      - name: Save test report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tests-${{ matrix.configuration }}
+          path: TestResults/*.trx
+          retention-days: 7
+
+  publish:
+    name: Package Windows x64
+    needs: test
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: 10.0.x
+      - name: Publish self-contained app
+        run: dotnet publish src/CopyKeel.App -c Release -r win-x64 --self-contained true -o artifacts/CopyKeel-win-x64
+      - name: Verify app, runtime and license
+        working-directory: artifacts/CopyKeel-win-x64
+        run: |
+          foreach ($file in 'CopyKeel.exe', 'CopyKeel.dll', 'CopyKeel.runtimeconfig.json', 'coreclr.dll', 'PresentationFramework.dll') {
+            if ((Get-Item -LiteralPath $file).Length -le 0) { throw "Missing or empty file: $file" }
+          }
+          if ((Get-FileHash LICENSE).Hash -ne (Get-FileHash ../../LICENSE).Hash) { throw "License mismatch" }
+      - name: Save portable build
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: CopyKeel-win-x64
+          path: |
+            artifacts/CopyKeel-win-x64/
+            !artifacts/CopyKeel-win-x64/**/*.pdb
+          if-no-files-found: error
+          retention-days: 14
