@@ -9,7 +9,7 @@ CopyKeel is a manual backup and restore app for Windows. A small, reproducible e
 - Include the CopyKeel version or commit, Windows version, filesystem on each side, operation and relevant settings.
 - Use a few invented names and disposable files to describe the folder layout, what you did, what you expected and what happened. Say whether a drive was removed or a copy was interrupted.
 - Remove personal information. Reports, paths, screenshots, profile exports and diagnostics can expose private data. Keep recovery records intact on the affected computer.
-- Keep suspected vulnerabilities and sensitive reproduction details out of public issues. Use private vulnerability reporting on the repository’s **Security** tab if available.
+- Report suspected vulnerabilities privately using the [security policy](SECURITY.md).
 
 ## Build and test
 
