@@ -1,6 +1,6 @@
 # CopyKeel user guide
 
-[Overview and setup](../README.md) · [Backup](#back-up-files) · [Restore](#restore-from-backup) · [Comparison](#comparison-and-exclusions) · [Recovery](#review-interrupted-changes)
+[Overview](../README.md) · [Get started](#get-started) · [Backup](#back-up-files) · [Restore](#restore-from-backup) · [Comparison](#comparison-and-exclusions) · [Recovery](#review-interrupted-changes)
 
 | What you want to do | Where to start |
 | --- | --- |
@@ -15,13 +15,35 @@
 | Retrieve an older copy saved by a profile | [Previous versions](#previous-versions) |
 | Respond to a disconnected drive or interrupted operation | [Review interrupted changes](#review-interrupted-changes) |
 
+## Get started
+
+CopyKeel is a **Windows 10/11 x64** desktop app built with .NET 10 and WPF. Use directly attached drives. **NTFS** is recommended for a backup you plan to update. FAT32 and exFAT destinations accept new items only.
+
+### Build and run
+
+Install the [.NET 10 SDK for Windows x64](https://dotnet.microsoft.com/download/dotnet/10.0). Clone this repository or extract its source ZIP. In PowerShell, open the folder containing `CopyKeel.slnx` and run the following commands.
+
+```powershell
+dotnet publish src/CopyKeel.App -c Release -r win-x64 --self-contained true -o artifacts/CopyKeel-win-x64
+.\artifacts\CopyKeel-win-x64\CopyKeel.exe
+```
+
+To run this build on another Windows x64 PC, copy the **entire** `CopyKeel-win-x64` folder. It includes the runtime.
+
+Network shares and redirected folder roots are unsupported. A copied symbolic link can still point outside the backup. See [link handling](#links-and-fresh-backups) and [filesystem limits](#storage-and-metadata-limits).
+
+For a first backup, choose an empty destination at the same folder level as the original. For example, pair `C:\Pictures\Coast` with `E:\Photos\Coast`. You start each backup manually.
+
+> [!IMPORTANT]
+> [Previous versions](#previous-versions) are off by default. To keep older copies of files you replace, enable **Preserve previous backup versions** in **Settings** and save a profile before updating the backup.
+
 ## Back up files
 
 1. Choose existing **From · Original folder** and **To · Backup folder** locations. Browse, type, or drop a folder. Hover over a path for the full location and over the drive details for the volume ID and serial number. CopyKeel checks for missing, inaccessible and overlapping folders. Backup commands never write to the original. To recover files, use [Restore from backup](#restore-from-backup).
 2. Choose a comparison mode, scan depth and exclusions. **Unlimited** checks all included folders. With a depth of two, CopyKeel lists a folder such as `Photos\Trips` but leaves its contents unchecked.
 3. Choose **Compare** (Ctrl+Enter). The banner describes the result. **Show issues** lists items needing a decision. Other eligible files can still be backed up. Green applies only to the items compared. Yellow can mean changes, partial results or a required rescan. Red means an error or a decision needs attention.
 4. **Check** the changes you want. Highlighting a row alone does not include it. New and ordinary modified entries start checked. Use **Dry run** to validate the selection without writing to the backup.
-5. Choose **Review and copy** (Ctrl+Shift+Enter). Check both paths, new files, replacements, folders, incoming data, peak space, available space, verification and version settings. Reviewed conflicts count toward total replacements. Only explicit approval starts copying.
+5. Choose **Review and copy** (Ctrl+Shift+Enter). Check both paths, new files, replacements, folders, incoming data, peak space, available space, verification and version settings. Reviewed conflicts count toward total replacements. Choose **Copy now** to approve an ordinary backup.
 6. Read **Session report**. Select an issue for its path, guidance and original technical message. **Export** writes only the active tab to a new CSV, JSON or tab-separated text file. Comparison exports cover the full discovered comparison, including filtered-out rows. A CSV run report identifies dry runs separately from actual copies.
 
 When free space is short, review shows required and available space and disables copying. Dry runs and execution independently check the current free space. After copying, compare again before making another plan. Checking a folder or verifying a file cannot refresh the whole backup. **Retry unfinished changes** requires a matching comparison and original plan settings. It opens a fresh approval for eligible failed, skipped or unfinished operations. Installed items, unfinished cleanup and incomplete folder metadata stay out of retries. When recovery is required, review the interruption first.
@@ -81,6 +103,8 @@ Folder icon settings use the ordinary copy and repair workflow so the containing
 Keep the referenced icon images inside the selected source and include them in the backup for independent, portable icons. Explicit exclusions, including Hidden or System, and limited or unchecked selections can leave these images or their settings out. References to resources outside the selected folders, such as Windows system icons or an image stored elsewhere on the computer, stay as written. Review warns about external or missing dependencies. CopyKeel handles active Windows folder customizations in settings files up to 256 KiB and copies unsupported settings files according to the ordinary file rules. See [Windows folder customization](https://learn.microsoft.com/en-us/windows/win32/shell/how-to-customize-folders-with-desktop-ini).
 
 ## Restore from backup
+
+Review missing paths before approving. Uncheck anything you deleted intentionally. To recover photos, for example, the backup drive is now **From** and your photo collection on the PC is **To**.
 
 Use **Tools → Restore from backup…** to recover files from an ordinary folder. You can use a new computer and a backup drive alone. You do not need a profile, catalog or earlier installation of CopyKeel.
 
@@ -149,6 +173,8 @@ Cancelling verification of an individual file clears its approval and removes it
 
 ### What verification checks
 
+Choose **Settings → Check copied files** to set the verification method for backups.
+
 | Copy verification | What happens before installation |
 | --- | --- |
 | Basic | Check that the source stayed stable and the expected amount of data was transferred. |
@@ -176,6 +202,8 @@ Comparison decides **which files need work**. Verification checks **the new copy
 - Cancellation is cooperative. A blocked Windows storage request may delay it. File flushes and same-volume renames reduce interruption risk. Device firmware, write caching, power loss, and filesystem damage still affect durability.
 
 ### Review interrupted changes
+
+After a disconnection, reconnect the destination drive and review the recovery record before moving or deleting any temporary files.
 
 Open **Tools → Review interrupted changes** after reconnecting the expected destination volume. Select a record to see the affected path, expected volume, stage, reason, and recorded and observed file evidence. **Open directory in Explorer** opens the confirmed destination directory. Refresh the review after changing files.
 
