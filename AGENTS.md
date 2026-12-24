@@ -7,7 +7,7 @@ CopyKeel is a .NET 10 WPF application for manual Original → Backup synchroniza
 - Benchmark with `dotnet run -c Release --project tools/CopyKeel.Benchmarks -- --count 10000`.
 - Publish with `dotnet publish src/CopyKeel.App -c Release -r win-x64 --self-contained true`.
 - Use RTK best-effort for noisy Windows commands. Use installed Caveman skills where relevant.
-- Git author and committer name must be KeelMatrix. Retain the configured email. Commit coherent milestones. After completing and validating changes, push the finished commits to origin and verify the remote commit unless the user requests otherwise. Never force-push. Keep remote CI disabled.
+- Git author and committer name must be KeelMatrix. Retain the configured email. Commit coherent milestones. Push only when explicitly requested, use a normal non-forced push, and keep remote CI disabled.
 
 ## Safety invariants
 
