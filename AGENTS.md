@@ -1,24 +1,80 @@
-# CopyKeel development
+# CopyKeel agent guide
 
-CopyKeel is a .NET 10 WPF application for manual Original → Backup synchronization. App owns the desktop UI, Core owns session and planning rules, and Infrastructure owns storage, Windows handles, and execution. Tests and benchmarks must use isolated fixtures.
+Windows x64 · .NET 10 · WPF · manual backup and selective restore. Users approve one direction and destination per plan.
 
-- Build with `dotnet build CopyKeel.slnx`.
-- Test with `dotnet test CopyKeel.slnx`.
-- Benchmark with `dotnet run -c Release --project tools/CopyKeel.Benchmarks -- --count 10000`.
-- Publish with `dotnet publish src/CopyKeel.App -c Release -r win-x64 --self-contained true`.
-- Use RTK best-effort for noisy Windows commands. Use installed Caveman skills where relevant.
-- Git author and committer name must be KeelMatrix. Retain the configured email. Commit coherent milestones. Push only when explicitly requested, use a normal non-forced push, and keep remote CI disabled.
+## Working rules
+
+- Check `git status -sb`. Preserve unrelated changes. Start with the relevant files and tests below. Keep patches scoped.
+- Use disposable folders and isolated `LocalState` for tests and benchmarks. Never use personal backups. Launching the real app can run startup recovery.
+- Use installed Caveman skills when relevant. Prefer RTK for noisy commands, otherwise limit native output. Redact private paths and logs.
+
+## Repository map
+
+Directories are root-relative. Resolve filenames under each heading.
+
+### Desktop — `src/CopyKeel.App/`
+
+- Shell and themes — `App.xaml.cs`, `MainWindow.xaml`, `MainWindow.xaml.cs`.
+- Commands, profiles and layout — `MainViewModel.cs`, `MainViewModel.Layout.cs`. Settings and exclusions — `Dialogs.cs`.
+- Results and approval — `ComparisonRowsPresenter.cs`, `Presentation.cs`, `ComparisonBanner.cs`, `ComparisonIssue.cs`, `PlanDialog.cs`.
+- Restore — `MainViewModel.Restore.cs`, `RestoreWindow.xaml`, `RestoreViewModel.cs`, `RestoreViewModel.Results.cs`, `RestoreViewModel.Execution.cs`.
+- Recovery, moves and versions — `RecoveryDialogs.cs`, `RenameDialogs.cs`, `MainViewModel.Versions.cs`.
+- ETA display — `CopyProgressDisplay.cs`. Independent artwork — `AmbientOverlay.xaml.cs`, `AmbientPattern.cs`, `AmbientSurface.cs`.
+
+### In-memory rules — `src/CopyKeel.Core/`
+
+- Models and discovery — `Domain.cs`, `ComparisonService.cs`, `ComparisonService.Icons.cs`, `Exclusions.cs`.
+- Tree, revisions and selection — `ComparisonSession.cs`. Filtering and projection — `Results.cs`.
+- Plans, space, approval and retries — `SyncPlan.cs`, `PlanBuilder.Moves.cs`. Progress and ETA — `Progress.cs`.
+
+### Windows I/O — `src/CopyKeel.Infrastructure/`
+
+- Handles, identities and containment — `WindowsNative.cs`, `WindowsFileSystem.cs`, `PlannedPaths.cs`, `RestoreLocations.cs`.
+- Staging and execution — `CopyEngine.cs`, `CopyEngine.Icons.cs`, `NtfsStreams.cs`. Renames — `RenameBackups.cs`, `CopyEngine.Moves.cs`.
+- Recovery — `RecoveryStore.cs`, `RecoveryReview.cs`, `RecoveryMoves.cs`. Versions, settings and exports — `VersionVault.cs`, `LocalState.cs`, `ReportWriter.cs`.
+
+### Regression tests — `tests/CopyKeel.Tests/`
+
+- Scan and selection — `ComparisonTests.cs`, `SessionRefreshTests.cs`. Timing — `ProgressTests.cs`.
+- Storage — `BackupTests.cs`, `ParentIdentityTests.cs`, `RecoverySafetyTests.cs`, `RestoreIoTests.cs`, `RestoreRetryReportTests.cs`.
+- WPF — reuse `DesktopTests.cs` and `TestDesktop.cs` for private-desktop scenarios. Check both themes and compact windows. Set `COPYKEEL_TEST_RENDER` to an empty directory for captures.
+
+## Commands
+
+PowerShell from root. Use the stable SDK specified by `global.json` and a local NTFS temp directory. `Directory.Build.props` treats warnings as errors.
+
+```powershell
+# Focused regression example
+dotnet test tests/CopyKeel.Tests -c Debug --filter "FullyQualifiedName~SessionRefreshTests"
+
+# Full validation
+dotnet restore CopyKeel.slnx
+dotnet build CopyKeel.slnx -c Debug --no-restore
+dotnet test CopyKeel.slnx -c Debug --no-build
+dotnet build CopyKeel.slnx -c Release --no-restore
+dotnet test CopyKeel.slnx -c Release --no-build
+
+# Synthetic comparison and ETA, then disposable physical copies
+dotnet run -c Release --project tools/CopyKeel.Benchmarks -- --count 10000
+dotnet run -c Release --project tools/CopyKeel.Benchmarks -- --count 200 --real --copy --verification sha256
+
+# Self-contained package
+dotnet publish src/CopyKeel.App -c Release -r win-x64 --self-contained true -o artifacts/CopyKeel-win-x64
+```
 
 ## Safety invariants
 
-- Comparison and verification are read-only. Execution writes into the approved backup and optional version directories only.
-- Incomplete and inaccessible are explicit states. Only discovered, eligible, selected operations enter an immutable plan. Execution requires explicit approval.
-- Pin volume, root, and approved parent identities, including directories created by the plan. Skip reparse points and reject unsafe names and overlapping roots. Treat a changed identity or failed validation as a reason to recompare.
-- Stage and verify before installing a file. Keep access to the old backup through the commit boundary. Compare prepared evidence before recovery removes a rollback. Track installation separately from cleanup and never retry an installed copy against its old expectations.
-- Keep only configuration and bounded active recovery records between sessions. Recovery reconciles identified artifacts and never resumes a plan. Confirm manual moves, record their intent before changing names, and retire a recovery record only after the files are accounted for.
+- Comparison and verification are read-only. Backups protect originals. Restore protects the backup source and known backup locations. Only explicit restore may target an original. Missing-only installs must fail if the name appears. Never mirror deletions.
+- Keep partial, excluded and inaccessible results explicit. Only discovered, eligible, checked work enters an immutable plan. Highlighting grants no approval. Preserve unchanged selections across rescans and invalidate stale approvals.
+- Pin and revalidate volumes, roots, parents (including created folders), file identities and content evidence. Reject overlap, unsafe names and redirections. Copy supported links without following targets. FAT32/exFAT destinations allow new items only.
+- Check free space before approval and during copying. Stage, verify and flush before installation. Protect the previous file through commit. Versions are opt-in.
+- Recovery reconciles identified artifacts only. Never resume plans or discard ambiguous files. Confirm manual moves and record intent first. Verify evidence before removing rollback files. Retire records only after accounting for every file.
+- Separate installation from cleanup. Retry only eligible unfinished work with fresh approval. Retain unresolved issues and cumulative totals. Keep inventories and reports session-only and active recovery state bounded.
 
-## Performance
+## Delivery
 
-Use streaming directory enumeration, iterative traversal, bounded work, pooled buffers, compact comparison records, and paged/virtualized UI. A count or ETA must never trigger a hidden recursive scan. Measure large-dataset behavior using generated fixtures and report hardware-dependent results with their scope.
-
-Use the controlled copy benchmark with '--real --copy' to profile phase costs. Report worker durations separately from wall time. Never weaken a recovery write, sharing restriction, identity check, or flush to meet a throughput target.
+- Reproduce defects and add focused regressions. Keep I/O off the dispatcher. Preserve cancellation, streaming enumeration, iterative traversal, bounded buffers and paged virtualization. Never scan recursively just for counts or ETA.
+- Compare equivalent workloads. Report wall time separately from worker durations. Preserve sharing restrictions, identity checks, recovery writes and flushes. See `docs/benchmarks.md`, `tools/CopyKeel.Benchmarks/Restore.md` and `tools/CopyKeel.Benchmarks/Ambient.md`.
+- Keep `README.md` brief. Update `docs/guide.md` for behavior changes. See `CONTRIBUTING.md` for device checks and `SECURITY.md` for private reports.
+- Commit coherent changes as KeelMatrix (author and committer). Retain configured email. Run `git diff --cached --check`. Push only when requested. Never force-push.
+- `.github/workflows/ci.yml` runs both configurations and packages Windows x64 on pushes and pull requests to `main`. Avoid triggering CI without authorization. Report checks actually run and any gaps.
