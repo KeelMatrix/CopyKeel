@@ -6,7 +6,7 @@ Windows x64 · .NET 10 · WPF · manual backup and selective restore. Users appr
 
 - Check `git status -sb`. Preserve unrelated changes. Start with the relevant files and tests below. Keep patches scoped.
 - Use disposable folders and isolated `LocalState` for tests and benchmarks. Never use personal backups. Launching the real app can run startup recovery.
-- Use installed Caveman skills when relevant. Prefer RTK for noisy commands, otherwise limit native output. Redact private paths and logs.
+- Keep command output concise. Redact sensitive information from paths and logs.
 
 ## Repository map
 
@@ -77,4 +77,4 @@ dotnet publish src/CopyKeel.App -c Release -r win-x64 --self-contained true -o a
 - Compare equivalent workloads. Report wall time separately from worker durations. Preserve sharing restrictions, identity checks, recovery writes and flushes. See `docs/benchmarks.md`, `tools/CopyKeel.Benchmarks/Restore.md` and `tools/CopyKeel.Benchmarks/Ambient.md`.
 - Keep `README.md` brief. Update `docs/guide.md` for behavior changes. See `CONTRIBUTING.md` for device checks and `SECURITY.md` for private reports.
 - Commit coherent changes as KeelMatrix (author and committer). Retain configured email. Run `git diff --cached --check`. Push only when requested. Never force-push.
-- `.github/workflows/ci.yml` runs both configurations and packages Windows x64 on pushes and pull requests to `main`. Avoid triggering CI without authorization. Report checks actually run and any gaps.
+- `.github/workflows/ci.yml` runs both configurations and packages Windows x64 on pushes and pull requests to `main`. Report checks actually run and any gaps.
