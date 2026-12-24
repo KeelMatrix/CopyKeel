@@ -19,10 +19,13 @@ public sealed partial class DesktopTests
         {
             window.Width = 1280;
             window.Height = 800;
-            art.SetPreferences(true, false);
             foreach (var design in Enum.GetValues<AmbientDesign>())
             {
                 app.ApplyTheme(design == AmbientDesign.Tide ? AppTheme.Light : AppTheme.Dark);
+                // A Fluent theme change can reload the overlay and restore the host's
+                // reduced-motion preference. Apply the test inputs after that layout.
+                await window.Dispatcher.InvokeAsync(() => { }, System.Windows.Threading.DispatcherPriority.ContextIdle);
+                art.SetPreferences(true, false);
                 await WaitFor(() => art.IsRunning && art.ElapsedSeconds > 0);
                 Assert.Equal(design, art.Design);
                 AssertArtworkFits(window);
